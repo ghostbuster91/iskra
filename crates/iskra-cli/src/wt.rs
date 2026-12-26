@@ -1830,6 +1830,7 @@ fn cmd_wt_finish(socket: &Path, cwd: &Path, args: &[String]) -> Result<(), Strin
                 refuse_if_waiting: true,
                 bracketed: false,
                 require_bracketed: false,
+                require_agent: false,
             },
         )? {
             ServerMsg::Ok => {}

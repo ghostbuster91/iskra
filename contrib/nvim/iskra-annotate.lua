@@ -463,6 +463,8 @@ function M.deliver(submit)
   local args = { "send", tostring(S.pane), "-f", file, "--bracketed" }
   if submit then
     table.insert(args, "--enter")
+    -- The agent may have quit since: its shell would run the notes.
+    table.insert(args, "--require-agent")
   end
   local res = iskra(args)
   vim.fn.delete(file)

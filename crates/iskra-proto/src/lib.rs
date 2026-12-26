@@ -31,7 +31,7 @@ use serde::{Deserialize, Serialize};
 
 /// Wire protocol version. Bump on any change to the encoding of `ClientMsg`/`ServerMsg` (outside
 /// the frozen prefix described on [`ClientMsg`]); the socket filename embeds it.
-pub const PROTOCOL_VERSION: u32 = 71;
+pub const PROTOCOL_VERSION: u32 = 72;
 
 /// Reason a program is in the `Waiting`/`blocked` state (OSC 7501 `kind=` parameter).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -1920,6 +1920,9 @@ pub enum ClientMsg {
         /// When `true`, refuse with `SendRefused { reason: "bracketed_paste_disabled" }` if the
         /// pane does not currently have DEC 2004 enabled (prevents raw multi-line execution).
         require_bracketed: bool,
+        /// When `true`, refuse with `SendRefused { reason: "no_agent" }` unless an agent runs in the
+        /// pane. A shell the agent has quit to has DEC 2004 enabled as well, and would run the text.
+        require_agent: bool,
     },
     CapturePane {
         pane: PaneId,
@@ -2096,6 +2099,7 @@ pub enum WireRequest {
         refuse_if_waiting: bool,
         bracketed: bool,
         require_bracketed: bool,
+        require_agent: bool,
     },
     /// List the pane's commands that printed something (OSC 133) and its completed agent turns,
     /// newest first. Answered with [`WireReply::CommandOutputs`].
@@ -3031,6 +3035,7 @@ mod tests {
             refuse_if_waiting: false,
             bracketed: false,
             require_bracketed: false,
+            require_agent: false,
         };
         let mut wire = Vec::new();
         encode_frame(&big, &mut wire).unwrap();

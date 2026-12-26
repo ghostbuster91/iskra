@@ -702,7 +702,7 @@ pub(crate) const USAGE: &str = "Usage:\n  \
            iskra close-pane [pane_id]               Close pane\n  \
            iskra popup [--width W] [--height H] [--cwd D] [-- cmd...] Open floating PTY popup\n  \
            iskra close-popup                        Close active floating popup\n  \
-           iskra send <target> [<text> | -f FILE | --from-last-output PANE | --from-last-turn PANE] [--bracketed] [--enter] [--force] [--wait] [--until S] [--timeout SEC]\n  \
+           iskra send <target> [<text> | -f FILE | --from-last-output PANE | --from-last-turn PANE] [--bracketed] [--enter] [--require-agent] [--force] [--wait] [--until S] [--timeout SEC]\n  \
            iskra send-keys <target> <key>...        Send named keys (Enter, C-c, Esc, Up, ...) or text\n  \
            iskra capture <target> [-n LINES | --last-output | --last-turn [--json]]  Capture viewport, scrollback tail, last OSC 133 output or last agent reply\n  \
            iskra turns <target> [--json]             List the agent replies a pane keeps, newest first (--json adds each reply's text)\n  \
@@ -2587,6 +2587,7 @@ fn main() {
             let mut append_enter = false;
             let mut force = false;
             let mut explicit_bracketed = false;
+            let mut require_agent = false;
             let mut wait_after = false;
             let mut until_states = vec![
                 WireAgentState::Done,
@@ -2639,6 +2640,7 @@ fn main() {
                     "--bracketed" | "--paste" => explicit_bracketed = true,
                     "--enter" => append_enter = true,
                     "--force" => force = true,
+                    "--require-agent" => require_agent = true,
                     "--wait" => wait_after = true,
                     "--until" => {
                         i += 1;
@@ -2668,7 +2670,7 @@ fn main() {
                 }
                 i += 1;
             }
-            const SEND_USAGE: &str = "usage: iskra send <target> [<text> | -f FILE | --from-last-output PANE | --from-last-turn PANE] [--bracketed] [--enter] [--force] [--wait]";
+            const SEND_USAGE: &str = "usage: iskra send <target> [<text> | -f FILE | --from-last-output PANE | --from-last-turn PANE] [--bracketed] [--enter] [--require-agent] [--force] [--wait]";
             let target = target.unwrap_or_else(|| fail(SEND_USAGE));
             if from_last_output.is_some() && text.is_some() {
                 fail("--from-last-output / --from-last-turn can't be combined with text or -f");
@@ -2705,6 +2707,7 @@ fn main() {
                     refuse_if_waiting: !force,
                     bracketed,
                     require_bracketed,
+                    require_agent,
                 },
             ) {
                 Ok(ServerMsg::Ok) => {}
@@ -2714,6 +2717,8 @@ fn main() {
                             "{reason}: pane {} does not have bracketed paste (DEC 2004) enabled (pass --force to override)",
                             pane.0
                         )
+                    } else if reason == "no_agent" {
+                        format!("{reason}: no agent runs in pane {}", pane.0)
                     } else {
                         format!(
                             "{reason}: pane {} is waiting for input (pass --force to override)",
@@ -2785,6 +2790,7 @@ fn main() {
                     refuse_if_waiting: false,
                     bracketed: false,
                     require_bracketed: false,
+                    require_agent: false,
                 },
             ) {
                 Ok(ServerMsg::Ok) => {}

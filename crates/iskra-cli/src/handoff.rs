@@ -611,6 +611,7 @@ pub fn run_handoff(socket: &Path, args: &[String]) -> Result<(), CliError> {
                     refuse_if_waiting: true,
                     bracketed,
                     require_bracketed,
+                    require_agent: true,
                 },
             )? {
                 ServerMsg::Ok => Ok(()),
@@ -618,6 +619,12 @@ pub fn run_handoff(socket: &Path, args: &[String]) -> Result<(), CliError> {
                     let detail = if reason == "bracketed_paste_disabled" {
                         format!(
                             "pane %{} does not have bracketed paste enabled; not delivering (brief kept at {})",
+                            dst.0,
+                            path.display()
+                        )
+                    } else if reason == "no_agent" {
+                        format!(
+                            "no agent runs in pane %{}; not delivering (brief kept at {})",
                             dst.0,
                             path.display()
                         )

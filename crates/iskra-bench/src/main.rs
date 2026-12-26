@@ -883,6 +883,7 @@ fn bench_server_paced_display_refresh(iters: usize) -> BenchResult {
                 refuse_if_waiting: false,
                 bracketed: false,
                 require_bracketed: false,
+                require_agent: false,
             },
         )
         .expect("send");
@@ -1102,6 +1103,7 @@ fn bench_server_e2e(iters: usize) -> BenchResult {
                 refuse_if_waiting: false,
                 bracketed: false,
                 require_bracketed: false,
+                require_agent: false,
             },
         )
         .expect("send");
@@ -1196,6 +1198,7 @@ fn bench_server_key_to_frame(iters: usize) -> BenchResult {
             refuse_if_waiting: false,
             bracketed: false,
             require_bracketed: false,
+            require_agent: false,
         },
     )
     .expect("setup echo");
@@ -1407,6 +1410,7 @@ impl BenchViewer {
             refuse_if_waiting: false,
             bracketed: false,
             require_bracketed: false,
+            require_agent: false,
         });
     }
 

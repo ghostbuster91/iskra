@@ -356,6 +356,7 @@ mod tests {
                 refuse_if_waiting: true,
                 bracketed: true,
                 require_bracketed: true,
+                require_agent: false,
             },
         };
         assert_eq!(req.debug_detail().as_deref(), Some("id=12 SendText"));

@@ -391,7 +391,8 @@ integration in the source pane, and an agent that reports an `app=` status (see 
 - **Palette → `Agent: Send Last Command Output / Agent Reply`:** sends the focused pane's last block. Bind it with `"<keys>" = "send_last_output"` under `[keys.direct]` or `[keys.leader_bindings]`.
 - **Hint action `SEND`:** cycle hints with `Tab` to `SEND` to paste a hinted path, URL or SHA into the
   agent.
-- **CLI:** `iskra send <agent> --from-last-output <pane>`.
+- **CLI:** `iskra send <agent> --from-last-output <pane>`. `--require-agent` refuses a pane where no
+  agent runs any more, where a shell would run the text as commands (exit code 3).
 
 **Which agent:** an agent pane in the same tab, most recently focused first. With none there, the only
 agent anywhere is used, or a picker opens when there are several. The source pane itself and hidden
@@ -521,7 +522,8 @@ another one through `vim.ui.select`, keeping the notes taken so far.
 - **Send:** `p` previews the paste, `Shift+Enter` pastes the notes into the agent's prompt without
   submitting, `Ctrl+Enter` submits them too (`:IskraAnnotateInsert` / `:IskraAnnotateSend` where a
   terminal can't tell those keys from `Enter`). The paste has copy mode's format and goes through
-  `iskra send --bracketed`, so it is refused while the agent waits on a permission prompt; the notes
+  `iskra send --bracketed`, so it is refused while the agent waits on a permission prompt, and
+  submitting also passes `--require-agent`, so it is refused once the agent has exited; the notes
   then stay. After a delivery, Neovim quits and the popup closes. `q` quits, asking first while
   notes are unsent.
 

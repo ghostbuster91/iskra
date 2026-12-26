@@ -4206,6 +4206,7 @@ impl AppCore {
                 refuse_if_waiting: true,
                 bracketed: true,
                 require_bracketed: true,
+                require_agent: true,
             },
             PendingRequest::AgentSend {
                 server,
@@ -4896,6 +4897,11 @@ impl AppCore {
             "bracketed_paste_disabled" => self.show_toast(
                 "Not sent to agent",
                 "target pane does not support bracketed paste",
+                Duration::from_millis(2400),
+            ),
+            "no_agent" => self.show_toast(
+                "Not sent to agent",
+                "the agent in that pane has quit",
                 Duration::from_millis(2400),
             ),
             _ => {}

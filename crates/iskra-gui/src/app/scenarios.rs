@@ -5039,6 +5039,7 @@ fn copy_mode_entered_scrolled_back_stays_there_as_output_arrives() {
         refuse_if_waiting: false,
         bracketed: false,
         require_bracketed: false,
+        require_agent: false,
     });
     assert_eq!(reply, ServerMsg::Ok);
     h.wait_until("the new rows", |core, _| {
@@ -5067,6 +5068,7 @@ fn copy_mode_holds_the_view_while_output_arrives() {
             refuse_if_waiting: false,
             bracketed: false,
             require_bracketed: false,
+            require_agent: false,
         });
         assert_eq!(reply, ServerMsg::Ok);
         h.wait_until("the next part of the output", |core, _| {
@@ -5185,6 +5187,7 @@ fn switching_panes_from_copy_mode_exits_copy_mode_and_keeps_scroll_position() {
         refuse_if_waiting: false,
         bracketed: false,
         require_bracketed: false,
+        require_agent: false,
     });
     assert_eq!(reply, ServerMsg::Ok);
     h.wait_until("new output arrived in left", |core, _| {

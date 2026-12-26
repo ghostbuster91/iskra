@@ -295,6 +295,12 @@ impl Pane {
                 .is_some_and(|comm| is_shell_name(&comm, self.pty.program_name()))
     }
 
+    /// Whether an agent runs in the pane and gets what is typed there. Its records can outlive it,
+    /// so what has the terminal now counts as well.
+    fn agent_reads_keys(&self) -> bool {
+        (self.status_store.has_app() || self.agent_session.is_some()) && !self.shell_reads_keys()
+    }
+
     /// The program closing the pane would end, or `None` for a shell waiting at its prompt and
     /// for a pane whose process has gone. A pane started with a command is always running it.
     /// Only what has the terminal counts: a shell's background jobs do not.
@@ -1898,6 +1904,7 @@ impl ServerState {
                 refuse_if_waiting,
                 bracketed,
                 require_bracketed,
+                require_agent,
             } => self.answer_bare(
                 client_id,
                 WireRequest::SendText {
@@ -1906,6 +1913,7 @@ impl ServerState {
                     refuse_if_waiting,
                     bracketed,
                     require_bracketed,
+                    require_agent,
                 },
             ),
             // Answered from a worker thread: it looks at the filesystem.
@@ -4016,6 +4024,7 @@ impl ServerState {
                 refuse_if_waiting,
                 bracketed,
                 require_bracketed,
+                require_agent,
             } => {
                 let Some(p) = self.panes.get_mut(&pane) else {
                     return not_found(pane);
@@ -4028,6 +4037,12 @@ impl ServerState {
                     return WireReply::SendRefused {
                         pane,
                         reason: "agent_waiting".to_string(),
+                    };
+                }
+                if require_agent && !p.agent_reads_keys() {
+                    return WireReply::SendRefused {
+                        pane,
+                        reason: "no_agent".to_string(),
                     };
                 }
                 if require_bracketed && !p.terminal.bracketed_paste_enabled() {
@@ -6791,9 +6806,7 @@ impl ServerState {
         if p.status_store.effective_state() == Some(WireAgentState::Waiting) {
             return MailToPty::Later;
         }
-        // An agent's records can outlive it, so also look at what has the terminal now.
-        let agent_here = p.status_store.has_app() || p.agent_session.is_some();
-        if !agent_here || p.shell_reads_keys() {
+        if !p.agent_reads_keys() {
             return MailToPty::Refused("no_agent");
         }
         if !p.terminal.bracketed_paste_enabled() {
@@ -8793,6 +8806,7 @@ mod tests {
                 refuse_if_waiting: true,
                 bracketed: true,
                 require_bracketed: true,
+                require_agent: false,
             },
         )
         .unwrap();
@@ -8811,6 +8825,7 @@ mod tests {
                     refuse_if_waiting: true,
                     bracketed: true,
                     require_bracketed,
+                    require_agent: false,
                 },
             )
             .unwrap();
@@ -8830,6 +8845,7 @@ mod tests {
                 refuse_if_waiting: false,
                 bracketed: false,
                 require_bracketed: false,
+                require_agent: false,
             },
         )
         .unwrap();
@@ -8866,6 +8882,7 @@ mod tests {
                 refuse_if_waiting: false,
                 bracketed: false,
                 require_bracketed: false,
+                require_agent: false,
             },
         )
         .unwrap();
@@ -9257,6 +9274,7 @@ mod tests {
                 refuse_if_waiting: false,
                 bracketed: false,
                 require_bracketed: false,
+                require_agent: false,
             },
         )
         .unwrap();
@@ -9607,6 +9625,7 @@ mod tests {
                 refuse_if_waiting: false,
                 bracketed: false,
                 require_bracketed: false,
+                require_agent: false,
             },
         )
         .unwrap();
@@ -9639,6 +9658,7 @@ mod tests {
                 refuse_if_waiting: false,
                 bracketed: false,
                 require_bracketed: false,
+                require_agent: false,
             },
         )
         .unwrap();
@@ -9712,6 +9732,7 @@ mod tests {
                 refuse_if_waiting: false,
                 bracketed: false,
                 require_bracketed: false,
+                require_agent: false,
             },
         )
         .unwrap();
@@ -9863,6 +9884,7 @@ mod tests {
                 refuse_if_waiting: false,
                 bracketed: false,
                 require_bracketed: false,
+                require_agent: false,
             },
         )
         .unwrap();
@@ -9999,6 +10021,7 @@ mod tests {
                 refuse_if_waiting: false,
                 bracketed: false,
                 require_bracketed: false,
+                require_agent: false,
             },
         )
         .unwrap();
@@ -10087,6 +10110,7 @@ mod tests {
                 refuse_if_waiting: false,
                 bracketed: false,
                 require_bracketed: false,
+                require_agent: false,
             },
         )
         .unwrap();
@@ -10311,6 +10335,7 @@ mod tests {
                         refuse_if_waiting: false,
                         bracketed: false,
                         require_bracketed: false,
+                        require_agent: false,
                     }
                 ),
                 ServerMsg::Ok
@@ -10475,6 +10500,7 @@ mod tests {
                 refuse_if_waiting: false,
                 bracketed: false,
                 require_bracketed: false,
+                require_agent: false,
             },
         )
         .unwrap();
@@ -10906,6 +10932,7 @@ mod tests {
                 refuse_if_waiting: true,
                 bracketed: false,
                 require_bracketed: false,
+                require_agent: false,
             },
         )
         .unwrap();
@@ -10927,6 +10954,7 @@ mod tests {
                     refuse_if_waiting: true,
                     bracketed: false,
                     require_bracketed: false,
+                    require_agent: false,
                 },
             },
         )
@@ -10996,6 +11024,7 @@ mod tests {
                 refuse_if_waiting: false,
                 bracketed: false,
                 require_bracketed: false,
+                require_agent: false,
             },
         )
         .unwrap();
@@ -11126,6 +11155,7 @@ mod tests {
                 refuse_if_waiting: false,
                 bracketed: false,
                 require_bracketed: false,
+                require_agent: false,
             },
         )
         .unwrap();
@@ -11206,6 +11236,7 @@ mod tests {
                 refuse_if_waiting: false,
                 bracketed: false,
                 require_bracketed: false,
+                require_agent: false,
             },
         )
         .unwrap();
@@ -11452,6 +11483,7 @@ mod tests {
                 refuse_if_waiting: false,
                 bracketed: false,
                 require_bracketed: false,
+                require_agent: false,
             },
         )
         .unwrap();
@@ -11733,6 +11765,7 @@ mod tests {
                 refuse_if_waiting: false,
                 bracketed: false,
                 require_bracketed: false,
+                require_agent: false,
             }),
             Some(ServerMsg::Ok)
         );
@@ -11901,6 +11934,7 @@ mod tests {
                 refuse_if_waiting: false,
                 bracketed: false,
                 require_bracketed: false,
+                require_agent: false,
             },
         )
         .unwrap();
@@ -12008,6 +12042,7 @@ mod tests {
                 refuse_if_waiting: false,
                 bracketed: false,
                 require_bracketed: false,
+                require_agent: false,
             },
         )
         .unwrap();
@@ -12717,6 +12752,7 @@ mod tests {
                 refuse_if_waiting: false,
                 bracketed: false,
                 require_bracketed: false,
+                require_agent: false,
             },
         );
         assert_eq!(reply, ServerMsg::Ok);
@@ -13675,6 +13711,7 @@ mod tests {
                 refuse_if_waiting: false,
                 bracketed: false,
                 require_bracketed: false,
+                require_agent: false,
             },
         );
         let deadline = Instant::now() + Duration::from_secs(3);
@@ -14316,6 +14353,7 @@ mod tests {
                     refuse_if_waiting: false,
                     bracketed: false,
                     require_bracketed: false,
+                    require_agent: false,
                 },
             );
             assert_eq!(reply, ServerMsg::Ok);
@@ -14432,6 +14470,7 @@ mod tests {
                     refuse_if_waiting: false,
                     bracketed: false,
                     require_bracketed: false,
+                    require_agent: false,
                 },
             )
             .unwrap();

@@ -1433,6 +1433,7 @@ fn build_send(args: MultiValue) -> Result<Pending, String> {
             refuse_if_waiting: opts.bool("unless_waiting")?.unwrap_or(false),
             bracketed: opts.bool("paste")?.unwrap_or(false),
             require_bracketed: false,
+            require_agent: false,
         },
         Answer::Sent,
     ))
