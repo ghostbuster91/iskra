@@ -48,6 +48,7 @@ Constraints:
    - A late or reattaching client receives everything its first full frame refers to.
    - The record is reset on `Attach` and `SwitchSession`, because the GUI clears its textures on `Attached`.
    - When a pane exits, an `ImageDrop` is sent for each of its images.
+   - *Amended 2026-12-26:* a client is not queued more than about 1 MiB of image data beyond the chunk that passes it. The rest follows when its socket has taken that (`ClientImages::partial`), so a slow client costs the daemon one chunk, not every image. The ordering invariant above then holds for the frame's first chunks only: the GUI draws a placement once its texture is complete.
 5. **GPU compositing in `iskra-gui`.**
    - Each image is uploaded as its own `Rgba8Unorm` texture with a Linear sampler. It reuses the existing pipeline and bind group layout, with a new instance kind `5` that takes normalized UVs.
    - Image quads are clipped on the CPU against the pane rect (UVs are trimmed proportionally), which matches the renderer's existing no-scissor design.

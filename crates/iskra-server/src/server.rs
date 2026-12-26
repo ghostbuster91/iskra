@@ -513,6 +513,10 @@ const MAX_EVENT_SUBSCRIBER_BUFFER_BYTES: usize = 4 * 1024 * 1024;
 /// Upper bound on queued outbound bytes for any attached/control client before disconnecting it so
 /// a wedged client cannot grow daemon memory unboundedly.
 const MAX_CLIENT_OUTBOUND_BUFFER_BYTES: usize = 64 * 1024 * 1024;
+
+/// No more image chunks are queued for a client that has this much left to read. They go on when it
+/// has read it all, so frames and replies get in between.
+const MAX_IMAGE_BACKLOG_BYTES: usize = 1024 * 1024;
 /// Most quote and note text one pane keeps: the whole list goes to every window on a change, and
 /// has to fit a frame.
 const MAX_PANE_NOTES_BYTES: usize = 1024 * 1024;
@@ -643,6 +647,8 @@ struct ClientConn {
     /// Why nothing can be sent to this client any more. It stays until the end of the loop turn,
     /// when what it sent before it went away has been handled.
     write_failed: Option<String>,
+    /// Panes some of whose images are still to be sent, once this client has read the ones it was.
+    images_pending: Vec<PaneId>,
     next_frame_seq: u64,
     /// Kitty images already delivered to this client.
     images: ClientImages,
@@ -941,6 +947,7 @@ impl ServerState {
                 blocked_since: None,
                 missed: Vec::new(),
                 write_failed: None,
+                images_pending: Vec::new(),
                 next_frame_seq: 1,
                 images: ClientImages::default(),
                 frame_interval: None,
@@ -7131,6 +7138,33 @@ impl ServerState {
         update: iskra_proto::WireFrameUpdate,
     ) -> u64 {
         let pane_id = update.pane;
+        self.sync_images(client_id, pane_id);
+        self.send_frame_to_client(client_id, update)
+    }
+
+    /// Go on with the images that did not fit before, for clients that have read everything.
+    fn send_pending_images(&mut self) {
+        let ready: Vec<ClientId> = self
+            .clients
+            .iter()
+            .filter(|(_, c)| !c.images_pending.is_empty() && c.writer.is_empty())
+            .map(|(&cid, _)| cid)
+            .collect();
+        for cid in ready {
+            let panes = self
+                .clients
+                .get_mut(&cid)
+                .map(|c| std::mem::take(&mut c.images_pending))
+                .unwrap_or_default();
+            for pane in panes {
+                self.sync_images(cid, pane);
+            }
+        }
+    }
+
+    /// Send `client_id` the images `pane_id` shows and it lacks, as far as it reads them. The rest
+    /// is noted in [`ClientConn::images_pending`]; a placement is drawn once its image is there.
+    fn sync_images(&mut self, client_id: ClientId, pane_id: PaneId) {
         let t0 = self.debug_render.then(Instant::now);
         let mut sync_failed: Option<String> = None;
         let mut stats = crate::kitty::SyncStats::default();
@@ -7151,22 +7185,21 @@ impl ServerState {
                 &mut client.writer,
                 |writer| {
                     writer.flush_nonblocking(&mut &*stream)?;
-                    if writer.pending_bytes() > MAX_CLIENT_OUTBOUND_BUFFER_BYTES {
-                        return Err(io::Error::new(
-                            io::ErrorKind::WriteZero,
-                            "outbound buffer exceeded limit during kitty image sync",
-                        ));
-                    }
-                    Ok(())
+                    Ok(writer.pending_bytes() <= MAX_IMAGE_BACKLOG_BYTES)
                 },
             ) {
-                Ok(s) => stats = s,
+                Ok(s) => {
+                    stats = s;
+                    if stats.more && !client.images_pending.contains(&pane_id) {
+                        client.images_pending.push(pane_id);
+                    }
+                }
                 Err(e) => sync_failed = Some(format!("kitty sync failed: {e}")),
             }
         }
         if let Some(reason) = sync_failed {
             self.client_write_failed(client_id, reason);
-            return 0;
+            return;
         }
         if stats.msgs > 0
             && let Some(t0) = t0
@@ -7181,7 +7214,6 @@ impl ServerState {
                 t0.elapsed().as_secs_f64() * 1000.0,
             );
         }
-        self.send_frame_to_client(client_id, update)
     }
 
     fn send_frame_to_client(
@@ -8290,6 +8322,7 @@ pub fn run_server_with_options(
         state.flush_all_clients();
         state.update_lagging_clients(now);
         state.broadcast_dirty_panes(now);
+        state.send_pending_images();
         state.drop_unwritable_clients();
     }
 
