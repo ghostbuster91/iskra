@@ -8,6 +8,7 @@ use iskra_proto::{
     ClientMsg, Direction, PaneId, ServerMsg, TabId, WireAgentState, WireHostOp, WireTurnOp,
     WireUiPromptKind, WireUiPromptResult,
 };
+use iskra_server::testing::write_script;
 
 use super::headless::Harness;
 use crate::agent_cli::AgentCliKind;
@@ -569,12 +570,7 @@ fn pane_keys_reach_a_passthrough_program_instead_of_moving_focus() {
     let dir = std::env::temp_dir().join(format!("iskra-fakevim-{}", std::process::id()));
     std::fs::create_dir_all(&dir).expect("temp dir");
     let fakevim = dir.join("fakevim");
-    std::fs::write(&fakevim, "#!/bin/sh\necho ready\ncat -v\n").expect("write fakevim");
-    std::fs::set_permissions(
-        &fakevim,
-        std::os::unix::fs::PermissionsExt::from_mode(0o755),
-    )
-    .expect("chmod fakevim");
+    write_script(&fakevim, "#!/bin/sh\necho ready\ncat -v\n");
     h.edit_config("[keys]\npassthrough = [\"fakevim\"]\n");
     let left = h.core().focused_pane.expect("attached");
     h.key("ctrl+b");
@@ -4578,13 +4574,12 @@ fn files_copied_or_dropped_reach_the_program_as_paths() {
 /// A window on `build-box`, whose programs keep their caches in the returned directory, apart
 /// from this machine's. ssh runs its command here, and says it is a live master when asked.
 fn on_build_box(name: &str) -> (Harness, std::path::PathBuf) {
-    use std::os::unix::fs::PermissionsExt;
     let mut h = Harness::start_remote(name, "build-box");
     let cache = h.server_dir().join("box-cache");
     let ssh = h.server_dir().join("ssh");
-    std::fs::write(
+    write_script(
         &ssh,
-        format!(
+        &format!(
             r#"#!/bin/sh
 case " $* " in *" -O check "*) exit 0 ;; esac
 while [ "$1" != -- ]; do shift; done
@@ -4594,9 +4589,7 @@ XDG_CACHE_HOME='{}' exec sh -c "$*"
 "#,
             cache.display()
         ),
-    )
-    .expect("write the ssh stand-in");
-    std::fs::set_permissions(&ssh, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    );
     h.reach_home_by_ssh("build-box", &ssh, &workspace_cli());
     (h, cache.join("iskra/pasted"))
 }
@@ -4684,7 +4677,6 @@ fn a_pasted_image_is_a_file_on_the_host_of_the_pane() {
 
 #[test]
 fn upload_and_download_copy_files_through_ssh_with_force_and_home_expansion() {
-    use std::os::unix::fs::PermissionsExt;
     use std::process::Command;
 
     let cli = workspace_cli();
@@ -4700,9 +4692,9 @@ fn upload_and_download_copy_files_through_ssh_with_force_and_home_expansion() {
     std::fs::write(here.join("one.txt"), "v1\n").expect("write one");
 
     let ssh = dir.join("ssh");
-    std::fs::write(
+    write_script(
         &ssh,
-        format!(
+        &format!(
             r#"#!/bin/sh
 case " $* " in *" -O check "*) exit 0 ;; esac
 while [ "$1" != -- ]; do shift; done
@@ -4712,9 +4704,7 @@ HOME='{}' exec sh -c "$*"
 "#,
             remote_home.display()
         ),
-    )
-    .expect("write ssh");
-    std::fs::set_permissions(&ssh, std::fs::Permissions::from_mode(0o755)).expect("chmod ssh");
+    );
 
     let run = |args: &[&str]| {
         Command::new(&cli)
@@ -6257,12 +6247,9 @@ fn connect_host_typed_in_a_pane_adds_the_host_and_disconnect_host_drops_it() {
     // symlink, and what runs on the host answers for `box`'s server.
     let dir = h.home_server().dir().join("hosts");
     let script = |name: &str, body: String| {
-        use std::os::unix::fs::PermissionsExt;
         let path = dir.join(name);
         std::fs::create_dir_all(&dir).expect("a directory for the scripts");
-        std::fs::write(&path, body).expect("write a script");
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
-            .expect("make it executable");
+        write_script(&path, &body);
         path
     };
     let ssh = script(
@@ -7000,7 +6987,7 @@ fn pane_structured_state_and_rpc_bridge_between_panes() {
     // Write a tiny handler script for `--exec` mode that handles `open` and `fail`.
     let dir = h.server_dir().to_path_buf();
     let handler = dir.join("tui-handler.sh");
-    std::fs::write(
+    write_script(
         &handler,
         "#!/bin/sh\n\
          method=\"$ISKRA_RPC_METHOD\"\n\
@@ -7018,14 +7005,7 @@ fn pane_structured_state_and_rpc_bridge_between_panes() {
              exit 1\n\
              ;;\n\
          esac\n",
-    )
-    .expect("write handler");
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&handler, std::fs::Permissions::from_mode(0o755))
-            .expect("chmod handler");
-    }
+    );
 
     // Inside pane B (using its inherited $ISKRA_SOCKET and $ISKRA_PANE), publish structured state
     // and start serving named RPC methods.
@@ -7544,20 +7524,13 @@ fn hint_open_falls_back_to_pane_open_rpc_when_no_neovim_is_present() {
     std::fs::write(&target, "fn main() {}\n").expect("write target");
     let received_log = dir.join("rpc-open-received.json");
     let handler = dir.join("open-handler.sh");
-    std::fs::write(
+    write_script(
         &handler,
-        format!(
+        &format!(
             "#!/bin/sh\ncat > {:?}\nprintf '{{\"opened\":true}}\\n'\n",
             received_log.to_string_lossy()
         ),
-    )
-    .expect("write handler");
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&handler, std::fs::Permissions::from_mode(0o755))
-            .expect("chmod handler");
-    }
+    );
 
     // Split a non-Neovim pane serving an `open` RPC method.
     let (code, out) = run_cli(&server, None, &["split", "-h"]);
@@ -7859,17 +7832,10 @@ return {
     let cli = workspace_cli();
     let handler = dir.join("open-rpc.sh");
     let log_file = dir.join("open-rpc.log");
-    std::fs::write(
+    write_script(
         &handler,
-        format!("#!/bin/sh\ncat > '{}'\necho 'true'\n", log_file.display()),
-    )
-    .expect("write rpc handler");
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&handler, std::fs::Permissions::from_mode(0o755))
-            .expect("chmod rpc handler");
-    }
+        &format!("#!/bin/sh\ncat > '{}'\necho 'true'\n", log_file.display()),
+    );
     let (code, out) = run_cli(&server, None, &["split", "-h"]);
     assert_eq!(code, Some(0), "{out}");
     let rpc_pane = PaneId(out.trim().parse().expect("rpc pane id"));

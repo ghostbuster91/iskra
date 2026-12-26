@@ -6,6 +6,7 @@
 use std::os::unix::fs::DirBuilderExt;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread::JoinHandle;
@@ -201,6 +202,22 @@ pub fn wait_until<T>(what: &str, mut probe: impl FnMut() -> Option<T>) -> T {
         assert!(Instant::now() < deadline, "timed out waiting for {what}");
         std::thread::sleep(Duration::from_millis(10));
     }
+}
+
+/// Make `path` an executable script of `text`. A process of its own writes it: a child that another
+/// test forks at that moment inherits the files this process has open, and Linux does not run a
+/// program that is open for writing.
+pub fn write_script(path: &Path, text: &str) {
+    let written = Command::new("/bin/sh")
+        .args(["-c", r#"printf %s "$2" > "$1" && chmod 755 "$1""#, "sh"])
+        .arg(path)
+        .arg(text)
+        .status();
+    assert!(
+        written.as_ref().is_ok_and(|s| s.success()),
+        "cannot write {}: {written:?}",
+        path.display()
+    );
 }
 
 /// The text of the rows carried by one frame update, one line per row.

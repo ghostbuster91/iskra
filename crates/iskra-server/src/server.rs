@@ -9156,12 +9156,7 @@ mod tests {
         // The focused right pane runs `cat -v` under a process named like a Nix `wrapProgram`
         // binary (`.cat-wrapped`); the tty echoes a key written to it as `^[[…`.
         let wrapped = srv.dir().join(".cat-wrapped");
-        std::fs::write(&wrapped, "#!/bin/sh\necho ready\ncat -v\n").unwrap();
-        std::fs::set_permissions(
-            &wrapped,
-            std::os::unix::fs::PermissionsExt::from_mode(0o755),
-        )
-        .unwrap();
+        crate::testing::write_script(&wrapped, "#!/bin/sh\necho ready\ncat -v\n");
         let right = match rpc(ClientMsg::SplitPane {
             session: Some("pt".into()),
             pane: Some(left),

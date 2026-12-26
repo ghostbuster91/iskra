@@ -317,7 +317,6 @@ pub fn retry_delay(attempts: u32) -> Duration {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::fs::PermissionsExt;
 
     #[test]
     fn open_tunnel_distinguishes_protocol_mismatch_from_unreachable() {
@@ -326,12 +325,10 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let write_cli = |name: &str, code: i32, msg: &str| {
             let path = dir.join(name);
-            std::fs::write(
+            iskra_server::testing::write_script(
                 &path,
-                format!("#!/bin/sh\necho 'error: {msg}' >&2\nexit {code}\n"),
-            )
-            .unwrap();
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+                &format!("#!/bin/sh\necho 'error: {msg}' >&2\nexit {code}\n"),
+            );
             path
         };
 
