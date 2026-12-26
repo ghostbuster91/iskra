@@ -751,6 +751,8 @@ struct ServerState {
     event_subscriber_count: usize,
     /// Clients whose [`ClientConn::write_failed`] was set in this loop turn.
     unwritable_clients: Vec<ClientId>,
+    /// While a batch of terminal events is handled: the sessions whose layout is sent after it.
+    deferred_layouts: Option<Vec<SessionId>>,
     next_event_seq: u64,
     dirty_panes: HashSet<PaneId>,
     dirty_scratch: Vec<PaneId>,
@@ -873,6 +875,7 @@ impl ServerState {
             next_attach_seq: 1,
             event_subscriber_count: 0,
             unwritable_clients: Vec::new(),
+            deferred_layouts: None,
             next_event_seq: 1,
             dirty_panes: HashSet::new(),
             dirty_scratch: Vec::new(),
@@ -5595,6 +5598,20 @@ impl ServerState {
         session_id: SessionId,
         events: Vec<TerminalEvent>,
     ) {
+        // One read can hold thousands of reports, and a layout is far larger than a report.
+        self.deferred_layouts = Some(Vec::new());
+        self.handle_terminal_events(pane_id, session_id, events);
+        for sid in self.deferred_layouts.take().unwrap_or_default() {
+            self.broadcast_layout_and_frames(sid, false);
+        }
+    }
+
+    fn handle_terminal_events(
+        &mut self,
+        pane_id: PaneId,
+        session_id: SessionId,
+        events: Vec<TerminalEvent>,
+    ) {
         let tab_id = self.panes.get(&pane_id).and_then(|p| p.tab_id);
         for ev in events {
             match ev {
@@ -7399,6 +7416,12 @@ impl ServerState {
     }
 
     fn broadcast_layout_and_frames(&mut self, session_id: SessionId, force_full_frames: bool) {
+        if !force_full_frames && let Some(deferred) = &mut self.deferred_layouts {
+            if !deferred.contains(&session_id) {
+                deferred.push(session_id);
+            }
+            return;
+        }
         self.broadcast_overview_if_needed();
         self.broadcast_session_layout_and_frames(session_id, force_full_frames);
     }
