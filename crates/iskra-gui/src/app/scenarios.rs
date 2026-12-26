@@ -2,6 +2,7 @@
 //! GUI decoded and on the platform effects it asked for.
 
 use std::rc::Rc;
+use std::time::{Duration, Instant};
 
 use iskra_proto::{
     ClientMsg, Direction, PaneId, ServerMsg, TabId, WireAgentState, WireHostOp, WireTurnOp,
@@ -2977,6 +2978,111 @@ fn a_prompt_that_needs_an_answer_stays_open_when_confirmed_blank() {
     );
 }
 
+fn cli_input(title: &str) -> ClientMsg {
+    ClientMsg::RequestUiPrompt {
+        session: None,
+        prompt: WireUiPromptKind::Input {
+            title: title.to_string(),
+            placeholder: None,
+            initial_value: String::new(),
+            confirm_label: None,
+            password: false,
+            required: false,
+        },
+    }
+}
+
+#[test]
+fn a_scripted_prompt_waits_for_the_line_being_typed() {
+    let mut h = Harness::start("a_scripted_prompt_waits_for_the_line_being_typed");
+    h.wait_prompt();
+    h.type_text("echo first");
+    // However long the prompt takes to arrive on a busy machine, the user has not paused.
+    assert!(h.core().typed_at.is_some());
+    h.core_mut().typed_at = Some(Instant::now() + Duration::from_secs(60));
+    let mut cli = h.cli_send(&cli_input("From a script"));
+    h.wait_until("the prompt to be held back", |core, _| {
+        (core.held_prompts.len() == 1).then_some(())
+    });
+    assert!(h.core().modal.is_none());
+    h.type_text("-second\n");
+    h.wait_line("first-second");
+    h.wait_until("the prompt once the line is entered", |core, _| {
+        core.modal.as_ref().map(|_| ())
+    });
+    h.type_text("answer\n");
+    let ServerMsg::UiPromptResponse { result, .. } = Harness::cli_reply(&mut cli) else {
+        panic!("expected an answer");
+    };
+    assert_eq!(
+        result,
+        WireUiPromptResult::Submitted {
+            values: vec!["answer".to_string()],
+            indices: Vec::new(),
+        }
+    );
+}
+
+#[test]
+fn a_note_being_written_comes_back_after_a_scripted_prompt() {
+    let mut h = Harness::start("a_note_being_written_comes_back_after_a_scripted_prompt");
+    h.wait_prompt();
+    h.type_text("echo quoted\n");
+    h.wait_line("quoted");
+    let pane = h.core().focused_pane.expect("attached");
+    h.core_mut().begin_note(pane, "quoted");
+    h.type_text("half a no");
+    let mut cli = h.cli_send(&cli_input("From a script"));
+    let origin = |core: &super::AppCore| core.modal.as_ref().map(|m| m.origin.clone());
+    h.wait_until("the prompt after a pause", |core, _| {
+        matches!(origin(core)?, ModalOrigin::Remote(_)).then_some(())
+    });
+    h.key("escape");
+    Harness::cli_reply(&mut cli);
+    h.wait_until("the note again", |core, _| {
+        (origin(core)? == ModalOrigin::ReplyNote).then_some(())
+    });
+    h.type_text("te\n");
+    h.wait_until("the whole note", |core, _| {
+        (core.reply_notes.get(&pane)?.first()?.note == "half a note").then_some(())
+    });
+}
+
+#[test]
+fn two_lua_runs_that_ask_until_answered_take_turns() {
+    let config = r#"
+local iskra = require("iskra")
+local function ask(title)
+  return function()
+    local answer
+    repeat answer = iskra.ui.input({ prompt = title, required = true }) until answer
+    iskra.window.toast(title, answer)
+  end
+end
+iskra.action("one", ask("One"))
+iskra.action("two", ask("Two"))
+return {}
+"#;
+    let mut h = Harness::start_with_lua_config(
+        "two_lua_runs_that_ask_until_answered_take_turns",
+        config,
+        &[],
+    );
+    h.wait_prompt();
+    for action in 0..2 {
+        h.core_mut().run_lua_action(action);
+    }
+    for title in ["One", "Two"] {
+        h.wait_until(title, |core, _| match &core.modal.as_ref()?.kind {
+            ModalKind::Input(input) => (input.title == title).then_some(()),
+            ModalKind::Pick(_) => None,
+        });
+        h.type_text("yes\n");
+        assert_eq!(wait_toast_body(&mut h, title), "yes");
+    }
+    assert_eq!(h.core().lua.as_ref().map(|lua| lua.waiting()), Some(0));
+}
+
 #[test]
 fn a_reply_counts_only_from_the_server_that_was_asked() {
     let mut h = Harness::start("a_reply_counts_only_from_the_server_that_was_asked");
@@ -3750,8 +3856,8 @@ return { keys = { leader_bindings = { x = "lua:reload-then-tint", p = "lua:promp
     assert_eq!(h.core().chrome_colors.active_border, config_border);
     assert_eq!(h.core().config.theme.name, "kanagawa");
 
-    // Replacing a Lua prompt whose cancel branch opens a follow-up prompt installs the follow-up
-    // prompt cleanly and cancels the incoming prompt instead of clobbering the follow-up.
+    // A Lua prompt that is replaced answers nil. The one its action asks next waits for the
+    // prompt that took its place.
     h.key("ctrl+b");
     h.key("p");
     h.wait_until("first Lua prompt", |core, _| {
@@ -3772,27 +3878,24 @@ return { keys = { leader_bindings = { x = "lua:reload-then-tint", p = "lua:promp
             required: false,
         },
     });
-    // Pump until the CLI prompt is received, cancels the first Lua prompt, and is replaced by the
-    // Lua action's fallback prompt.
-    h.wait_until("fallback Lua prompt replaces CLI prompt", |core, _| {
-        let modal = core.modal.as_ref()?;
-        matches!(modal.origin, ModalOrigin::Lua(_))
-            .then(|| {
-                matches!(
-                    &modal.kind,
-                    crate::palette::ModalKind::Input(input) if input.title == "Fallback"
-                )
-            })
-            .filter(|&ok| ok)
-            .map(|_| ())
+    let title = |core: &super::AppCore| match &core.modal.as_ref()?.kind {
+        ModalKind::Input(input) => Some(input.title.clone()),
+        ModalKind::Pick(_) => None,
+    };
+    h.wait_until("the CLI prompt, with the fallback behind it", |core, _| {
+        (title(core)? == "From CLI" && core.lua_prompts.len() == 1).then_some(())
     });
+    h.type_text("mine\n");
     assert!(matches!(
         Harness::cli_reply(&mut cli),
         ServerMsg::UiPromptResponse {
-            result: WireUiPromptResult::Cancelled { .. },
+            result: WireUiPromptResult::Submitted { .. },
             ..
         }
     ));
+    h.wait_until("the fallback prompt", |core, _| {
+        (title(core)? == "Fallback").then_some(())
+    });
     h.key("escape");
     assert_eq!(wait_toast_body(&mut h, "Fallback"), "cancelled");
     assert!(h.core().modal.is_none());

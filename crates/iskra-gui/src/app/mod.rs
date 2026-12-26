@@ -303,6 +303,9 @@ pub fn unix_now_ms() -> u64 {
 }
 
 pub const FONT_ZOOM_STEP_PT: f32 = 1.0;
+/// No key for this long means the user is not in the middle of a line.
+const TYPING_PAUSE: Duration = Duration::from_millis(1000);
+
 /// Columns one resize key press adds to or takes from the focused sidebar.
 const SIDEBAR_RESIZE_STEP_COLS: i16 = 2;
 
@@ -465,6 +468,15 @@ pub struct AppCore {
     /// Runs of actions waiting for the answer to a prompt they opened; only one can be the
     /// open modal.
     pub lua_prompts: Vec<TaskId>,
+    /// The ones among them that wait for the open modal to close.
+    lua_prompt_queue: VecDeque<(TaskId, UiModal)>,
+    /// A note being written when a prompt took its place.
+    modal_aside: Option<UiModal>,
+    /// Prompts of `iskra input`/`pick` that came while the user was typing. They open once the
+    /// line is entered or the user pauses, so that the rest of it does not answer them.
+    held_prompts: VecDeque<UiModal>,
+    /// When the user last typed a character of a line that is not entered yet.
+    typed_at: Option<Instant>,
     /// Sliding 1-second window `(start, count)` bounding Lua event handler bursts.
     lua_event_burst: (Instant, u32),
     /// When the rate-limited `"Lua events busy"` toast was last shown.
@@ -850,6 +862,10 @@ impl AppCore {
             lua_generation: 0,
             next_lua_task: 0,
             lua_prompts: Vec::new(),
+            lua_prompt_queue: VecDeque::new(),
+            modal_aside: None,
+            held_prompts: VecDeque::new(),
+            typed_at: None,
             lua_event_burst: (Instant::now(), 0),
             lua_event_busy_toast_at: None,
             window_override: WindowOverride::default(),
@@ -1099,6 +1115,11 @@ impl AppCore {
             self.shader_frame_pending = true;
         }
         self.tick_agent_clock();
+        if self.typing_until().is_none() {
+            while let Some(prompt) = self.held_prompts.pop_front() {
+                self.open_prompt(prompt);
+            }
+        }
         self.sync_lua_prompts();
         self.sync_held_view();
         self.retry_servers(now);
@@ -2640,6 +2661,14 @@ impl AppCore {
                     .max(Duration::from_millis(1)),
             );
         }
+        if !self.held_prompts.is_empty() {
+            let until = self.typing_until().unwrap_or_else(Instant::now);
+            clamp(
+                until
+                    .saturating_duration_since(Instant::now())
+                    .max(Duration::from_millis(1)),
+            );
+        }
         if let Some(due) = self.next_server_deadline() {
             clamp(
                 due.saturating_duration_since(Instant::now())
@@ -3296,9 +3325,15 @@ impl AppCore {
             | ServerMsg::PaneRpcCancel { .. }
             | ServerMsg::PaneRpcEnded { .. } => {}
             ServerMsg::UiPromptRequest { id, prompt } => {
-                self.open_prompt(UiModal::from_wire(id, prompt));
+                let prompt = UiModal::from_wire(id, prompt);
+                if self.typing_until().is_some() {
+                    self.held_prompts.push_back(prompt);
+                } else {
+                    self.open_prompt(prompt);
+                }
             }
             ServerMsg::UiPromptCancel { id } => {
+                self.held_prompts.retain(|p| p.remote_id() != Some(id));
                 if self.modal.as_ref().and_then(UiModal::remote_id) == Some(id) {
                     self.modal = None;
                     self.request_redraw();
@@ -4460,8 +4495,17 @@ impl AppCore {
     fn replace_modal(&mut self, modal: UiModal) {
         let prev = self.modal.replace(modal);
         self.request_redraw();
-        if let Some(prev) = prev {
-            self.modal_dropped(prev.origin, "replaced");
+        match prev {
+            // Resuming the run here could open a prompt in the middle of opening this one.
+            // `sync_lua_prompts` finds it.
+            Some(UiModal {
+                origin: ModalOrigin::Lua(_),
+                ..
+            })
+            | None => {}
+            // Holds text the user wrote: back once this one is done.
+            Some(note) if note.origin == ModalOrigin::ReplyNote => self.modal_aside = Some(note),
+            Some(prev) => self.modal_dropped(prev.origin, "replaced"),
         }
     }
 
@@ -6189,6 +6233,13 @@ impl AppCore {
     }
 
     pub fn handle_key_tagged(&mut self, event: KeyInput, action: WireKeyAction, tag: &str) {
+        if action != WireKeyAction::Release && !is_modifier_key(event.key) {
+            let m = &self.modifiers;
+            let types = !m.ctrl && !m.alt && !m.logo && !self.keys.is_leader_active();
+            let text = event.utf8.as_deref().is_some_and(|t| !t.is_empty());
+            let ends = matches!(event.key, Key::Enter | Key::NumpadEnter | Key::Escape);
+            self.typed_at = (types && text && !ends).then(Instant::now);
+        }
         if self.show_overlay {
             self.handle_overlay_key(&event, action);
             return;
@@ -7074,7 +7125,13 @@ impl AppCore {
             }
             Step::Waiting(HostRequest::Prompt(prompt)) => {
                 self.lua_prompts.push(task);
-                self.open_prompt(UiModal::prompt(ModalOrigin::Lua(task), prompt));
+                let prompt = UiModal::prompt(ModalOrigin::Lua(task), prompt);
+                if self.modal.is_some() {
+                    // Two runs that ask until they get an answer would replace each other forever.
+                    self.lua_prompt_queue.push_back((task, prompt));
+                } else {
+                    self.open_prompt(prompt);
+                }
             }
             Step::Waiting(
                 HostRequest::Wait(_) | HostRequest::OpenEvents(_) | HostRequest::NextEvent { .. },
@@ -7092,6 +7149,12 @@ impl AppCore {
         }
     }
 
+    /// Until when the user counts as being in the middle of a line, if they are.
+    fn typing_until(&self) -> Option<Instant> {
+        let until = self.typed_at? + TYPING_PAUSE;
+        (Instant::now() < until).then_some(until)
+    }
+
     /// Show a prompt someone waits on (`iskra input`/`pick`, a Lua action) over whatever the
     /// window was doing; a modal it replaces is answered as cancelled.
     fn open_prompt(&mut self, modal: UiModal) {
@@ -7105,13 +7168,7 @@ impl AppCore {
         self.mouse_drag = None;
         self.mouse_captured_pane = None;
         self.pointer_buttons_down = 0;
-        // Install the new modal before notifying the replaced one, because cancelling a Lua
-        // prompt resumes its action synchronously (and may reload the config or open another).
-        let prev = self.modal.replace(modal);
-        self.request_redraw();
-        if let Some(prev) = prev {
-            self.modal_dropped(prev.origin, "replaced");
-        }
+        self.replace_modal(modal);
     }
 
     /// Resume a run of an action with the answer it waited for.
@@ -7158,10 +7215,23 @@ impl AppCore {
             .lua_prompts
             .iter()
             .copied()
-            .filter(|&t| Some(t) != shown)
+            .filter(|&t| Some(t) != shown && !self.lua_prompt_queue.iter().any(|(q, _)| *q == t))
             .collect();
         for task in closed {
             self.modal_dropped(ModalOrigin::Lua(task), "closed");
+        }
+        if self.modal.is_none()
+            && let Some(aside) = self.modal_aside.take()
+        {
+            self.modal = Some(aside);
+            self.request_redraw();
+        }
+        while self.modal.is_none()
+            && let Some((task, prompt)) = self.lua_prompt_queue.pop_front()
+        {
+            if self.lua_prompts.contains(&task) {
+                self.open_prompt(prompt);
+            }
         }
     }
 
@@ -7190,6 +7260,7 @@ impl AppCore {
             .retain(|_, r| !matches!(r, PendingRequest::Lua(_)));
         self.lua_task_server.clear();
         self.lua_prompts.clear();
+        self.lua_prompt_queue.clear();
         if matches!(
             self.modal.as_ref().map(|m| &m.origin),
             Some(ModalOrigin::Lua(_))

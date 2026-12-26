@@ -1187,6 +1187,8 @@ impl AppCore {
             // A prompt of the old server was cancelled by it on `Leave`.
             self.modal = None;
         }
+        self.modal_aside = None;
+        self.held_prompts.clear();
         self.request_redraw();
     }
 

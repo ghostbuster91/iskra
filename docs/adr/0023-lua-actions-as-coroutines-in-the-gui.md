@@ -46,7 +46,9 @@ stop drawing frames while it does:
    variables anyway). A workspace tells a reviewer `AGENT_PANE=7` before it starts.
 5. **Prompts are the GUI's own modal.** `iskra.ui.*` opens the modal `iskra input`/`pick` use,
    with `ModalOrigin::Lua(task)`; submitting resumes the run with the answer, and closing it (or
-   anything replacing it, found once per loop iteration) resumes it with `nil`.
+   anything replacing it, found once per loop iteration) resumes it with `nil`. *Amended
+   2026-12-26:* a prompt never replaces an open modal, it waits for that one to close. Two runs that
+   ask until they get an answer would otherwise replace each other forever.
 6. **The window changes without waiting.** `iskra.window.toast`, `set_theme`/`reset_theme`,
    `set_chrome`/`reset_chrome`, `set_shader`/`reset_shader` and `iskra.action_run` queue a
    `WindowCommand`, carried out after the step. Chrome is laid over the config's
