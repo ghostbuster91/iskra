@@ -282,7 +282,7 @@
           '';
 
           # Headless sway, lavapipe and a pinned font, so it runs the same with or without a GPU
-          # or a desktop session. Artifacts go to $ISKRA_E2E_OUT (default target/e2e-wayland).
+          # or a desktop session. Artifacts go to $ISKRA_E2E_OUT/e2e-wayland (default target/e2e-wayland).
           e2eWaylandRunner = pkgs.writeShellScript "iskra-e2e-wayland" ''
             export PATH=${
               pkgs.lib.makeBinPath [

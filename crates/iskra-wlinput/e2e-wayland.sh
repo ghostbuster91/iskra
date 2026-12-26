@@ -14,7 +14,7 @@
 #
 # Needs iskra-gui, iskra-server and iskra in $ISKRA_BIN_DIR, iskra-wlinput there or at $ISKRA_WLINPUT, and a Vulkan driver; set
 # VK_ICD_FILENAMES to lavapipe's ICD when there is no GPU. Screenshots and logs go to
-# $ISKRA_E2E_OUT (default target/e2e-wayland). Exits non-zero if any check fails.
+# $ISKRA_E2E_OUT/e2e-wayland (default target/e2e-wayland). Exits non-zero if any check fails.
 #
 # The session is isolated: private XDG_RUNTIME_DIR and XDG_STATE_HOME, socket and config,
 # SHELL=/bin/sh, no session bus, and a stub xdg-open first on PATH, so nothing reaches the
@@ -22,7 +22,8 @@
 set -euo pipefail
 
 BIN="$(cd "${ISKRA_BIN_DIR:-target/debug}" && pwd)"
-OUT="${ISKRA_E2E_OUT:-target/e2e-wayland}"
+# Emptied below, so always a directory of its own.
+OUT="${ISKRA_E2E_OUT:-target}/e2e-wayland"
 WLINPUT="${ISKRA_WLINPUT:-$BIN/iskra-wlinput}"
 for b in "$BIN/iskra-gui" "$BIN/iskra-server" "$BIN/iskra" "$WLINPUT"; do
   [ -x "$b" ] || { echo "missing $b (cargo build --workspace?)" >&2; exit 2; }
