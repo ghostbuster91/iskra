@@ -640,6 +640,9 @@ struct ClientConn {
     /// Panes whose frames this client was left out of while it did not read, so that the pane's
     /// other viewers go on. It is sent a full frame of each once it has caught up.
     missed: Vec<PaneId>,
+    /// Why nothing can be sent to this client any more. It stays until the end of the loop turn,
+    /// when what it sent before it went away has been handled.
+    write_failed: Option<String>,
     next_frame_seq: u64,
     /// Kitty images already delivered to this client.
     images: ClientImages,
@@ -670,6 +673,26 @@ impl ClientConn {
 /// How long a viewer may leave a frame unacknowledged, or unread, before the pane's next frame
 /// stops waiting for it.
 const FRAME_WATCHDOG: Duration = Duration::from_millis(50);
+
+/// Queue `msg`. One that is too large for a frame is replaced by an error: nothing of it was
+/// queued, so the connection is still good, and whoever asked must hear that there is no answer.
+fn enqueue_or_say_why(
+    writer: &mut FrameWriter,
+    client_id: ClientId,
+    msg: &ServerMsg,
+) -> io::Result<usize> {
+    writer.enqueue(msg).or_else(|e| {
+        let message = format!("{}: {e}", msg.name());
+        log_line!("[iskra] client={client_id} not sent: {message}");
+        writer.enqueue(&match msg {
+            ServerMsg::Reply { id, .. } => ServerMsg::Reply {
+                id: *id,
+                reply: WireReply::Error { message },
+            },
+            _ => ServerMsg::Error { message },
+        })
+    })
+}
 
 /// What became of typing a mailbox message into its pane.
 enum MailToPty {
@@ -720,6 +743,8 @@ struct ServerState {
     next_note_id: u64,
     next_attach_seq: u64,
     event_subscriber_count: usize,
+    /// Clients whose [`ClientConn::write_failed`] was set in this loop turn.
+    unwritable_clients: Vec<ClientId>,
     next_event_seq: u64,
     dirty_panes: HashSet<PaneId>,
     dirty_scratch: Vec<PaneId>,
@@ -841,6 +866,7 @@ impl ServerState {
             next_note_id: 1,
             next_attach_seq: 1,
             event_subscriber_count: 0,
+            unwritable_clients: Vec::new(),
             next_event_seq: 1,
             dirty_panes: HashSet::new(),
             dirty_scratch: Vec::new(),
@@ -880,19 +906,12 @@ impl ServerState {
         let token = self
             .loop_handle
             .insert_source(source, move |readiness, _, state: &mut ServerState| {
-                let result = if readiness.writable {
-                    state.handle_client_writable(client_id)
-                } else {
-                    Ok(())
+                if readiness.writable {
+                    state.handle_client_writable(client_id);
                 }
-                .and_then(|()| {
-                    if readiness.readable {
-                        state.handle_client_readable(client_id)
-                    } else {
-                        Ok(())
-                    }
-                });
-                if let Err(reason) = result {
+                if readiness.readable
+                    && let Err(reason) = state.handle_client_readable(client_id)
+                {
                     state.disconnect_client(client_id, &reason);
                     return Ok(PostAction::Remove);
                 }
@@ -921,6 +940,7 @@ impl ServerState {
                 in_flight_frame: None,
                 blocked_since: None,
                 missed: Vec::new(),
+                write_failed: None,
                 next_frame_seq: 1,
                 images: ClientImages::default(),
                 frame_interval: None,
@@ -933,18 +953,41 @@ impl ServerState {
         Ok(())
     }
 
-    /// Flush queued output. `Err` carries the reason to drop the client.
-    fn handle_client_writable(&mut self, client_id: ClientId) -> Result<(), String> {
+    /// Flush queued output.
+    fn handle_client_writable(&mut self, client_id: ClientId) {
         let Some(client) = self.clients.get_mut(&client_id) else {
-            return Err("unknown client".to_string());
+            return;
         };
-        if client.writer.is_empty() {
-            return Ok(());
+        if !client.writer.is_empty()
+            && let Err(e) = client.writer.flush_nonblocking(&mut &*client.stream)
+        {
+            self.client_write_failed(client_id, format!("write failed: {e}"));
         }
-        client
-            .writer
-            .flush_nonblocking(&mut &*client.stream)
-            .map_err(|e| format!("write failed: {e}"))
+    }
+
+    /// The client does not take output any more. It may have sent something before it went away,
+    /// a last answer say, so [`Self::drop_unwritable_clients`] looks for that before it goes.
+    fn client_write_failed(&mut self, client_id: ClientId, reason: String) {
+        if let Some(client) = self.clients.get_mut(&client_id)
+            && client.write_failed.is_none()
+        {
+            client.write_failed = Some(reason);
+            client.writer = FrameWriter::new();
+            self.unwritable_clients.push(client_id);
+        }
+    }
+
+    /// Handle what is left to read from clients whose output failed, then drop them.
+    fn drop_unwritable_clients(&mut self) {
+        // Dropping one can write to others, and that can fail as well.
+        while let Some(client_id) = self.unwritable_clients.pop() {
+            let _ = self.handle_client_readable(client_id);
+            let Some(client) = self.clients.get_mut(&client_id) else {
+                continue;
+            };
+            let reason = client.write_failed.take().unwrap_or_default();
+            self.disconnect_client(client_id, &reason);
+        }
     }
 
     /// Read and handle every complete message. `Err` carries the reason to drop the client.
@@ -1451,27 +1494,25 @@ impl ServerState {
         let Some(client) = self.clients.get_mut(&client_id) else {
             return;
         };
+        if client.write_failed.is_some() {
+            return;
+        }
         if !client.writer.is_empty()
             && let Err(e) = client.writer.flush_nonblocking(&mut &*client.stream)
         {
-            self.disconnect_client(client_id, &format!("write failed: {e}"));
+            self.client_write_failed(client_id, format!("write failed: {e}"));
             return;
         }
         if client.writer.pending_bytes() > MAX_CLIENT_OUTBOUND_BUFFER_BYTES {
             self.disconnect_client(client_id, "client outbound buffer exceeded limit");
             return;
         }
-        let result = client
-            .writer
-            .enqueue(msg)
-            .map_err(|e| format!("encode {} failed: {e}", msg.name()))
-            .and_then(|len| {
-                client
-                    .writer
-                    .flush_nonblocking(&mut &*client.stream)
-                    .map(|()| len)
-                    .map_err(|e| format!("write failed: {e}"))
-            });
+        let result = enqueue_or_say_why(&mut client.writer, client_id, msg).and_then(|len| {
+            client
+                .writer
+                .flush_nonblocking(&mut &*client.stream)
+                .map(|()| len)
+        });
         match result {
             Ok(len) => {
                 if self.debug_ipc.enabled() && self.debug_ipc.logs(msg.is_high_frequency()) {
@@ -1485,7 +1526,7 @@ impl ServerState {
                     self.disconnect_client(client_id, "client outbound buffer exceeded limit");
                 }
             }
-            Err(reason) => self.disconnect_client(client_id, &reason),
+            Err(e) => self.client_write_failed(client_id, format!("write failed: {e}")),
         }
     }
 
@@ -1500,7 +1541,7 @@ impl ServerState {
         }
         if let Some(failed) = failed {
             for (id, e) in failed {
-                self.disconnect_client(id, &format!("write failed: {e}"));
+                self.client_write_failed(id, format!("write failed: {e}"));
             }
         }
     }
@@ -7095,6 +7136,7 @@ impl ServerState {
         let mut stats = crate::kitty::SyncStats::default();
         if let (Some(pane), Some(client)) =
             (self.panes.get(&pane_id), self.clients.get_mut(&client_id))
+            && client.write_failed.is_none()
         {
             let stream = Rc::clone(&client.stream);
             // A scrolled view references the images under it, not the ones on the active area.
@@ -7123,7 +7165,7 @@ impl ServerState {
             }
         }
         if let Some(reason) = sync_failed {
-            self.disconnect_client(client_id, &reason);
+            self.client_write_failed(client_id, reason);
             return 0;
         }
         if stats.msgs > 0
@@ -8248,6 +8290,7 @@ pub fn run_server_with_options(
         state.flush_all_clients();
         state.update_lagging_clients(now);
         state.broadcast_dirty_panes(now);
+        state.drop_unwritable_clients();
     }
 
     Ok(())
@@ -13925,6 +13968,56 @@ mod tests {
         let reply = reply.expect("reply message");
         assert!(reply.from_human);
         assert_eq!(reply.body, "VERIFIED_ANSWER");
+    }
+
+    #[test]
+    fn what_a_client_sent_before_it_went_away_is_handled() {
+        let srv = TestServer::start();
+        let mut ctl = srv.connect();
+        let new_session = |name: String| ClientMsg::NewSession {
+            name,
+            cols: 40,
+            rows: 6,
+            cwd: None,
+            command: vec!["sleep".into(), "30".into()],
+            pinned: true,
+            hidden: true,
+        };
+        // It never reads the replies, so its end is a reset, or its replies fail, by turns.
+        for i in 0..20 {
+            let mut hasty = srv.connect();
+            for part in ["a", "b", "c"] {
+                write_frame_blocking(&mut hasty, &new_session(format!("{part}{i}"))).unwrap();
+            }
+            drop(hasty);
+        }
+        crate::testing::wait_until("every session", || {
+            match rpc(&mut ctl, &ClientMsg::ListSessions) {
+                ServerMsg::Sessions(list) => (list.len() == 60).then_some(()),
+                other => panic!("expected Sessions, got {other:?}"),
+            }
+        });
+    }
+
+    #[test]
+    fn an_answer_that_is_too_large_is_an_error_not_the_end() {
+        let huge = WireReply::ExtractedText {
+            pane: PaneId(1),
+            text: "x".repeat(iskra_proto::framing::MAX_FRAME_LEN + 1),
+        };
+        let mut writer = FrameWriter::new();
+        let id = RequestId(7);
+        enqueue_or_say_why(&mut writer, 1, &ServerMsg::Reply { id, reply: huge }).unwrap();
+        enqueue_or_say_why(&mut writer, 1, &ServerMsg::Ok).unwrap();
+        let mut wire = Vec::new();
+        writer.flush_nonblocking(&mut wire).unwrap();
+        let mut wire = &wire[..];
+        assert!(matches!(
+            read_frame_blocking(&mut wire).unwrap(),
+            Some(ServerMsg::Reply { id: RequestId(7), reply: WireReply::Error { message } })
+                if message.contains("MAX_FRAME_LEN")
+        ));
+        assert_eq!(read_frame_blocking(&mut wire).unwrap(), Some(ServerMsg::Ok));
     }
 
     #[test]

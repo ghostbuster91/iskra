@@ -119,7 +119,7 @@ pub enum ReadStatus {
     /// [`FrameReader::next_message`] / [`FrameReader::next_message_sized`] and call
     /// [`FrameReader::read_step`] again (required under edge-triggered epoll).
     BufferFull,
-    /// Peer closed the connection (EOF).
+    /// Peer closed the connection (EOF or a reset). Complete messages may still be buffered.
     Eof,
 }
 
@@ -216,6 +216,9 @@ impl FrameReader {
                     return Ok(ReadStatus::WouldBlock);
                 }
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                // A peer that closes without having read everything it was sent. What it sent
+                // itself has been read by now.
+                Err(e) if e.kind() == io::ErrorKind::ConnectionReset => return Ok(ReadStatus::Eof),
                 Err(e) => return Err(e),
             }
         }
@@ -337,5 +340,32 @@ impl FrameWriter {
             self.offset = 0;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ClientMsg;
+    use std::os::unix::net::UnixStream;
+
+    /// Linux reports a peer that closes with unread data as a reset, after what it wrote.
+    #[test]
+    fn what_a_peer_wrote_is_read_when_it_closes_without_reading() {
+        let (mut ours, mut theirs) = UnixStream::pair().unwrap();
+        ours.set_nonblocking(true).unwrap();
+        ours.write_all(b"never read").unwrap();
+        write_frame_blocking(&mut theirs, &ClientMsg::ListSessions).unwrap();
+        drop(theirs);
+
+        let mut reader = FrameReader::new();
+        assert!(matches!(
+            reader.read_step(&mut ours).unwrap(),
+            ReadStatus::Eof
+        ));
+        assert_eq!(
+            reader.next_message::<ClientMsg>().unwrap(),
+            Some(ClientMsg::ListSessions)
+        );
     }
 }
