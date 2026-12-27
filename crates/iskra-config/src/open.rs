@@ -994,6 +994,10 @@ pub fn spawn_request(
     }
 }
 
+/// How long opening waits for the pane that serves the method, which may be stopped, before it goes
+/// on with what comes next.
+pub const RPC_TIMEOUT_MS: u32 = 5_000;
+
 /// The params of an `open` RPC call: `{ "path", "line", "col", "uri", "kind" }`.
 pub fn rpc_params_json(t: &ResolvedTarget) -> String {
     serde_json::json!({

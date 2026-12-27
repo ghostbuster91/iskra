@@ -14,9 +14,9 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use iskra_config::open::{
-    Builtin, OpenAction, OpenRule, ParsedTarget, Placement, ResolvedTarget, RpcScope, SpawnSite,
-    TargetKind, desktop_address, expand_open_argv, find_rpc_pane, pane_cwd, parse_open_target,
-    popup_is_open, rpc_params_json, spawn_request, target_name,
+    Builtin, OpenAction, OpenRule, ParsedTarget, Placement, RPC_TIMEOUT_MS, ResolvedTarget,
+    RpcScope, SpawnSite, TargetKind, desktop_address, expand_open_argv, find_rpc_pane, pane_cwd,
+    parse_open_target, popup_is_open, rpc_params_json, spawn_request, target_name,
 };
 use iskra_config::{CommandTarget, Config};
 use iskra_lua::{
@@ -882,6 +882,7 @@ impl Opener {
             pane,
             method: method.to_string(),
             params_json: rpc_params_json(t),
+            timeout_ms: Some(RPC_TIMEOUT_MS),
         })?;
         match reply {
             WireReply::PaneRpcResult(WirePaneRpcResult::Ok { .. }) => {}

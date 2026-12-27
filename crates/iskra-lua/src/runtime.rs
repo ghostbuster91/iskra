@@ -53,6 +53,9 @@ const MAX_EVENT_HANDLERS: usize = 128;
 const MAX_EVENT_FILTERS: usize = 64;
 /// Most target panes in a single `iskra.wait` call.
 const MAX_WAIT_PANES: usize = 256;
+/// How long `pane:call` waits when it is not told: as long as `iskra pane call`.
+const PANE_CALL_TIMEOUT: Duration = Duration::from_secs(30);
+
 /// Upper bound on `timeout` seconds passed to `iskra.wait` / `iskra.events`.
 const MAX_TIMEOUT_SECS: f64 = 86_400.0;
 
@@ -1679,11 +1682,14 @@ fn build_pane_call(args: MultiValue) -> Result<Pending, String> {
             serde_json::to_string(&json_val).map_err(|e| e.to_string())?
         }
     };
+    let opts = Opts::new(table_arg(args.next(), "options")?, &["timeout"])?;
+    let timeout = parse_timeout(&opts)?.unwrap_or(PANE_CALL_TIMEOUT);
     Ok(server(
         WireRequest::CallPaneMethod {
             pane,
             method,
             params_json,
+            timeout_ms: Some(u32::try_from(timeout.as_millis()).unwrap_or(u32::MAX)),
         },
         Answer::PaneRpc,
     ))

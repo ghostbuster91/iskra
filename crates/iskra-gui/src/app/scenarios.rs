@@ -9307,6 +9307,53 @@ fn hint_open_falls_back_to_pane_open_rpc_when_no_neovim_is_present() {
     );
 }
 
+/// A stopped editor keeps its methods and never answers.
+#[test]
+fn opening_a_file_goes_on_without_an_editor_that_does_not_answer() {
+    let mut h = Harness::start("opening_a_file_goes_on_without_an_editor_that_does_not_answer");
+    let server = Rc::clone(h.home_server());
+    let shell = h.wait_until("the shell pane", |core, _| core.focused_pane);
+    let shell_arg = shell.0.to_string();
+    let file = h.server_dir().join("demo.txt");
+    std::fs::write(&file, "text of demo\n").expect("write a file");
+    let run: Vec<String> = clean_nvim(&h).iter().map(|a| toml_str(a)).collect();
+    let config = h.server_dir().join("open.toml");
+    std::fs::write(&config, format!("[editor]\nrun = [{}]\n", run.join(", ")))
+        .expect("write the config");
+    let mut silent = std::process::Command::new(workspace_cli())
+        .args(["pane", "serve", "--pane", &shell_arg, "--method", "open"])
+        .env("ISKRA_SOCKET", server.socket())
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .expect("serve `open`");
+    h.wait_until("the method", |_, _| {
+        let (_, out) = run_cli(&server, None, &["pane", "caps", &shell_arg, "--json"]);
+        out.contains(r#""name":"open""#).then_some(())
+    });
+
+    let out = std::process::Command::new(workspace_cli())
+        .arg("open")
+        .arg(&file)
+        .env("ISKRA_SOCKET", server.socket())
+        .env("ISKRA_PANE", &shell_arg)
+        .env("ISKRA_CONFIG", &config)
+        .output()
+        .expect("run `iskra open`");
+    assert!(out.status.success(), "{out:?}");
+    h.wait_screen("the file in a new editor", |s| s.contains("text of demo"));
+
+    // The one that did not answer is told that the call is over.
+    let mut told = std::io::BufReader::new(silent.stdout.take().expect("its stdout"));
+    let mut lines = String::new();
+    for _ in 0..2 {
+        std::io::BufRead::read_line(&mut told, &mut lines).expect("read a line");
+    }
+    assert!(lines.contains(r#""type":"cancel""#), "{lines}");
+    drop(silent.stdin.take());
+    assert!(silent.wait().expect("the bridge").success());
+}
+
 /// The `[[open.rules]]`, a Lua opener and `iskra.open` of the scenario below. `@DIR@` is the
 /// directory holding the files.
 const OPEN_RULES_LUA: &str = r#"

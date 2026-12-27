@@ -270,6 +270,7 @@ fn reveal_via_pane_rpc(
                 pane: cand.pane,
                 method: "reveal".to_string(),
                 params_json: params_json.clone(),
+                timeout_ms: None,
             },
         };
         if write_frame_blocking(&mut stream, &req).is_err() {

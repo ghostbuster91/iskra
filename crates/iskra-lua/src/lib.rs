@@ -1745,12 +1745,14 @@ return {}
             pane,
             method,
             params_json,
+            timeout_ms,
         } = run.request()
         else {
             panic!("expected CallPaneMethod, got {:?}", run.request());
         };
         assert_eq!(pane, PaneId(7));
         assert_eq!(method, "open");
+        assert_eq!(timeout_ms, Some(30_000));
         let params: serde_json::Value = serde_json::from_str(&params_json).unwrap();
         assert_eq!(params["path"], "/repo/src/main.rs");
         assert_eq!(params["line"], 42);

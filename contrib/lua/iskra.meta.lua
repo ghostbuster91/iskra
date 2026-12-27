@@ -357,10 +357,12 @@ function Pane:set_state(entries, opts) end
 function Pane:clear_state(keys) end
 
 ---Invoke a named RPC method registered on the pane and return its decoded JSON result.
+---An error when it does not answer in `timeout` seconds (30 by default).
 ---@param method string
 ---@param params? any
+---@param opts? { timeout?: number }
 ---@return any
-function Pane:call(method, params) end
+function Pane:call(method, params, opts) end
 
 ---Focus the pane, selecting its tab.
 function Pane:focus() end

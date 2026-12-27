@@ -2399,11 +2399,13 @@ pub enum WireRequest {
     UnregisterPaneMethods { pane: PaneId, names: Vec<String> },
     /// Invoke a named RPC method registered on `pane` with validated RFC 8259 JSON `params_json`.
     /// Proxied by the daemon to the method's provider; answered with [`WireReply::PaneRpcResult`]
-    /// or `Error`.
+    /// or `Error`. A provider that does not answer in `timeout_ms` is told that the call is over,
+    /// and the caller gets the error `timeout`.
     CallPaneMethod {
         pane: PaneId,
         method: String,
         params_json: String,
+        timeout_ms: Option<u32>,
     },
     /// The conversation `pane` had before the daemon was started again, for `iskra resume`. It is
     /// given out once. Answered with [`WireReply::AgentSession`] or `Error`.
@@ -3627,6 +3629,7 @@ mod tests {
                 pane: PaneId(4),
                 method: "open".to_string(),
                 params_json: r#"{"path":"/src/main.rs"}"#.to_string(),
+                timeout_ms: None,
             },
         };
         let resp = ClientMsg::RespondPaneRpc {

@@ -464,14 +464,7 @@ local RPC_HANDLERS = {
   diagnostics = rpc_diagnostics,
 }
 
-local function handle_rpc_line(line)
-  local ok, msg = pcall(vim.json.decode, line)
-  if not ok or type(msg) ~= "table" then
-    return
-  end
-  if msg.type ~= "call" or type(msg.id) ~= "number" then
-    return
-  end
+local function handle_rpc_call(msg)
   local handler = RPC_HANDLERS[msg.method]
   if not handler then
     send_bridge({
@@ -499,6 +492,27 @@ local function handle_rpc_line(line)
       id = msg.id,
       result = result,
     })
+  end
+end
+
+-- Several lines come at once after Neovim was stopped (Ctrl+Z). A call whose caller has given up by
+-- then is not carried out: the file was opened in another way.
+local function handle_rpc_lines(lines)
+  local calls, cancelled = {}, {}
+  for _, line in ipairs(lines) do
+    local ok, msg = pcall(vim.json.decode, line)
+    if ok and type(msg) == "table" and type(msg.id) == "number" then
+      if msg.type == "call" then
+        table.insert(calls, msg)
+      elseif msg.type == "cancel" then
+        cancelled[msg.id] = true
+      end
+    end
+  end
+  for _, msg in ipairs(calls) do
+    if not cancelled[msg.id] then
+      handle_rpc_call(msg)
+    end
   end
 end
 
@@ -554,18 +568,21 @@ local function start_bridge(group)
       if not data then
         return
       end
+      local lines = {}
       for i, chunk in ipairs(data) do
         if i == 1 then
           bridge.buf = bridge.buf .. chunk
         else
           if bridge.buf ~= "" then
-            local line = bridge.buf
-            vim.schedule(function()
-              handle_rpc_line(line)
-            end)
+            table.insert(lines, bridge.buf)
           end
           bridge.buf = chunk
         end
+      end
+      if #lines > 0 then
+        vim.schedule(function()
+          handle_rpc_lines(lines)
+        end)
       end
     end,
     on_exit = function(id)

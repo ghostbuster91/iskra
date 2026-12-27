@@ -658,6 +658,7 @@ fn run_call(socket: &Path, args: &[String]) {
             pane,
             method: method.clone(),
             params_json,
+            timeout_ms: None,
         },
         timeout,
     ) {

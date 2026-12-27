@@ -12,9 +12,9 @@ use std::time::Duration;
 
 use iskra_config::CommandTarget;
 use iskra_config::open::{
-    Builtin, OpenAction, ParsedTarget, Placement, ResolvedTarget, RpcScope, SpawnSite, TargetKind,
-    desktop_address, expand_open_argv, find_rpc_pane, pane_cwd, parse_open_target, popup_is_open,
-    rpc_params_json, session_of, spawn_request,
+    Builtin, OpenAction, ParsedTarget, Placement, RPC_TIMEOUT_MS, ResolvedTarget, RpcScope,
+    SpawnSite, TargetKind, desktop_address, expand_open_argv, find_rpc_pane, pane_cwd,
+    parse_open_target, popup_is_open, rpc_params_json, session_of, spawn_request,
 };
 use iskra_lua::{
     ActionContext, MAX_WAITING_ACTIONS, OpenReport, OpenRequest, OpenerContext, OpenerOutcome,
@@ -371,6 +371,7 @@ impl AppCore {
                             pane,
                             method,
                             params_json: rpc_params_json(&t),
+                            timeout_ms: Some(RPC_TIMEOUT_MS),
                         },
                         PendingRequest::Open(id, OpenStep::Rpc(pane)),
                     ),
@@ -456,6 +457,7 @@ impl AppCore {
                             pane,
                             method: "open".to_string(),
                             params_json: rpc_params_json(&t),
+                            timeout_ms: Some(RPC_TIMEOUT_MS),
                         },
                         PendingRequest::Open(id, OpenStep::EditorRpc(pane)),
                     ),

@@ -54,7 +54,7 @@ use crate::key_names::NamedKey;
 use crate::kitty::{ClientImages, PaneKitty, graphics_options};
 use crate::layout::{RemoveOutcome, SplitNode, centered_popup_rect};
 use crate::outputs::{self, ListedOutputs};
-use crate::pane_caps::PaneCapsStore;
+use crate::pane_caps::{FinishedCall, PaneCapsStore};
 use crate::pty::{Pty, PtyExitStatus, PtySpawnConfig};
 use crate::restore::{
     SavedAgent, SavedPane, SavedSession, SavedShell, SavedTab, SessionStore, shell_was_left,
@@ -2344,8 +2344,12 @@ impl ServerState {
                         pane,
                         method,
                         params_json,
+                        timeout_ms,
                     },
-            } => self.dispatch_call_pane_method(client_id, id, pane, method, params_json),
+            } => {
+                let timeout = timeout_ms.map(|ms| Duration::from_millis(ms.into()));
+                self.dispatch_call_pane_method(client_id, id, pane, method, params_json, timeout);
+            }
             ClientMsg::Request {
                 id,
                 request:
@@ -7849,6 +7853,7 @@ impl ServerState {
         pane: PaneId,
         method: String,
         params_json: String,
+        timeout: Option<Duration>,
     ) {
         if !self.panes.contains_key(&pane) {
             self.send_to_client(
@@ -7876,6 +7881,9 @@ impl ServerState {
                         params_json: started.params_json,
                     },
                 );
+                if let Some(timeout) = timeout {
+                    self.end_pane_call_after(started.rpc_id, timeout);
+                }
             }
             Err(message) => {
                 self.send_to_client(
@@ -7889,6 +7897,36 @@ impl ServerState {
         }
     }
 
+    /// Answer a call for its provider when `timeout` passes without one: the provider may be
+    /// stopped, and its caller has something else to do then.
+    fn end_pane_call_after(&mut self, rpc_id: PaneRpcId, timeout: Duration) {
+        let timer = Timer::from_duration(timeout);
+        let armed = self
+            .loop_handle
+            .insert_source(timer, move |_, _, state: &mut ServerState| {
+                let Some((provider_id, finished)) = state.pane_caps.expire_call(rpc_id, timeout)
+                else {
+                    return TimeoutAction::Drop;
+                };
+                state.send_to_client(provider_id, &ServerMsg::PaneRpcCancel { id: rpc_id });
+                state.answer_pane_call(finished);
+                TimeoutAction::Drop
+            });
+        if let Err(e) = armed {
+            log_line!("[iskra-server] no deadline for a pane call: {e}");
+        }
+    }
+
+    fn answer_pane_call(&mut self, finished: FinishedCall) {
+        self.send_to_client(
+            finished.caller_id,
+            &ServerMsg::Reply {
+                id: finished.caller_request_id,
+                reply: WireReply::PaneRpcResult(finished.result),
+            },
+        );
+    }
+
     fn handle_respond_pane_rpc(
         &mut self,
         provider_id: ClientId,
@@ -7896,13 +7934,7 @@ impl ServerState {
         result: WirePaneRpcResult,
     ) {
         if let Some(finished) = self.pane_caps.finish_call(provider_id, rpc_id, result) {
-            self.send_to_client(
-                finished.caller_id,
-                &ServerMsg::Reply {
-                    id: finished.caller_request_id,
-                    reply: WireReply::PaneRpcResult(finished.result),
-                },
-            );
+            self.answer_pane_call(finished);
         }
     }
 
@@ -16348,6 +16380,7 @@ mod tests {
                     pane,
                     method: "open".to_string(),
                     params_json: r#"{"path":"/src/lib.rs"}"#.to_string(),
+                    timeout_ms: None,
                 },
             },
         )
@@ -16402,6 +16435,7 @@ mod tests {
                     pane,
                     method: "open".to_string(),
                     params_json: "{}".to_string(),
+                    timeout_ms: None,
                 },
             },
         )
@@ -16419,6 +16453,39 @@ mod tests {
             Some(ServerMsg::PaneRpcCancel { id: cancelled_id })
         );
 
+        // A provider that does not answer in the caller's time is told that the call is over.
+        write_frame_blocking(
+            &mut caller,
+            &ClientMsg::Request {
+                id: RequestId(8),
+                request: WireRequest::CallPaneMethod {
+                    pane,
+                    method: "open".to_string(),
+                    params_json: "{}".to_string(),
+                    timeout_ms: Some(50),
+                },
+            },
+        )
+        .unwrap();
+        let late_id = match read_frame_blocking::<_, ServerMsg>(&mut provider)
+            .unwrap()
+            .unwrap()
+        {
+            ServerMsg::PaneRpcRequest { id, .. } => id,
+            other => panic!("expected PaneRpcRequest, got {other:?}"),
+        };
+        match read_frame_blocking::<_, ServerMsg>(&mut caller).unwrap() {
+            Some(ServerMsg::Reply {
+                id: RequestId(8),
+                reply: WireReply::PaneRpcResult(WirePaneRpcResult::Error { code, .. }),
+            }) => assert_eq!(code, "timeout"),
+            other => panic!("expected the timeout, got {other:?}"),
+        }
+        assert_eq!(
+            read_frame_blocking::<_, ServerMsg>(&mut provider).unwrap(),
+            Some(ServerMsg::PaneRpcCancel { id: late_id })
+        );
+
         // 5. Provider disconnect fails in-flight call and clears registered methods.
         write_frame_blocking(
             &mut caller,
@@ -16428,6 +16495,7 @@ mod tests {
                     pane,
                     method: "open".to_string(),
                     params_json: "{}".to_string(),
+                    timeout_ms: None,
                 },
             },
         )
@@ -16470,6 +16538,7 @@ mod tests {
                     pane,
                     method: "ping".to_string(),
                     params_json: "null".to_string(),
+                    timeout_ms: None,
                 },
             },
         )
@@ -16553,6 +16622,7 @@ mod tests {
                 pane,
                 method: "ping".to_string(),
                 params_json: "null".to_string(),
+                timeout_ms: None,
             },
         };
         write_frame_blocking(&mut caller, &call).unwrap();

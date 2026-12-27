@@ -5,6 +5,7 @@
 //! connected over IPC.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::time::Duration;
 
 use iskra_proto::pane_caps::{
     MAX_CLIENT_METHODS, MAX_METHOD_DESC_BYTES, MAX_METHOD_SCHEMA_BYTES, MAX_PANE_METHODS,
@@ -522,6 +523,34 @@ impl PaneCapsStore {
             method,
             params_json,
         })
+    }
+
+    /// End a call that got no answer in `after`. Returns its provider, who may still be at it, and
+    /// what to tell the caller; `None` when it has been answered.
+    pub fn expire_call(
+        &mut self,
+        rpc_id: PaneRpcId,
+        after: Duration,
+    ) -> Option<(u64, FinishedCall)> {
+        let pos = self.pending.iter().position(|p| p.rpc_id == rpc_id)?;
+        let call = self.pending.remove(pos);
+        let result = WirePaneRpcResult::Error {
+            code: "timeout".to_string(),
+            message: format!(
+                "pane {} did not answer `{}` in {} s",
+                call.pane.0,
+                call.method,
+                after.as_secs_f64()
+            ),
+        };
+        Some((
+            call.provider_id,
+            FinishedCall {
+                caller_id: call.caller_id,
+                caller_request_id: call.caller_request_id,
+                result,
+            },
+        ))
     }
 
     /// Resolve an in-flight RPC call from its registered provider.
