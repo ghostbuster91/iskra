@@ -314,6 +314,7 @@ impl ServerMsg {
             Self::PaneRpcRequest { .. } => "PaneRpcRequest",
             Self::PaneRpcCancel { .. } => "PaneRpcCancel",
             Self::PaneRpcEnded { .. } => "PaneRpcEnded",
+            Self::AgentNotices { .. } => "AgentNotices",
         }
     }
 

@@ -1537,6 +1537,75 @@ fn a_reload_watches_the_config_files_anew() {
     });
 }
 
+/// The notifications about agents and their questions `h` raised so far.
+fn agent_notifications(h: &Harness) -> Vec<crate::notify::Notification> {
+    let notified = h.effects().iter().filter_map(|e| match e {
+        PlatformEffect::Notify(n) if n.tag.is_some() => Some(n.clone()),
+        _ => None,
+    });
+    notified.collect()
+}
+
+#[test]
+fn one_window_tells_about_an_agent_and_none_while_another_is_used() {
+    let mut first =
+        Harness::start("one_window_tells_about_an_agent_and_none_while_another_is_used");
+    let agent = first.core().focused_pane.expect("a pane");
+    let mut second = first.attach_another("one_window_tells_about_an_agent__second_window");
+    let mut server = first.home_server().connect();
+    let mut report = |state: WireAgentState| {
+        let status = ClientMsg::SetAgentStatus {
+            pane: agent,
+            id: None,
+            state: Some(state),
+            kind: None,
+            progress: None,
+            app: Some("claude-code".to_string()),
+            title: None,
+            message: String::new(),
+        };
+        write_frame_blocking(&mut server, &status).expect("report the agent");
+    };
+    let heard = |h: &mut Harness, state: WireAgentState| {
+        h.wait_until("the agent's state", |core, _| {
+            let seen = core.agent_seen.get(&(ServerId::HOME, agent))?;
+            (seen.0 == state).then_some(())
+        });
+    };
+
+    // Someone works in the second window.
+    first.set_focus(false);
+    second.set_focus(true);
+    first.wait_until("another window to be the one", |core, _| {
+        (!core.servers.get(ServerId::HOME)?.agent_notices).then_some(())
+    });
+    report(WireAgentState::Waiting);
+    heard(&mut first, WireAgentState::Waiting);
+    heard(&mut second, WireAgentState::Waiting);
+    assert!(agent_notifications(&first).is_empty());
+    assert!(agent_notifications(&second).is_empty());
+
+    // Nobody does: the window used last tells.
+    second.set_focus(false);
+    report(WireAgentState::Error);
+    heard(&mut first, WireAgentState::Error);
+    heard(&mut second, WireAgentState::Error);
+    assert!(agent_notifications(&first).is_empty());
+    assert_eq!(agent_notifications(&second).len(), 1);
+
+    // It is closed: the other one takes over.
+    drop(second);
+    first.wait_until("this window to be the one", |core, _| {
+        core.servers
+            .get(ServerId::HOME)?
+            .agent_notices
+            .then_some(())
+    });
+    report(WireAgentState::Waiting);
+    heard(&mut first, WireAgentState::Waiting);
+    assert_eq!(agent_notifications(&first).len(), 1);
+}
+
 #[test]
 fn a_question_is_opened_from_its_notification_and_the_notification_goes_with_it() {
     let mut h = Harness::start(

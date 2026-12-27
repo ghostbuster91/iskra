@@ -2890,6 +2890,12 @@ pub enum ServerMsg {
     PaneRpcEnded {
         pane: PaneId,
     },
+    /// Whether this window raises the desktop notifications about agents and their questions, sent
+    /// when that changes. Of the windows subscribed to events it is the one used last; a window
+    /// raises them until it is told otherwise.
+    AgentNotices {
+        here: bool,
+    },
 }
 
 /// Answer to `ClientMsg::Inventory`: enough to tell what an old daemon holds before stopping it.

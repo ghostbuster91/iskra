@@ -1041,10 +1041,10 @@ impl AppCore {
             self.keys.cancel_leader();
             self.on_modifiers(InputMods::default());
         }
-        self.send(&ClientMsg::WindowFocus { focused });
-        if self.servers.shown != ServerId::HOME {
-            // Home picks the window used last for `iskra connect-host`, whatever it shows.
-            self.send_to(ServerId::HOME, &ClientMsg::WindowFocus { focused });
+        // Each picks the window used last to tell about its agents, and home for `iskra
+        // connect-host`, whatever that window shows.
+        for server in self.servers.up() {
+            self.send_to(server, &ClientMsg::WindowFocus { focused });
         }
         self.request_redraw();
         if changed {
@@ -2307,7 +2307,7 @@ impl AppCore {
                 ..
             } => {
                 self.refresh_inbox_on(from);
-                if self.notifies_about_agents() {
+                if self.notifies_about_agents(from) {
                     let summary = title
                         .as_deref()
                         .filter(|t| !t.is_empty())
@@ -2423,9 +2423,11 @@ impl AppCore {
         self.pending_notices.retain(|_, n| !gone(n));
     }
 
-    /// Whether this window is to raise desktop notifications about agents now.
-    fn notifies_about_agents(&self) -> bool {
-        !self.focused && self.config.notifications.agents
+    /// Whether this window is to raise desktop notifications about `server`'s agents now.
+    fn notifies_about_agents(&self, server: ServerId) -> bool {
+        !self.focused
+            && self.config.notifications.agents
+            && self.servers.get(server).is_some_and(|s| s.agent_notices)
     }
 
     /// Show `notification` and remember what it is about, for when it is clicked or stale.
@@ -2466,7 +2468,7 @@ impl AppCore {
         let (Some(st), Some((state, since_ms))) = (effective, now) else {
             return;
         };
-        if !self.notifies_about_agents()
+        if !self.notifies_about_agents(server)
             || !self.config.notifications.agent_states.contains(&state)
             || event_ms.saturating_sub(since_ms) > AGENT_NOTIFY_MAX_AGE_MS
         {
@@ -3529,6 +3531,11 @@ impl AppCore {
             }
             ServerMsg::Event(ev) => self.handle_server_event(from, *ev),
             ServerMsg::AttentionQueue(items) => self.on_attention_queue(from, items),
+            ServerMsg::AgentNotices { here } => {
+                if let Some(srv) = self.servers.get_mut(from) {
+                    srv.agent_notices = here;
+                }
+            }
             ServerMsg::CapturedText { pane, text } => {
                 let mut updated = false;
                 if let Some(ref mut inbox) = self.inbox

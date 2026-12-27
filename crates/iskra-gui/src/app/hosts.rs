@@ -51,6 +51,7 @@ pub fn delivery(msg: &ServerMsg) -> Delivery {
         | ServerMsg::SendRefused { .. }
         | ServerMsg::CommandFinished { .. }
         | ServerMsg::HostRequest { .. }
+        | ServerMsg::AgentNotices { .. }
         | ServerMsg::Attached { .. } => Any,
         ServerMsg::LayoutUpdate(_)
         | ServerMsg::FrameUpdate(_)
@@ -588,6 +589,7 @@ impl AppCore {
         srv.attempts = 0;
         srv.event_filters = filters.clone();
         srv.overview_subscribed = wanted;
+        srv.agent_notices = true;
         let refresh = self.reported_refresh_mhz;
         self.send_to(
             server,
@@ -596,6 +598,8 @@ impl AppCore {
             },
         );
         self.send_to(server, &ClientMsg::IdentifyWindow);
+        let focused = self.focused;
+        self.send_to(server, &ClientMsg::WindowFocus { focused });
         // Another host's pixels cross a network: compressed before the first frame brings any
         // (ADR-0028).
         self.send_to(

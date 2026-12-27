@@ -90,6 +90,8 @@ pub struct Server {
     pub attention: Option<Vec<AttentionItem>>,
     /// The event filters subscribed on its connection.
     pub event_filters: Vec<String>,
+    /// This window raises the notifications about its agents (`ServerMsg::AgentNotices`).
+    pub agent_notices: bool,
     /// Pushes `OverviewUpdate`s to this window.
     pub overview_subscribed: bool,
 }
@@ -126,6 +128,7 @@ impl Server {
             inbox_pending: false,
             attention: None,
             event_filters: Vec::new(),
+            agent_notices: true,
             overview_subscribed: false,
         }
     }

@@ -733,6 +733,8 @@ struct ClientConn {
     takes_host_requests: bool,
     window_focused: bool,
     last_focus_seq: u64,
+    /// What it was last told, or takes for granted (`ServerMsg::AgentNotices`).
+    raises_agent_notices: bool,
     subscribed_overview: bool,
     event_sub: Option<EventSubscription>,
     /// Panes whose frames this client asked for with `ClientMsg::WatchPane`.
@@ -1092,6 +1094,7 @@ impl ServerState {
                 attached_session: None,
                 follows_notes: false,
                 is_window: false,
+                raises_agent_notices: true,
                 takes_host_requests: false,
                 window_focused: true,
                 last_focus_seq: 0,
@@ -1253,6 +1256,7 @@ impl ServerState {
         } else {
             None
         };
+        self.pick_window_for_agent_notices();
         if let Some(sid) = detached_session
             && self.sessions.contains_key(&sid)
         {
@@ -1398,6 +1402,27 @@ impl ServerState {
             if focused {
                 client.last_focus_seq = seq;
             }
+        }
+        self.pick_window_for_agent_notices();
+    }
+
+    /// Of several windows, only the one used last tells the user about agents. When that one has
+    /// the focus the user is told by what is on screen, and by no other window either.
+    fn pick_window_for_agent_notices(&mut self) {
+        let subscribed = |c: &ClientConn| c.is_window && c.event_sub.is_some();
+        let windows = self.clients.iter().filter(|(_, c)| subscribed(c));
+        let chosen = windows
+            .max_by_key(|&(&cid, c)| (c.window_focused, c.last_focus_seq, cid))
+            .map(|(&cid, _)| cid);
+        let mut changed = Vec::new();
+        for (&cid, client) in self.clients.iter_mut().filter(|(_, c)| subscribed(c)) {
+            let here = chosen == Some(cid);
+            if std::mem::replace(&mut client.raises_agent_notices, here) != here {
+                changed.push((cid, here));
+            }
+        }
+        for (cid, here) in changed {
+            self.send_to_client(cid, &ServerMsg::AgentNotices { here });
         }
     }
 
@@ -2040,6 +2065,7 @@ impl ServerState {
                 if let Some(client) = self.clients.get_mut(&client_id) {
                     client.is_window = true;
                 }
+                self.pick_window_for_agent_notices();
             }
             ClientMsg::ResizeViewport { viewport } => {
                 if let Some(sid) = self
@@ -2881,6 +2907,7 @@ impl ServerState {
                             }
                         }
                         self.send_to_client(client_id, &ServerMsg::Ok);
+                        self.pick_window_for_agent_notices();
                     }
                 }
             }

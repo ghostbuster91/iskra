@@ -727,7 +727,9 @@ is listed once. The history lives in the GUI and ends with the window.
 ```
 
 With several windows on one session, a program's notification, the report of a finished command
-and its clipboard writes (`OSC 52`) go only to the window you used last.
+and its clipboard writes (`OSC 52`) go only to the window you used last. So do notifications about
+agents and their questions, whichever session each window shows; while you work in one iskra window,
+the others stay quiet.
 
 ### Files dropped on a pane or pasted
 
