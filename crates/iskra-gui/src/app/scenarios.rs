@@ -11018,3 +11018,35 @@ fn the_window_is_named_after_the_pane_with_the_focus() {
     h.key("a");
     h.wait_screen("the release of a key", |screen| screen.contains(":3u"));
 }
+
+#[test]
+fn a_program_gets_the_mouse_only_on_its_live_screen() {
+    let mut h = Harness::start("a_program_gets_the_mouse_only_on_its_live_screen");
+    h.type_text("seq 1 300; printf '\\033[?1000h\\033[?1006h'; echo ready; cat -v\n");
+    h.wait_line("ready");
+    h.scroll(3, 3, 1);
+    h.wait_screen("the wheel in the program", |screen| {
+        screen.contains("^[[<65;")
+    });
+
+    let scrolled = |core: &crate::app::AppCore| {
+        let sb = core.pane_scrollbars[&core.focused_pane?];
+        Some(sb.total - sb.len - sb.offset)
+    };
+    h.key("shift+page_up");
+    let back = h.wait_until("the view scrolled back", |core, _| {
+        scrolled(core).filter(|lines| *lines > 0)
+    });
+    h.click(3, 3, 1, InputMods::default());
+    h.scroll(3, 3, 1);
+    h.wait_until("the wheel to scroll the view", |core, _| {
+        scrolled(core).filter(|lines| *lines < back)
+    });
+    h.key("shift+end");
+    h.wait_until("the live screen", |core, _| {
+        scrolled(core).filter(|l| *l == 0)
+    });
+    h.type_text("end\n");
+    h.wait_screen("what was typed", |screen| screen.contains("end"));
+    assert!(!h.screen().contains("^[[<0;"), "{}", h.screen());
+}

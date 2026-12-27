@@ -1740,6 +1740,18 @@ impl AppCore {
         self.exit = true;
     }
 
+    /// Whether mouse events in `pane` are its program's: it asked for them, Shift does not keep
+    /// them here, and what is shown is its live screen, which is all it knows positions of.
+    fn program_takes_mouse(&self, pane: PaneId) -> bool {
+        let scrolled_back = self
+            .pane_scrollbars
+            .get(&pane)
+            .is_some_and(|sb| sb.offset + sb.len < sb.total);
+        self.pane_mouse_tracking.get(&pane) == Some(&true)
+            && !self.modifiers.shift
+            && !scrolled_back
+    }
+
     /// Name the window after the focused pane's title, or only the session when it has none.
     fn show_pane_title(&mut self, title: &str) {
         if title == self.last_title {
@@ -8283,14 +8295,8 @@ impl AppCore {
                     .then(|| self.path_at(pane, row, col))
                     .flatten();
                 let in_copy_mode = self.copy_mode.as_ref().is_some_and(|cm| cm.pane == pane);
-                let app_wants_mouse = !in_copy_mode
-                    && self.pressed_path.is_none()
-                    && self
-                        .pane_mouse_tracking
-                        .get(&pane)
-                        .copied()
-                        .unwrap_or(false)
-                    && !self.modifiers.shift;
+                let app_wants_mouse =
+                    !in_copy_mode && self.pressed_path.is_none() && self.program_takes_mouse(pane);
                 if self.debug_mouse {
                     eprintln!(
                         "[iskra:mouse] Press btn={button:?} pane={} pos=({lx:.1},{ly:.1}) cell=({row},{col}) in_cm={in_copy_mode} app_mouse={app_wants_mouse} shift={}",
@@ -8440,12 +8446,7 @@ impl AppCore {
                     }
                 } else if let Some((pane, lx, ly, _, _)) = self.pane_hit_at_physical(px, py)
                     && self.copy_mode.as_ref().is_none_or(|cm| cm.pane != pane)
-                    && self
-                        .pane_mouse_tracking
-                        .get(&pane)
-                        .copied()
-                        .unwrap_or(false)
-                    && !self.modifiers.shift
+                    && self.program_takes_mouse(pane)
                 {
                     // Forward hover motion when app requested any-event tracking (mode 1003).
                     let (mx, my) = self.mouse_px_in_layout_space(pane, lx, ly);
@@ -8570,13 +8571,7 @@ impl AppCore {
                 }
                 if let Some((pane, lx, ly, _, _)) = self.pane_hit_at_physical(px, py) {
                     let in_copy_mode = self.copy_mode.as_ref().is_some_and(|cm| cm.pane == pane);
-                    let app_wants_mouse = !in_copy_mode
-                        && self
-                            .pane_mouse_tracking
-                            .get(&pane)
-                            .copied()
-                            .unwrap_or(false)
-                        && !self.modifiers.shift;
+                    let app_wants_mouse = !in_copy_mode && self.program_takes_mouse(pane);
                     if app_wants_mouse {
                         let (mx, my) = self.mouse_px_in_layout_space(pane, lx, ly);
                         if v_steps != 0 {
