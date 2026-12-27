@@ -137,6 +137,7 @@ mod tests {
             cols: 100,
             rows: 24,
             cwd: None,
+            start_cwd: None,
             command: Vec::new(),
             env: env
                 .iter()

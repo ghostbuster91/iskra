@@ -1710,6 +1710,7 @@ fn build_new_session(args: MultiValue) -> Result<Pending, String> {
             cols,
             rows,
             cwd: opts.string("cwd")?,
+            start_cwd: None,
             command: opts.command("cmd")?.unwrap_or_default(),
             env: opts.env("env")?,
             pinned: false,

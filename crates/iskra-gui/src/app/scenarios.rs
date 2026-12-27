@@ -10624,6 +10624,60 @@ fn panes_of(server: &TestServer, session: &str) -> (Vec<Vec<PaneId>>, Option<Pan
 }
 
 #[test]
+fn iskra_new_session_has_a_root_only_with_cwd() {
+    let server = TestServer::start();
+    let base = server.dir().canonicalize().expect("a real path");
+    let [run_in, other] = ["run-in", "other"].map(|name| {
+        let dir = base.join(name);
+        std::fs::create_dir(&dir).expect("create a directory");
+        dir
+    });
+    let other_arg = other.display().to_string();
+    let run = |args: &[&str]| {
+        let (code, out) = run_cli_in(&server, &run_in, &[], args);
+        assert_eq!(code, Some(0), "{args:?}: {out}");
+        out
+    };
+    // The root, and the directories of the first pane and of a tab opened after `cd ..` there.
+    let dirs = |session: &str| {
+        let overview = || {
+            let all: serde_json::Value =
+                serde_json::from_str(&run(&["status", "--json"])).expect("valid JSON");
+            let all = all.as_array().expect("a list").clone();
+            let ours = all.into_iter().find(|s| s["name"] == session);
+            ours.expect("the session")
+        };
+        let cwd = |s: &serde_json::Value, tab: usize| {
+            let pane = &s["tabs"][tab]["panes"][0];
+            pane["cwd"].as_str().map(std::path::PathBuf::from)
+        };
+        let first = cwd(&overview(), 0);
+        let target = format!("{session}:1");
+        run(&["send", &target, "cd ..; echo moved-$((1+1))", "--enter"]);
+        run(&[
+            "wait",
+            &target,
+            "--screen-contains",
+            "moved-2",
+            "--timeout",
+            "10",
+        ]);
+        run(&["new-tab", "--session", session]);
+        let after = overview();
+        let root = after["cwd"].as_str().map(std::path::PathBuf::from);
+        (root, first, cwd(&after, 1))
+    };
+    run(&["new-session", "plain"]);
+    assert_eq!(
+        dirs("plain"),
+        (None, Some(run_in.clone()), Some(base.clone()))
+    );
+    run(&["new-session", "rooted", "--cwd", &other_arg]);
+    let other = Some(other);
+    assert_eq!(dirs("rooted"), (other.clone(), other.clone(), other));
+}
+
+#[test]
 fn iskra_split_in_a_pane_takes_the_session_it_is_given() {
     let server = TestServer::start();
     for name in ["here", "there"] {

@@ -522,8 +522,9 @@ iskra resize-session t 60x20                          # then check how the TUI r
 
 - **`new-session <name> [--size COLSxROWS] [--cwd D] [--hidden] [--json] [-- cmd...]`** creates a
   session with no client attached. With `--size` the size is pinned: a GUI attaching to watch doesn't
-  resize it. Without a command it runs your shell. The session ends when its last pane exits, so
-  capture before the program quits.
+  resize it. Without a command it runs your shell. It starts in the current directory; `--cwd` starts
+  it in another one and makes that the session's root, where its new tabs open. The session ends when
+  its last pane exits, so capture before the program quits.
 - **`resize-session <session> <COLSxROWS>`** gives a session a new size without a window. It works
   on pinned sessions too, and they stay pinned.
 - **`--hidden`** keeps the session out of the GUI sidebar, session switcher, `iskra attention`, `Ctrl+b a`

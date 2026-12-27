@@ -483,8 +483,10 @@ struct FloatingPane {
 /// Optional parameters for a session created by `ClientMsg::NewSession`.
 #[derive(Default)]
 struct SessionSpawn {
-    /// Its root, where the first pane starts too. Without one that pane starts at home.
+    /// Its root, where the first pane starts too unless `start_cwd` says otherwise. With neither
+    /// that pane starts at home.
     cwd: Option<String>,
+    start_cwd: Option<String>,
     command: Option<Vec<String>>,
     /// Added to its first pane's environment (checked with `check_pane_env`).
     env: Vec<(String, String)>,
@@ -2659,6 +2661,7 @@ impl ServerState {
                     cols,
                     rows,
                     cwd,
+                    start_cwd: None,
                     command,
                     env: Vec::new(),
                     pinned,
@@ -3837,6 +3840,7 @@ impl ServerState {
                 cols,
                 rows,
                 cwd,
+                start_cwd,
                 command,
                 env,
                 pinned,
@@ -3853,12 +3857,15 @@ impl ServerState {
                         iskra_proto::truncate_for_error(&name, 64)
                     ));
                 }
-                let cwd = match sanitize_session_cwd(cwd) {
-                    Ok(c) => c,
+                let dirs = sanitize_session_cwd(cwd)
+                    .and_then(|cwd| Ok((cwd, sanitize_session_cwd(start_cwd)?)));
+                let (cwd, start_cwd) = match dirs {
+                    Ok(dirs) => dirs,
                     Err(message) => return error(message),
                 };
                 let spawn = SessionSpawn {
                     cwd,
+                    start_cwd,
                     command: (!command.is_empty()).then_some(command),
                     env,
                     pinned,
@@ -5660,7 +5667,8 @@ impl ServerState {
 
         // Not the daemon's own directory, which is that of whatever started it.
         let home = self.home.as_ref().map(|h| h.to_string_lossy().into_owned());
-        let start = spawn.cwd.as_deref().or(home.as_deref());
+        let start = spawn.start_cwd.as_deref().or(spawn.cwd.as_deref());
+        let start = start.or(home.as_deref());
         let pane_id = self.spawn_pane(
             session_id,
             &name,
@@ -15246,6 +15254,7 @@ mod tests {
                 cols: 80,
                 rows: 24,
                 cwd: None,
+                start_cwd: None,
                 command: Vec::new(),
                 env: env(&[("ROLE", "first")]),
                 pinned: false,

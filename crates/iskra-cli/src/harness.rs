@@ -7,7 +7,7 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use iskra_proto::framing::{read_frame_blocking, write_frame_blocking};
-use iskra_proto::{ClientMsg, PaneId, ServerMsg, WireViewport};
+use iskra_proto::{ClientMsg, PaneId, ServerMsg, WireReply, WireRequest, WireViewport};
 
 use crate::args::Args;
 use crate::{connect_handshake, fail, fail_code};
@@ -54,23 +54,26 @@ pub(crate) fn run_new_session(socket: &Path, args: &[String]) {
         fail("usage: iskra new-session <name> [--size COLSxROWS] [--cwd D] [--hidden] [--json] [-- cmd...]")
     });
     let (cols, rows) = size.unwrap_or(DEFAULT_SIZE);
-    let cwd = cwd.or_else(|| {
-        let dir = std::env::current_dir().ok()?;
-        Some(dir.to_string_lossy().into_owned())
-    });
-    match crate::rpc(
+    let start_cwd = match cwd {
+        Some(_) => None,
+        None => std::env::current_dir().ok(),
+    };
+    match crate::pane::request_rpc(
         socket,
-        ClientMsg::NewSession {
+        WireRequest::NewSession {
             name: name.clone(),
             cols,
             rows,
             cwd,
+            start_cwd: start_cwd.map(|dir| dir.to_string_lossy().into_owned()),
             command,
+            env: Vec::new(),
             pinned: size.is_some(),
             hidden,
         },
+        None,
     ) {
-        Ok(ServerMsg::PaneCreated { session, tab, pane }) => {
+        Ok(WireReply::PaneCreated { session, tab, pane }) => {
             if as_json {
                 println!(
                     "{}",
@@ -90,9 +93,9 @@ pub(crate) fn run_new_session(socket: &Path, args: &[String]) {
                 );
             }
         }
-        Ok(ServerMsg::Error { message }) => fail(message),
+        Ok(WireReply::Error { message }) => fail(message),
         Ok(other) => fail(format!("unexpected reply: {other:?}")),
-        Err(e) => fail(e),
+        Err((code, message)) => fail_code(code, message),
     }
 }
 

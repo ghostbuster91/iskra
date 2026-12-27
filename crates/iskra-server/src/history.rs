@@ -875,6 +875,7 @@ mod tests {
             cols: 100,
             rows: 24,
             cwd: cwd.map(|dir| dir.display().to_string()),
+            start_cwd: None,
             command: Vec::new(),
             // Without a UTF-8 locale, zsh itself loses the letters that are not ASCII.
             env: vec![("LC_ALL".to_string(), "C.UTF-8".to_string())],
@@ -1447,6 +1448,7 @@ mod tests {
                 cols: 100,
                 rows: 24,
                 cwd: None,
+                start_cwd: None,
                 command: Vec::new(),
                 env: vec![("ISKRA_PREFILL".to_string(), "print one".to_string())],
                 pinned: false,

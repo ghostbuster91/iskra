@@ -32,7 +32,7 @@ use serde::{Deserialize, Serialize};
 
 /// Wire protocol version. Bump on any change to the encoding of `ClientMsg`/`ServerMsg` (outside
 /// the frozen prefix described on [`ClientMsg`]); the socket filename embeds it.
-pub const PROTOCOL_VERSION: u32 = 77;
+pub const PROTOCOL_VERSION: u32 = 78;
 
 /// Reason a program is in the `Waiting`/`blocked` state (OSC 7501 `kind=` parameter).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -2246,7 +2246,10 @@ pub enum WireRequest {
         name: String,
         cols: u16,
         rows: u16,
+        /// The session's root, which its new tabs open in (ADR-0025).
         cwd: Option<String>,
+        /// Where the first pane starts when that is not the root.
+        start_cwd: Option<String>,
         command: Vec<String>,
         env: Vec<(String, String)>,
         pinned: bool,

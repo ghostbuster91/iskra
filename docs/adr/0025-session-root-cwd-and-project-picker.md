@@ -19,7 +19,7 @@ At the same time, directory scanning must never block `iskra-server`'s single-th
 1. **Optional `Session.cwd` on `iskra-server` (protocol v45).**
    - `Session` stores `cwd: Option<String>`, populated from `NewSession { cwd }` and `SwitchSession { cwd, create_if_missing }` and modifiable live via `ClientMsg::SetSessionCwd` / `WireRequest::SetSessionCwd`.
    - Exposed on `SessionOverview`, `LayoutSnapshot::session_cwd`, `ServerMsg::Attached::session_cwd`, `WireEventKind::SessionCreated { cwd }`, `iskra status --json`, and Lua (`ctx.session.cwd`, `iskra.overview()`, `session.attached` / `session.created`, `iskra.switch_session`, `iskra.set_session_cwd`).
-   - Plain sessions created without a directory keep `cwd: None`, leaving tab-per-project workflows unchanged.
+   - Plain sessions created without a directory keep `cwd: None`, leaving tab-per-project workflows unchanged. Their first pane starts in the home directory, or where `iskra new-session` was run without `--cwd` (`WireRequest::NewSession { start_cwd }`).
 
 2. **Configurable `new_tab_cwd` policy (`[terminal] new_tab_cwd = "session" | "pane" | "home"`).**
    - Propagated to `iskra-server` through `ServerSettings` / `WireServerConfig` so both `config.toml` and `config.lua` apply it.

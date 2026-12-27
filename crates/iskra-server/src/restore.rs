@@ -589,6 +589,7 @@ mod tests {
                 cols: 120,
                 rows: 40,
                 cwd: cwd.map(|d| d.display().to_string()),
+                start_cwd: None,
                 command: Vec::new(),
                 env: Vec::new(),
                 pinned: false,

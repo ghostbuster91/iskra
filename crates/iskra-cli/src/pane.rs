@@ -36,7 +36,8 @@ pub(crate) const PANE_USAGE: &str = "Usage:\n  \
   iskra pane call <target> <method> [PARAMS_JSON] [--params JSON] [--stdin] [--timeout SEC] [--json]\n  \
   iskra pane serve [--pane ID] [--while-pid PID [--state KEY]...] (--method NAME[:DESC] [--schema NAME=JSON] [--exec CMD])...";
 
-fn request_rpc(
+/// Send one request to the daemon and wait for its answer. An error comes with the exit code.
+pub(crate) fn request_rpc(
     socket: &Path,
     request: WireRequest,
     timeout: Option<Duration>,
