@@ -19,12 +19,16 @@ git -C $tmp/shop commit -q --allow-empty -m init
 git -C $tmp/shop worktree add -q -b feat/auth $tmp/wt/feat-auth
 git -C $tmp/shop worktree add -q -b fix/cart $tmp/wt/shop-cart
 
-# One daemon the CLI talks to (v50), one older and one newer, and the socket file of a dead one.
+# The daemon of this version, which the CLI talks to, one older and one newer, and the socket file of
+# a dead one.
+version=$(iskra --version)
+integer current=${${version##*protocol v}%%[^0-9]*}
+integer newer=$(( current + 1 ))
 export HOME=$tmp/home XDG_RUNTIME_DIR=$tmp/run XDG_STATE_HOME=$tmp/state
-export ISKRA_SOCKET=$tmp/run/iskra/server-v50.sock
+export ISKRA_SOCKET=$tmp/run/iskra/server-v$current.sock
 mkdir -p $HOME $tmp/run/iskra
 : > $tmp/run/iskra/server-v34.sock
-for v in 45 50 51; do
+for v in 45 $current $newer; do
   iskra-server --socket $tmp/run/iskra/server-v$v.sock --config $tmp/none.toml 2>$tmp/server-v$v.log &
   servers+=($!)
 done
@@ -81,8 +85,8 @@ check 'iskra wt remove --k' 'iskra wt remove --keep-branch '
 check 'iskra wt merge --into fe' 'iskra wt merge --into feat/auth '
 check 'iskra daemons s' 'iskra daemons stop '
 check 'iskra daemons stop v4' 'iskra daemons stop v45 '
-# v50 is the current daemon, which `stop` refuses.
-check 'iskra daemons stop v5' 'iskra daemons stop v51 '
+# Not the current daemon, which `stop` refuses.
+check "iskra daemons stop v${newer[1]}" "iskra daemons stop v$newer "
 # Nothing runs behind the v34 socket file.
 check 'iskra daemons stop v3' 'iskra daemons stop v3'
 check 'iskra daemons stop --yes o' 'iskra daemons stop --yes old '
