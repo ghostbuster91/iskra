@@ -563,6 +563,10 @@ impl Session {
         &mut self.tabs[self.active_tab_idx]
     }
 
+    fn popup(&self) -> Option<PaneId> {
+        self.floating.as_ref().map(|f| f.pane_id)
+    }
+
     fn focused_pane(&self) -> PaneId {
         if let Some(ref fl) = self.floating {
             fl.pane_id
@@ -1903,6 +1907,15 @@ impl ServerState {
         }
     }
 
+    /// Why `pane` cannot be moved or resized among the splits of a tab, if it cannot.
+    fn not_in_a_split(&self, pane: PaneId) -> Option<String> {
+        let Some(p) = self.panes.get(&pane) else {
+            return Some(format!("pane {} not found", pane.0));
+        };
+        (self.sessions.get(&p.session_id)?.popup() == Some(pane))
+            .then(|| format!("pane {} is a popup, not a split of a tab", pane.0))
+    }
+
     fn resolve_session(&self, client_id: ClientId, requested: Option<&str>) -> Option<SessionId> {
         if let Some(name) = requested {
             return self
@@ -2917,6 +2930,10 @@ impl ServerState {
                     self.send_to_client(client_id, &ServerMsg::Ok);
                     return true;
                 }
+                if let Some(message) = pane.and_then(|pid| self.not_in_a_split(pid)) {
+                    self.send_to_client(client_id, &ServerMsg::Error { message });
+                    return true;
+                }
                 let resized_tab = self.sessions.get_mut(&sid).and_then(|s| {
                     let tab_idx = s
                         .tabs
@@ -3311,6 +3328,10 @@ impl ServerState {
                 self.send_to_client(client_id, &ServerMsg::Ok);
             }
             ClientMsg::SwapPane { session, pane, dir } => {
+                if let Some(message) = pane.and_then(|pid| self.not_in_a_split(pid)) {
+                    self.send_to_client(client_id, &ServerMsg::Error { message });
+                    return true;
+                }
                 let target_sid = pane
                     .and_then(|pid| self.panes.get(&pid).map(|p| p.session_id))
                     .or_else(|| self.resolve_session(client_id, session.as_deref()));
@@ -3991,8 +4012,12 @@ impl ServerState {
                 let Some(sid) = target_sid else {
                     return no_session();
                 };
-                let target_pane =
-                    pane.unwrap_or_else(|| self.sessions[&sid].active_tab().active_pane);
+                // From a popup, the tab under it is split, in the popup's directory.
+                let popup = pane.filter(|&pid| self.sessions[&sid].popup() == Some(pid));
+                let cwd = cwd.or_else(|| self.pane_cwd(popup?));
+                let target_pane = pane
+                    .filter(|_| popup.is_none())
+                    .unwrap_or_else(|| self.sessions[&sid].active_tab().active_pane);
                 let split = self.split_pane(
                     sid,
                     target_pane,

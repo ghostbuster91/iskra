@@ -10568,3 +10568,43 @@ fn iskra_split_in_a_pane_takes_the_session_it_is_given() {
     assert_eq!(split(&["split", "--session", "there"]), [1, 2]);
     assert_eq!(split(&["split"]), [2, 2]);
 }
+
+#[test]
+fn a_program_in_a_popup_splits_the_tab_under_it() {
+    let server = TestServer::start();
+    let run = |env: &[(&str, String)], args: &[&str]| run_cli_in(&server, server.dir(), env, args);
+    let work = [("ISKRA_SESSION", "work".to_string())];
+    assert_eq!(run(&[], &["new-session", "work"]).0, Some(0));
+    let dir = server
+        .dir()
+        .canonicalize()
+        .expect("a real path")
+        .join("popup");
+    std::fs::create_dir(&dir).expect("create a directory");
+    let cwd = dir.display().to_string();
+    let (code, out) = run(&work, &["popup", "--cwd", &cwd, "--", "sleep", "600"]);
+    assert_eq!(code, Some(0), "{out}");
+    let popup = panes_of(&server, "work").1.expect("the popup");
+    let in_popup = [work[0].clone(), ("ISKRA_PANE", popup.0.to_string())];
+
+    let (code, out) = run(
+        &in_popup,
+        &["split", "--", "sh", "-c", "pwd; exec sleep 600"],
+    );
+    assert_eq!(code, Some(0), "{out}");
+    let (tabs, _) = panes_of(&server, "work");
+    assert_eq!(tabs[0].len(), 2);
+    let new = PaneId(out.trim().parse().expect("the id of the new pane"));
+    assert!(tabs[0].contains(&new));
+    server.wait_capture_contains(new, "/popup");
+
+    for args in [["resize", "left"], ["swap", "left"]] {
+        let (code, out) = run(&in_popup, &args);
+        assert_eq!(code, Some(1), "{args:?}: {out}");
+        assert!(out.contains("is a popup"), "{args:?}: {out}");
+        let gone = [work[0].clone(), ("ISKRA_PANE", "9999".to_string())];
+        let (code, out) = run(&gone, &args);
+        assert_eq!(code, Some(1), "{args:?}: {out}");
+        assert!(out.contains("pane 9999 not found"), "{args:?}: {out}");
+    }
+}

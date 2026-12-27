@@ -7088,7 +7088,8 @@ impl AppCore {
             LocalAction::ResizeDir(dir) => {
                 self.send(&ClientMsg::ResizePane {
                     session: None,
-                    pane: self.focused_pane,
+                    // The daemon knows that a popup has the focus.
+                    pane: self.focused_pane.filter(|_| !self.has_floating_popup()),
                     dir,
                     delta: 0.05,
                     passthrough,
@@ -7354,7 +7355,9 @@ impl AppCore {
                     tab: None,
                 });
             }
-            LocalAction::SwapPane(dir) if action == WireKeyAction::Press => {
+            LocalAction::SwapPane(dir)
+                if action == WireKeyAction::Press && !self.has_floating_popup() =>
+            {
                 self.send(&ClientMsg::SwapPane {
                     session: None,
                     pane: self.focused_pane,
