@@ -8093,6 +8093,41 @@ fn disconnect_host_recreates_main_when_home_main_was_deleted_while_away() {
 }
 
 #[test]
+fn a_host_that_is_back_is_shown_again_when_the_one_to_switch_to_is_lost() {
+    let mut h = Harness::start_with_hosts(
+        "a_host_that_is_back_is_shown_again_when_the_one_to_switch_to_is_lost",
+        &["box", "gpu"],
+    );
+    let box_id = wait_host_up(&mut h, "box");
+    let gpu = wait_host_up(&mut h, "gpu");
+    let remote = h.host_server("box");
+    let work = new_session_on(&remote, "work");
+    show_host_session(&mut h, "box", box_id, "work");
+    h.drop_link("box");
+    h.wait_until("the window to say box is gone", |core, _| {
+        core.shown_notice.as_ref().map(|_| ())
+    });
+    // A switch to gpu whose request went into a dead link: nothing answers it.
+    h.core_mut().pending_switch = Some(crate::app::PendingSwitch {
+        id: iskra_proto::RequestId(u64::MAX),
+        server: gpu,
+        session: "main".to_string(),
+        create: false,
+    });
+    h.wait_until("box connected again", |core, _| {
+        core.servers.get(box_id)?.is_up().then_some(())
+    });
+    assert!(h.core().shown_notice.is_some(), "the switch comes first");
+    h.drop_link("gpu");
+    h.wait_until("box:work shown again", |core, _| {
+        (core.servers.shown == box_id
+            && core.shown_notice.is_none()
+            && core.focused_pane == Some(work))
+        .then_some(())
+    });
+}
+
+#[test]
 fn cancelling_a_shown_disconnect_answers_waiters_and_does_not_drop_the_host_later() {
     let mut h = Harness::start(
         "cancelling_a_shown_disconnect_answers_waiters_and_does_not_drop_the_host_later",

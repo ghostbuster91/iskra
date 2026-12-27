@@ -456,6 +456,11 @@ impl AppCore {
             .is_some_and(|p| p.server == server)
         {
             self.pending_switch = None;
+            if self.pending_disconnect != Some(server) {
+                self.cancel_pending_disconnect("the host to show in its place was lost");
+            }
+            // It may have come back while the window waited to leave it.
+            self.reattach_shown_if_ready();
         }
         self.agent_seen.retain(|(s, _), _| *s != server);
         self.close_agent_notices(|n| n.server == server);
