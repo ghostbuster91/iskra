@@ -9,6 +9,8 @@ use std::os::unix::ffi::OsStrExt;
 use std::ptr;
 use std::rc::Rc;
 
+use iskra_proto::log_line;
+
 /// Upper bound on buffered writes queued for a single PTY whose foreground process is not
 /// draining stdin. Prevents unbounded daemon memory growth from repeated large `Paste`/`SendText`.
 const MAX_PENDING_WRITE_BYTES: usize = 16 * 1024 * 1024;
@@ -22,6 +24,9 @@ pub struct PtySpawnConfig<'a> {
     pub args: &'a [String],
     pub cwd: Option<&'a str>,
     pub extra_env: &'a [(&'a str, String)],
+    /// `program` is a shell somebody configured: when it cannot be run, `$SHELL` or `/bin/sh` runs
+    /// in its place, so that there is a terminal to repair the setting in.
+    pub is_shell: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -49,8 +54,14 @@ struct Starting {
     /// "would block" until the child runs its program (or dies), and as end of file after.
     exec_pipe: OwnedFd,
     /// The directory the child was told to start in.
-    cwd: String,
+    cwd: Option<String>,
+    program: String,
 }
+
+/// What a child writes to [`Starting::exec_pipe`]: it could not go to its directory.
+const NO_CWD: u8 = 0;
+/// It could not run its program.
+const NO_EXEC: u8 = 1;
 
 impl Pty {
     pub fn spawn(cfg: &PtySpawnConfig<'_>) -> io::Result<Self> {
@@ -95,10 +106,21 @@ impl Pty {
         let mut argv_ptrs: Vec<*const libc::c_char> = argv_c.iter().map(|s| s.as_ptr()).collect();
         argv_ptrs.push(ptr::null());
 
+        let not_run = NotRun::new(program);
+        let fallbacks: Vec<CString> = if cfg.is_shell {
+            [default_shell.as_str(), "/bin/sh"]
+                .into_iter()
+                .filter(|shell| *shell != program)
+                .filter_map(|shell| CString::new(shell).ok())
+                .collect()
+        } else {
+            Vec::new()
+        };
+
         let cwd_c = cfg.cwd.and_then(|d| CString::new(d).ok());
         // Lets the parent tell a child that has not reached `chdir` and `exec` yet from one that
         // has (`starting_cwd`). Without it the pane keeps working; only that answer is missing.
-        let exec_pipe = cwd_c.as_ref().and_then(|_| exec_pipe());
+        let exec_pipe = exec_pipe();
         let exec_w = exec_pipe.as_ref().map_or(-1, |(_, w)| w.as_raw_fd());
         // Build the complete child environment in the parent BEFORE `fork()` so the post-fork
         // child never allocates or acquires glibc env/malloc locks (which would deadlock when
@@ -153,10 +175,19 @@ impl Pty {
                     && exec_w >= 0
                 {
                     // It starts in the daemon's directory after all; a byte says so.
-                    libc::write(exec_w, [0u8].as_ptr().cast(), 1);
+                    libc::write(exec_w, [NO_CWD].as_ptr().cast(), 1);
                 }
 
                 libc::execvpe(prog_c.as_ptr(), argv_ptrs.as_ptr(), envp_ptrs.as_ptr());
+                let line = not_run.line(io::Error::last_os_error().raw_os_error().unwrap_or(0));
+                libc::write(libc::STDERR_FILENO, line.as_ptr().cast(), line.len());
+                if exec_w >= 0 {
+                    libc::write(exec_w, [NO_EXEC].as_ptr().cast(), 1);
+                }
+                for shell in &fallbacks {
+                    let argv = [shell.as_ptr(), ptr::null()];
+                    libc::execvpe(shell.as_ptr(), argv.as_ptr(), envp_ptrs.as_ptr());
+                }
                 libc::_exit(127);
             }
         }
@@ -175,12 +206,14 @@ impl Pty {
 
         let master = Rc::new(unsafe { OwnedFd::from_raw_fd(master_fd) });
         // Dropping the write end here leaves the child's copy as the only one.
-        let starting = exec_pipe
-            .zip(cfg.cwd.filter(|c| std::path::Path::new(c).is_absolute()))
-            .map(|((exec_pipe, _write_end), cwd)| Starting {
-                exec_pipe,
-                cwd: cwd.to_string(),
-            });
+        let starting = exec_pipe.map(|(exec_pipe, _write_end)| Starting {
+            exec_pipe,
+            cwd: cfg
+                .cwd
+                .filter(|c| std::path::Path::new(c).is_absolute())
+                .map(str::to_string),
+            program: program.to_string(),
+        });
         Ok(Self {
             master,
             child_pid: pid,
@@ -200,22 +233,36 @@ impl Pty {
     /// created would be told the daemon's directory. One non-blocking `read`, and nothing once
     /// the child has been seen past `exec`.
     pub fn starting_cwd(&self) -> Option<String> {
-        let starting = self.starting.take()?;
-        let mut byte = 0u8;
-        let n = unsafe { libc::read(starting.exec_pipe.as_raw_fd(), (&raw mut byte).cast(), 1) };
+        let mut starting = self.starting.take()?;
+        let mut told = [0u8; 2];
+        let n = unsafe {
+            libc::read(
+                starting.exec_pipe.as_raw_fd(),
+                told.as_mut_ptr().cast(),
+                told.len(),
+            )
+        };
+        let told = &told[..usize::try_from(n).unwrap_or(0)];
+        if told.contains(&NO_EXEC) {
+            log_line!("[iskra-server] cannot run `{}`", starting.program);
+        }
         let waiting = n < 0
             && matches!(
                 io::Error::last_os_error().kind(),
                 io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
             );
         if !waiting {
+            if told == [NO_CWD] {
+                // It is in the daemon's directory, and has not run its program yet.
+                starting.cwd = None;
+                self.starting.set(Some(starting));
+            }
             // End of file: the program runs (or the child is gone), so `/proc` is right now.
-            // A byte: `chdir` failed. Either way the pipe is closed here.
             return None;
         }
         let cwd = starting.cwd.clone();
         self.starting.set(Some(starting));
-        Some(cwd)
+        cwd
     }
 
     pub fn as_fd(&self) -> BorrowedFd<'_> {
@@ -385,7 +432,8 @@ impl Pty {
         if let Some(st) = self.exit_status {
             return Some(st);
         }
-        // Closes the start pipe of a pane whose directory nobody asks for.
+        // Closes the start pipe of a pane whose directory nobody asks for, and logs a program
+        // that could not be run.
         let _ = self.starting_cwd();
         let mut status: libc::c_int = 0;
         let res = unsafe { libc::waitpid(self.child_pid, &mut status, libc::WNOHANG) };
@@ -578,6 +626,33 @@ fn pane_env(
         .collect()
 }
 
+/// What the pane says when `program` could not be run, for an error number the child sees. Made
+/// before `fork`: the child must not allocate.
+struct NotRun {
+    missing: Vec<u8>,
+    denied: Vec<u8>,
+    other: Vec<u8>,
+}
+
+impl NotRun {
+    fn new(program: &str) -> Self {
+        let line = |why: &str| format!("iskra: cannot run `{program}`: {why}\n").into_bytes();
+        Self {
+            missing: line("no such program"),
+            denied: line("permission denied"),
+            other: line("it is not a program this system can run"),
+        }
+    }
+
+    fn line(&self, errno: libc::c_int) -> &[u8] {
+        match errno {
+            libc::ENOENT | libc::ENOTDIR => &self.missing,
+            libc::EACCES | libc::EPERM => &self.denied,
+            _ => &self.other,
+        }
+    }
+}
+
 /// A non-blocking, close-on-exec pipe as (read end, write end).
 fn exec_pipe() -> Option<(OwnedFd, OwnedFd)> {
     let mut fds: [libc::c_int; 2] = [-1; 2];
@@ -599,6 +674,72 @@ fn configure_termios(fd: libc::c_int) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::{Duration, Instant};
+
+    fn start(program: &str, is_shell: bool) -> Pty {
+        Pty::spawn(&PtySpawnConfig {
+            cols: 80,
+            rows: 24,
+            pixel_w: 0,
+            pixel_h: 0,
+            program: Some(program),
+            args: &[],
+            cwd: None,
+            extra_env: &[],
+            is_shell,
+        })
+        .expect("a pty")
+    }
+
+    /// Read what the pane shows until `done` says so.
+    fn read_until(pty: &mut Pty, what: &str, mut done: impl FnMut(&mut Pty, &str) -> bool) {
+        let since = Instant::now();
+        let mut shown = Vec::new();
+        loop {
+            let mut buf = [0u8; 4096];
+            let n = unsafe {
+                libc::read(
+                    pty.master_fd().as_raw_fd(),
+                    buf.as_mut_ptr().cast(),
+                    buf.len(),
+                )
+            };
+            shown.extend_from_slice(&buf[..usize::try_from(n).unwrap_or(0)]);
+            let text = String::from_utf8_lossy(&shown).into_owned();
+            if done(pty, &text) {
+                return;
+            }
+            assert!(
+                since.elapsed() < Duration::from_secs(10),
+                "waiting for {what}: {text:?}"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    #[test]
+    fn a_command_that_cannot_run_says_so_and_ends_with_127() {
+        let mut pty = start("/no/such/program", false);
+        read_until(&mut pty, "the reason", |_, text| {
+            text.contains("cannot run `/no/such/program`: no such program")
+        });
+        read_until(&mut pty, "its end", |pty, _| pty.child_exited());
+        assert_eq!(pty.try_reap().and_then(|st| st.exit_code), Some(127));
+    }
+
+    #[test]
+    fn another_shell_runs_when_the_configured_one_cannot() {
+        let mut pty = start("/no/such/zsh -l", true);
+        read_until(&mut pty, "the reason", |_, text| {
+            text.contains("cannot run `/no/such/zsh -l`")
+        });
+        let exe = format!("/proc/{}/exe", pty.child_pid());
+        let this = std::env::current_exe().expect("this test");
+        read_until(&mut pty, "a shell", |pty, text| {
+            assert!(!pty.child_exited(), "{text:?}");
+            std::fs::read_link(&exe).is_ok_and(|exe| exe != this)
+        });
+    }
 
     #[test]
     fn a_pane_does_not_get_the_terminal_the_daemon_was_started_from() {

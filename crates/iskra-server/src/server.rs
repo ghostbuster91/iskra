@@ -5282,6 +5282,7 @@ impl ServerState {
             args: &args_owned,
             cwd,
             extra_env: &env,
+            is_shell: started_as_shell,
         })?;
 
         let source = Generic::new(pty.master_fd(), Interest::READ, Mode::Level);
