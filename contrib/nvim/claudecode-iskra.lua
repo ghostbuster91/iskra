@@ -23,6 +23,10 @@ local function in_iskra()
   return vim.env.ISKRA_PANE ~= nil and vim.env.ISKRA_PANE ~= ""
 end
 
+-- How long an agent that was just started may take until text can be pasted into it.
+local START_TIMEOUT_MS = 30000
+local RETRY_MS = 250
+
 local function iskra_exec(args)
   local cmd = { M.iskra }
   vim.list_extend(cmd, args)
@@ -95,10 +99,6 @@ function M.send_context(line1, line2)
     vim.notify("iskra: not running inside an iskra pane", vim.log.levels.WARN)
     return
   end
-  local pane = find_live_agent_pane() or M.open_or_focus_split()
-  if not pane then
-    return
-  end
   -- Absolute: the agent may work in another directory than Neovim.
   local file = vim.api.nvim_buf_get_name(0)
   local shown = vim.fn.expand("%:.")
@@ -115,12 +115,26 @@ function M.send_context(line1, line2)
   if file ~= "" then
     payload = string.format("@%s:%d-%d\n%s", file, line1, line2, payload)
   end
-  local ok, out = iskra_exec({ "send", "--bracketed", tostring(pane), "--", payload })
-  if not ok then
-    vim.notify("iskra send failed: " .. out, vim.log.levels.WARN)
-  else
-    vim.notify(string.format("Sent %s:%d-%d to iskra pane %d", shown, line1, line2, pane))
+
+  local pane = find_live_agent_pane()
+  local started = pane == nil
+  pane = pane or M.open_or_focus_split()
+  if not pane then
+    return
   end
+  local deadline = vim.uv.now() + (started and START_TIMEOUT_MS or 0)
+  local function send()
+    local ok, out = iskra_exec({ "send", "--bracketed", tostring(pane), "--", payload })
+    if ok then
+      vim.notify(string.format("Sent %s:%d-%d to iskra pane %d", shown, line1, line2, pane))
+    elseif out:find("bracketed paste", 1, true) and vim.uv.now() < deadline then
+      -- The agent has not got as far as reading its input.
+      vim.defer_fn(send, RETRY_MS)
+    else
+      vim.notify("iskra send failed: " .. out, vim.log.levels.WARN)
+    end
+  end
+  send()
 end
 
 function M.setup(opts)

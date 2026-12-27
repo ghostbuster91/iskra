@@ -9251,6 +9251,64 @@ fn several_files_open_in_the_one_neovim_they_start() {
     });
 }
 
+#[test]
+fn neovim_sends_a_selection_to_an_agent_it_starts_once_that_takes_text() {
+    let mut h =
+        Harness::start("neovim_sends_a_selection_to_an_agent_it_starts_once_that_takes_text");
+    let dir = h.server_dir().to_path_buf();
+    std::fs::create_dir_all(dir.join("sub")).expect("create sub");
+    std::fs::write(dir.join("sub/lib.rs"), "one\ntwo\nthree\n").expect("write lib.rs");
+    // Takes no pasted text until it is told to, as an agent that is starting does not.
+    let agent = dir.join("agent");
+    let ready = dir.join("ready");
+    write_script(
+        &agent,
+        &format!(
+            "#!/bin/sh\necho starting\nuntil [ -e '{}' ]; do sleep 0.02; done\n\
+             printf '\\033[?2004h'\nexec cat\n",
+            ready.display()
+        ),
+    );
+    let shim = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../contrib/nvim/claudecode-iskra.lua");
+    let init_lua = dir.join("init-agent.lua");
+    let setup = format!(
+        "dofile({:?}).setup({{ agent = {:?}, iskra = {:?} }})\n",
+        shim.to_string_lossy(),
+        agent.to_string_lossy(),
+        workspace_cli().to_string_lossy(),
+    );
+    std::fs::write(&init_lua, setup).expect("write init lua");
+
+    // Neovim works in `sub`, and the agent might not.
+    let argv: Vec<String> = clean_nvim(&h)
+        .iter()
+        .chain(&["-S".to_string(), init_lua.display().to_string()])
+        .map(|arg| iskra_proto::remote::shell_quote(arg).to_string())
+        .collect();
+    h.type_text(&format!(
+        "cd {} && {} lib.rs\n",
+        dir.join("sub").display(),
+        argv.join(" ")
+    ));
+    let editor = h.core().focused_pane.expect("attached");
+    h.wait_screen("the file in Neovim", |screen| screen.contains("three"));
+    h.type_in_program(":2,3IskraSendSelection\n");
+    let pane = h.wait_until("the agent's pane", |core, _| {
+        core.focused_pane.filter(|pane| *pane != editor)
+    });
+    h.wait_pane(pane, "the agent starting", |screen| {
+        screen.contains("starting")
+    });
+    std::fs::write(&ready, "").expect("let the agent go on");
+    let path = dir.join("sub/lib.rs").canonicalize().expect("a real path");
+    let want = format!("@{}:2-3", path.display());
+    h.wait_pane(pane, "the selection", |screen| {
+        let text: String = screen.split('\n').collect();
+        text.contains(&want) && screen.contains("three")
+    });
+}
+
 /// A git repository beside `server`'s files, on `main` with one commit of `file`, and what the
 /// tests of `iskra wt` do with it.
 struct WtRepo {
