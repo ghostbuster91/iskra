@@ -8717,6 +8717,14 @@ impl ServerState {
             else {
                 continue;
             };
+            // Half of an update: the rest, or the end of the wait for it, queues the pane again.
+            if self
+                .panes
+                .get(&pid)
+                .is_some_and(|p| p.sync_deferred_since.is_some())
+            {
+                continue;
+            }
             // Drop dirty/settle state for panes nobody views immediately so they never hold
             // `dirty_panes` open or wake the event loop every 500 µs.
             let Some(ViewerPacing { interval, busy }) = self.pane_viewer_pacing(pid, sid, now)
@@ -13213,6 +13221,8 @@ mod tests {
         bells: usize,
         clipboard: Vec<String>,
         ended: bool,
+        /// The last frame, while the test holds its acknowledgement back.
+        unacked: Option<Option<u64>>,
     }
 
     impl PaneMirror {
@@ -13231,6 +13241,7 @@ mod tests {
                 bells: 0,
                 clipboard: Vec::new(),
                 ended: false,
+                unacked: None,
             }
         }
 
@@ -13289,7 +13300,10 @@ mod tests {
                         }
                         self.rows[y as usize] = text;
                     }
-                    self.send(&ClientMsg::FrameAck { seq: upd.seq });
+                    match &mut self.unacked {
+                        Some(last) => *last = Some(upd.seq),
+                        None => self.send(&ClientMsg::FrameAck { seq: upd.seq }),
+                    }
                     None
                 }
                 ServerMsg::Bell { pane } if pane == self.pane => {
@@ -13333,6 +13347,69 @@ mod tests {
                 }
             }
         }
+    }
+
+    fn watched_script(srv: &TestServer, ctl: &mut UnixStream, script: &str) -> PaneMirror {
+        let msg = ClientMsg::NewSession {
+            name: "script".to_string(),
+            cols: 80,
+            rows: 10,
+            cwd: None,
+            command: vec!["/bin/sh".into(), "-c".into(), script.into()],
+            pinned: true,
+            hidden: false,
+        };
+        let ServerMsg::PaneCreated { pane, .. } = rpc(ctl, &msg) else {
+            panic!("expected PaneCreated");
+        };
+        let mut watcher = PaneMirror::new(srv.connect(), pane);
+        watcher.send(&ClientMsg::WatchPane {
+            pane,
+            enabled: true,
+        });
+        assert_eq!(watcher.reply("watch reply"), ServerMsg::Ok);
+        watcher.pump_until("the script to start", |w| w.shows("READY"));
+        watcher
+    }
+
+    #[test]
+    fn a_frame_that_was_waiting_does_not_show_half_of_the_next_update() {
+        let srv = TestServer::start();
+        let mut ctl = srv.connect();
+        let script = "stty -echo; printf READY; read _; printf one; sleep 0.01; printf two; \
+            sleep 0.01; printf '\\033[?2026hHALF'; read _; printf ' WHOLE\\033[?2026l'; read _";
+        let mut watcher = watched_script(&srv, &mut ctl, script);
+        let pane = watcher.pane;
+
+        // `two` waits for the acknowledgement of `one`, and then the next update begins.
+        watcher.unacked = Some(None);
+        let mut before_half = Instant::now();
+        type_line(&mut ctl, pane, "");
+        watcher.pump_until("a frame", |w| w.unacked != Some(None));
+        loop {
+            let asked = Instant::now();
+            let ServerMsg::CapturedText { text, .. } =
+                rpc(&mut ctl, &ClientMsg::CapturePane { pane, lines: None })
+            else {
+                panic!("expected CapturedText");
+            };
+            if text.contains("HALF") {
+                break;
+            }
+            before_half = asked;
+        }
+        let seq = watcher.unacked.take().flatten().expect("a frame");
+        watcher.send(&ClientMsg::FrameAck { seq });
+
+        // An update that does not end is shown all the same, after 32 ms.
+        watcher.pump_until("the unfinished update", |w| w.shows("HALF"));
+        assert!(
+            before_half.elapsed() >= Duration::from_millis(32),
+            "shown after {:?}",
+            before_half.elapsed()
+        );
+        type_line(&mut ctl, pane, "");
+        watcher.pump_until("the finished update", |w| w.shows("HALF WHOLE"));
     }
 
     #[test]
