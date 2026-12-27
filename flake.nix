@@ -482,6 +482,11 @@
               ! grep -qi 'realistic sample data' prompt
               echo '{"root":"x","elements":{"x":{"type":"Nope","props":{},"children":[]}}}' > bad.json
               ! ${tui}/bin/iskra-tui check bad.json 2>/dev/null
+              ! grep -q 'secret' prompt
+              grep -q 'iskra input --password' prompt
+              echo '{"root":"x","elements":{"x":{"type":"Input","props":{"agent":"secret"},"children":[]}}}' > secret.json
+              ! ${tui}/bin/iskra-tui check secret.json 2>refused
+              grep -q 'elements.x: .*iskra input --password' refused
               echo '{"op":"replace","path":"/state/branch","value":"feat/parser"}' > feed.jsonl
               printf '\r' | ${tui.nodejs}/bin/node ${tui}/share/iskra/tui-plugin/app.ts show \
                 ${./contrib/tui/examples/approve.json} outcome.json --feed feed.jsonl > shown

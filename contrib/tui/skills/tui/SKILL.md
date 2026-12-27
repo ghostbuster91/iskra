@@ -159,5 +159,7 @@ Layout:
   send the data live.
 - Give each button that ends the TUI an `exit` action with a `result` that says what the person
   chose, and `code` 1 for a cancel.
+- Nothing typed in a TUI is hidden: it is in the pane's state, in the outcome and on the screen. Ask
+  for a password or a token with `iskra input --password` instead.
 - The TUI is for the person in front of the screen. To ask one quick question or a pick from a
   list, `iskra input` / `iskra pick` (the `iskra` skill) are lighter.

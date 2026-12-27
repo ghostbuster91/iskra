@@ -82,7 +82,13 @@ function problems(spec: Spec | null, loadError?: string): string[] {
     return found.error?.issues.map((i) => `${i.path.join(".")}: ${i.message}`) ?? ["not a valid spec"];
   }
   const issues = validateSpec(spec);
-  return issues.valid ? [] : [formatSpecIssues(issues.issues)];
+  if (!issues.valid) {
+    return [formatSpecIssues(issues.issues)];
+  }
+  // The state, the outcome and the screen would show it all the same.
+  return Object.entries(spec.elements)
+    .filter(([, element]) => element.props?.agent !== undefined)
+    .map(([id]) => `elements.${id}: nothing in a TUI can be hidden from agents, so \`agent\` is not supported. Ask for a password with \`iskra input --password\`.`);
 }
 
 // Loads a spec and exits 1 with its problems on stderr when it has any.
@@ -453,7 +459,9 @@ function prompt(): string {
     .prompt()
     .split("\n")
     .filter((line) => !/realistic sample data|Never leave arrays empty/i.test(line))
-    .join("\n");
+    .join("\n")
+    // It keeps a value out of json-render's own snapshot only; see `problems`.
+    .replaceAll(', agent?: "secret" | "hidden"', "");
   return `${generic}
 
 LAYOUT IN THE TERMINAL:
@@ -468,6 +476,7 @@ IN ISKRA:
 - The spec is a file, not a stream: write the patches (or one JSON object with root, elements and state) to it. The helper's \`open\` refuses a spec with problems and prints them; \`check FILE\` does only that, and \`preview FILE [--feed FEED]\` prints the screen as text, after the patches in FEED.
 - Live data: while the TUI runs, it registers \`patch\`, \`snapshot\`, \`act\` and \`exit\` RPC methods on its pane (\`iskra pane caps --all --json\` finds it). Send live JSON patches with \`iskra pane call <pane> patch '{"op":"replace","path":"/state/progress","value":0.8}'\`, or pass \`--feed FEED\` to tail JSONL patch lines appended by a background script. Values the person changed in the TUI are not overwritten.
 - Give each button that ends the TUI an exit action whose result says what the person chose.
+- Nothing typed in a TUI is hidden: it is in the pane's state, the answers to \`snapshot\` and \`patch\`, the outcome and the screen. Ask for a password or a token with \`iskra input --password\` instead.
 `;
 }
 
