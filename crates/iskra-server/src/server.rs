@@ -8385,15 +8385,19 @@ impl ServerState {
 
     /// A pane's program ended by itself, as opposed to a pane somebody closed.
     fn handle_pane_ended(&mut self, pane_id: PaneId) {
+        // Kept by the pane, for the event that says it ended.
+        let status = self
+            .panes
+            .get_mut(&pane_id)
+            .and_then(|pane| pane.pty.reap_soon());
         if self.session_store.is_some()
-            && let Some(pane) = self.panes.get_mut(&pane_id)
+            && let Some(pane) = self.panes.get(&pane_id)
             && pane.tab_id.is_some()
             && let Some(session) = self.sessions.get(&pane.session_id)
             // Those are not saved.
             && !session.hidden
         {
-            let left_by_user =
-                pane.started_as_shell && pane.pty.reap_soon().is_some_and(shell_was_left);
+            let left_by_user = pane.started_as_shell && status.is_some_and(shell_was_left);
             if !left_by_user {
                 let layout = session.layout_to_save();
                 let saved = self.pane_to_save(pane_id);
@@ -12354,10 +12358,7 @@ mod tests {
                 assert_eq!(pane, pane2);
                 assert!(!floating);
                 assert_eq!(signal, None);
-                // On fast PTY EOF, exit_code is `Some(42)` once reaped (or `None` if EOF raced waitpid).
-                if let Some(code) = exit_code {
-                    assert_eq!(code, 42);
-                }
+                assert_eq!(exit_code, Some(42));
             }
             other => panic!("expected PaneExited on filtered subscriber, got {other:?}"),
         }

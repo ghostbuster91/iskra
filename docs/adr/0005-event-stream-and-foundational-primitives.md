@@ -18,7 +18,7 @@ Add a first-class, real-time, filtered event stream to `iskra-proto`, `iskra-ser
 
 1. **Structured Event Contract (`iskra-proto`):**
    - `WireEvent { seq, timestamp_ms, session, session_name, kind: WireEventKind }` covering session (`session.*`), client (`client.*`), tab (`tab.*`), pane (`pane.*`), layout (`layout.*`), OSC 7501 program status (`status.changed`), and config (`config.reloaded`) transitions.
-   - `PaneExited` captures non-blocking child exit code / terminating signal (`Pty::try_reap`) when available.
+   - `PaneExited` carries the exit code or terminating signal of the child. The kernel has it moments after the child closed its terminal, so the server waits for it, up to 20 ms (`Pty::reap_soon`). Both are null for a pane somebody closed, and for a program that closed its terminal and went on.
    - `ClientMsg::SubscribeEvents { enabled, session, filters }` supports optional session scoping and exact or category-prefix filtering (e.g. `pane.exited`, `pane`, `status.*`), validated against a single shared table in `iskra-proto`.
    - `ServerMsg::Event(WireEvent)` streams matching events to subscribed clients.
 

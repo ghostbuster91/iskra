@@ -391,8 +391,7 @@ local tab = iskra.new_tab({ name = "short", cmd = { "sh", "-c", "exit 0" } })
 local saw = false
 for ev in iter do
   if ev.type == "pane.exited" and ev.pane == tab.pane.id then
-    -- Fast PTY EOF can race waitpid, so exit_code is either 0 or nil.
-    assert(ev.exit_code == nil or ev.exit_code == 0, "exit_code=" .. tostring(ev.exit_code))
+    assert(ev.exit_code == 0, "exit_code=" .. tostring(ev.exit_code))
     saw = true
     break
   end
