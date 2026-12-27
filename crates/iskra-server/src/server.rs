@@ -13892,7 +13892,7 @@ mod tests {
         let srv = TestServer::start();
         let mut ctl = srv.connect();
         // As a shell reached through ssh reports it.
-        let script = "cd /usr; printf '\\033]7;file://localhost/usr\\007'; \
+        let script = "cd /dev; printf '\\033]7;file://localhost/dev\\007'; \
             printf '\\033]7;file://build-box.example/etc\\007READY'; read _";
         let watcher = watched_script(&srv, &mut ctl, script);
         let split = ClientMsg::SplitPane {
@@ -13917,7 +13917,7 @@ mod tests {
             enabled: true,
         });
         split.pump_until("its directory", |w| w.shows("in /"));
-        assert!(split.shows("in /usr"), "{:?}", split.rows);
+        assert!(split.shows("in /dev"), "{:?}", split.rows);
     }
 
     #[test]
