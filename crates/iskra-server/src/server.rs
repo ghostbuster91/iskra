@@ -779,6 +779,8 @@ struct ClientConn {
     writer: FrameWriter,
     handshaked: bool,
     attached_session: Option<SessionId>,
+    /// The size it last asked for, for when it is the one a session is laid out for.
+    viewport: Option<WireViewport>,
     /// Sent the pane notes on attach and told of every change since, until it leaves
     /// (`ServerMsg::PaneNotes`).
     follows_notes: bool,
@@ -1165,6 +1167,7 @@ impl ServerState {
                 writer: FrameWriter::new(),
                 handshaked: false,
                 attached_session: None,
+                viewport: None,
                 follows_notes: false,
                 is_window: false,
                 raises_agent_notices: true,
@@ -1334,10 +1337,25 @@ impl ServerState {
         if let Some(sid) = detached_session
             && self.sessions.contains_key(&sid)
         {
+            self.fit_to_window_left(sid);
             self.sync_session_window_focus(sid);
             let attached_clients = self.attached_client_count(sid);
             self.emit_session_event(sid, || WireEventKind::ClientDetached { attached_clients });
             self.broadcast_overview_if_needed();
+        }
+    }
+
+    /// A window went away from `sid`: lay the session out for the one used last of those that
+    /// still show it.
+    fn fit_to_window_left(&mut self, sid: SessionId) {
+        let left = self.most_recent_client(Some(sid));
+        let Some(viewport) = left.and_then(|cid| self.clients.get(&cid)?.viewport) else {
+            return;
+        };
+        let stale = |s: &Session| !s.size_pinned && s.viewport != viewport;
+        if self.sessions.get(&sid).is_some_and(stale) {
+            self.resize_session_viewport(sid, viewport);
+            self.broadcast_layout_and_frames(sid, true);
         }
     }
 
@@ -1398,6 +1416,7 @@ impl ServerState {
             .and_then(|c| c.attached_session);
         if let Some(client) = self.clients.get_mut(&client_id) {
             client.attached_session = Some(session_id);
+            client.viewport = viewport.or(client.viewport);
             client.is_window = true;
             client.in_flight_frame = None;
             client.images.retain_panes(&client.watched);
@@ -1407,6 +1426,7 @@ impl ServerState {
             if let Some(old_sid) = prev_session
                 && self.sessions.contains_key(&old_sid)
             {
+                self.fit_to_window_left(old_sid);
                 self.sync_session_window_focus(old_sid);
                 let attached_clients = self.attached_client_count(old_sid);
                 self.emit_session_event(old_sid, || WireEventKind::ClientDetached {
@@ -1461,6 +1481,7 @@ impl ServerState {
         if let Some(sid) = prev_session
             && self.sessions.contains_key(&sid)
         {
+            self.fit_to_window_left(sid);
             self.sync_session_window_focus(sid);
             let attached_clients = self.attached_client_count(sid);
             self.emit_session_event(sid, || WireEventKind::ClientDetached { attached_clients });
@@ -2140,6 +2161,7 @@ impl ServerState {
                     .and_then(|c| c.attached_session);
                 if let Some(client) = self.clients.get_mut(&client_id) {
                     client.attached_session = Some(session_id);
+                    client.viewport = Some(viewport);
                     client.is_window = true;
                     client.in_flight_frame = None;
                     // The GUI drops session textures on `Attached`; preserve watched panes.
@@ -2151,6 +2173,7 @@ impl ServerState {
                     if let Some(old_sid) = prev_session
                         && self.sessions.contains_key(&old_sid)
                     {
+                        self.fit_to_window_left(old_sid);
                         self.sync_session_window_focus(old_sid);
                         let attached_clients = self.attached_client_count(old_sid);
                         self.emit_session_event(old_sid, || WireEventKind::ClientDetached {
@@ -2217,12 +2240,12 @@ impl ServerState {
                 }
             }
             ClientMsg::ResizeViewport { viewport } => {
-                if let Some(sid) = self
-                    .clients
-                    .get(&client_id)
-                    .and_then(|c| c.attached_session)
+                let viewport = viewport.sanitized();
+                if let Some(client) = self.clients.get_mut(&client_id)
+                    && let Some(sid) = client.attached_session
                 {
-                    self.resize_session_viewport(sid, viewport.sanitized());
+                    client.viewport = Some(viewport);
+                    self.resize_session_viewport(sid, viewport);
                     self.broadcast_layout_and_frames(sid, true);
                 }
             }
@@ -15002,6 +15025,69 @@ mod tests {
             let session = ov.iter().find(|s| s.name == name).expect("the new session");
             let cwd = session.tabs[0].panes[0].cwd.as_deref();
             assert_eq!(cwd, Some(dir.as_str()), "session {name}");
+        }
+    }
+
+    #[test]
+    fn a_session_fits_the_window_that_is_left_when_another_leaves() {
+        let small = WireViewport::for_grid(60, 20, 10, 20);
+        let large = WireViewport::for_grid(120, 40, 10, 20);
+        let attach = |window: &mut UnixStream, viewport| {
+            let msg = ClientMsg::Attach {
+                session: Some("work".to_string()),
+                viewport,
+            };
+            write_frame_blocking(window, &msg).unwrap();
+        };
+        // The size of the next layout, and how many cells its pane has.
+        let laid_out = |window: &mut UnixStream| loop {
+            match read_frame_blocking::<_, ServerMsg>(window).unwrap() {
+                Some(ServerMsg::LayoutUpdate(l)) => break (l.viewport, l.panes[0].cols),
+                Some(_) => {}
+                None => panic!("server closed the connection"),
+            }
+        };
+        let elsewhere = ClientMsg::SwitchSession {
+            session: "elsewhere".to_string(),
+            create_if_missing: true,
+            cwd: None,
+            viewport: large,
+        };
+        let attach_elsewhere = ClientMsg::Attach {
+            session: Some("elsewhere".to_string()),
+            viewport: large,
+        };
+        for leave in [
+            None,
+            Some(ClientMsg::Detach),
+            Some(ClientMsg::Leave),
+            Some(elsewhere),
+            Some(attach_elsewhere),
+        ] {
+            let srv = TestServer::start();
+            let mut stays = srv.connect();
+            attach(&mut stays, small);
+            assert_eq!(laid_out(&mut stays), (small, 60));
+            let mut leaves = srv.connect();
+            attach(&mut leaves, large);
+            assert_eq!(laid_out(&mut stays), (large, 120));
+
+            // Using the smaller one changes nothing: the next layout is the one asked for here.
+            write_frame_blocking(&mut stays, &ClientMsg::WindowFocus { focused: true }).unwrap();
+            assert!(matches!(
+                rpc(&mut srv.connect(), &ClientMsg::GetOverview),
+                ServerMsg::OverviewUpdate(_)
+            ));
+            let larger = WireViewport::for_grid(130, 40, 10, 20);
+            let resize = ClientMsg::ResizeViewport { viewport: larger };
+            write_frame_blocking(&mut leaves, &resize).unwrap();
+            assert_eq!(laid_out(&mut stays), (larger, 130));
+
+            match &leave {
+                Some(msg) => write_frame_blocking(&mut leaves, msg).unwrap(),
+                None => drop(leaves),
+            }
+            assert_eq!(laid_out(&mut stays), (small, 60), "{leave:?}");
         }
     }
 
