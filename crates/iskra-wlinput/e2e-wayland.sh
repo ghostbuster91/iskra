@@ -197,6 +197,13 @@ check "typed text reaches the shell with real key codes" until_true on_screen HE
 K 'type:echo Ctrl-M_$((40+3))' key:ctrl+m
 check "Ctrl+M is Enter to a program that knows no more" until_true on_screen Ctrl-M_43
 
+K key:ctrl+l 'type:echo held-' press:x sleep:1000 release:x 'type:-end' key:enter
+check "a held key repeats until it is released" \
+  until_true bash -c "'$BIN/iskra' capture 1 | grep -qE '^held-x{5,}-end'"
+# Shift is let go before the dead key, as fast typists do.
+K --layout us:intl key:ctrl+l 'type:echo a' press:shift "press:'" release:shift "release:'" \
+  key:u 'type:b' key:enter
+check "a shifted dead key puts the accent on the next letter" until_true on_screen aüb
 log "prompt over the Inbox"
 # The left borders of the two cards: bright when a card is on top, dark under another's backdrop.
 bright() { local c; c=$(px "$1" "$2"); [ "${c%% *}" -gt 100 ] 2>/dev/null; }

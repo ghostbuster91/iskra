@@ -53,6 +53,11 @@ const US_FUNCTION_KEYS: [Key; 9] = [
     Key::MetaRight,
 ];
 
+/// Whether a key does something else than type a character.
+pub fn has_function(keysym: Keysym) -> bool {
+    function_key(keysym).is_some() || keypad_function(keysym).is_some()
+}
+
 /// What a key of the keypad does without Num Lock.
 fn keypad_function(keysym: Keysym) -> Option<Key> {
     Some(match keysym {

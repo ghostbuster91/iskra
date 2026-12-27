@@ -6,9 +6,11 @@
 //! client sees what a physical keyboard would send.
 //!
 //! ```text
-//! iskra-wlinput [--extent WxH] <step>...
+//! iskra-wlinput [--extent WxH] [--layout us:intl] <step>...
 //!   type:<text>          type text ("\n" is Enter)
 //!   key:<chord>          ctrl+shift+h, enter, tab, escape, ctrl+b, ...
+//!   press:<key>          hold a key down (a repeat is the client's), shift included
+//!   release:<key>
 //!   mods:<mods>|none     hold modifiers for the pointer steps that follow
 //!   ptr:move:<x>,<y>     absolute position in output pixels (see --extent)
 //!   ptr:down|up|click    left button
@@ -55,6 +57,7 @@ const POINTER_WARMUP: Duration = Duration::from_millis(250);
 #[derive(Debug)]
 enum Step {
     Tap { code: u32, mods: u32 },
+    Key { code: u32, down: bool },
     Mods(u32),
     Move { x: u32, y: u32 },
     Button(wl_pointer::ButtonState),
@@ -63,14 +66,26 @@ enum Step {
     Sleep(Duration),
 }
 
-fn parse_args(args: impl Iterator<Item = String>) -> Result<((u32, u32), Vec<Step>), String> {
+struct Args {
+    extent: (u32, u32),
+    /// XKB layout and variant. Key names stay those of a US keyboard.
+    layout: (String, String),
+    steps: Vec<Step>,
+}
+
+fn parse_args(args: impl Iterator<Item = String>) -> Result<Args, String> {
     let mut extent = (1200, 800);
+    let mut layout = ("us".to_string(), String::new());
     let mut steps = Vec::new();
     let mut args = args;
     while let Some(arg) = args.next() {
         if arg == "--extent" {
             let value = args.next().ok_or("--extent needs WxH")?;
             extent = parse_pair(&value, 'x').ok_or_else(|| format!("bad extent {value:?}"))?;
+        } else if arg == "--layout" {
+            let value = args.next().ok_or("--layout needs LAYOUT[:VARIANT]")?;
+            let (name, variant) = value.split_once(':').unwrap_or((&value, ""));
+            layout = (name.to_string(), variant.to_string());
         } else {
             parse_step(&arg, &mut steps)?;
         }
@@ -78,7 +93,11 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<((u32, u32), Vec<Ste
     if steps.is_empty() {
         return Err("no steps given".into());
     }
-    Ok((extent, steps))
+    Ok(Args {
+        extent,
+        layout,
+        steps,
+    })
 }
 
 fn parse_step(arg: &str, steps: &mut Vec<Step>) -> Result<(), String> {
@@ -112,6 +131,21 @@ fn parse_step(arg: &str, steps: &mut Vec<Step>) -> Result<(), String> {
         steps.push(Step::Tap {
             code,
             mods: mods | if shift { SHIFT } else { 0 },
+        });
+    } else if let Some((action, key)) = arg
+        .split_once(':')
+        .filter(|(action, _)| matches!(*action, "press" | "release"))
+    {
+        let mut chars = key.chars();
+        let code = match (named(key), chars.next(), chars.next()) {
+            (Some(code), ..) => code,
+            _ if key == "shift" => KEY_LEFTSHIFT,
+            (None, Some(ch), None) => us_code(ch).ok_or("unknown key")?.0,
+            _ => return Err(format!("unknown key {key:?} in {arg:?}")),
+        };
+        steps.push(Step::Key {
+            code,
+            down: action == "press",
         });
     } else if let Some(names) = arg.strip_prefix("mods:") {
         steps.push(Step::Mods(if names == "none" {
@@ -243,20 +277,20 @@ fn named(key: &str) -> Option<u32> {
     })
 }
 
-/// The US keymap as a file the compositor can map. Compiled here rather than checked in, so it
+/// The keymap as a file the compositor can map. Compiled here rather than checked in, so it
 /// always matches the xkeyboard-config the compositor uses.
-fn us_keymap() -> Result<(std::fs::File, u32), String> {
+fn keymap_file((layout, variant): &(String, String)) -> Result<(std::fs::File, u32), String> {
     let context = xkb::Context::new(xkb::CONTEXT_NO_FLAGS);
     let keymap = xkb::Keymap::new_from_names(
         &context,
         "evdev",
         "pc105",
-        "us",
-        "",
+        layout,
+        variant,
         None,
         xkb::KEYMAP_COMPILE_NO_FLAGS,
     )
-    .ok_or("cannot compile a US keymap (is xkeyboard-config installed?)")?;
+    .ok_or("cannot compile the keymap (is xkeyboard-config installed?)")?;
     let mut text = keymap
         .get_as_string(xkb::KEYMAP_FORMAT_TEXT_V1)
         .into_bytes();
@@ -342,6 +376,19 @@ impl Injector {
     fn run(&mut self, step: &Step) -> Result<(), String> {
         match *step {
             Step::Tap { code, mods } => self.tap(code, mods),
+            Step::Key { code, down } => {
+                let t = self.now();
+                self.keyboard.key(t, code, u32::from(down));
+                if code == KEY_LEFTSHIFT {
+                    self.held_mods = if down {
+                        self.held_mods | SHIFT
+                    } else {
+                        self.held_mods & !SHIFT
+                    };
+                    self.keyboard.modifiers(self.held_mods, 0, 0, 0);
+                }
+                self.flush(KEY_GAP)
+            }
             Step::Mods(mods) => {
                 self.held_mods = mods;
                 self.keyboard.modifiers(mods, 0, 0, 0);
@@ -376,7 +423,7 @@ impl Injector {
     }
 }
 
-fn run(extent: (u32, u32), steps: &[Step]) -> Result<(), String> {
+fn run(args: &Args) -> Result<(), String> {
     let conn = Connection::connect_to_env().map_err(|e| format!("wayland: {e}"))?;
     let (globals, mut queue) =
         registry_queue_init::<State>(&conn).map_err(|e| format!("registry: {e}"))?;
@@ -394,7 +441,7 @@ fn run(extent: (u32, u32), steps: &[Step]) -> Result<(), String> {
     let keyboard = keyboards.create_virtual_keyboard(&seat, &qh, ());
     let pointer = pointers.create_virtual_pointer(Some(&seat), &qh, ());
 
-    let (keymap, size) = us_keymap()?;
+    let (keymap, size) = keymap_file(&args.layout)?;
     keyboard.keymap(xkb::KEYMAP_FORMAT_TEXT_V1, keymap.as_fd(), size);
     queue.roundtrip(&mut State).map_err(|e| e.to_string())?;
 
@@ -402,14 +449,14 @@ fn run(extent: (u32, u32), steps: &[Step]) -> Result<(), String> {
         conn,
         keyboard,
         pointer,
-        extent,
+        extent: args.extent,
         held_mods: 0,
         time: 0,
     };
     // Spend the key a seat may drop while it switches to this keyboard on a bare Shift.
     injector.tap(KEY_LEFTSHIFT, 0)?;
     std::thread::sleep(POINTER_WARMUP);
-    for step in steps {
+    for step in &args.steps {
         injector.run(step)?;
     }
     queue.roundtrip(&mut State).map_err(|e| e.to_string())?;
@@ -417,8 +464,7 @@ fn run(extent: (u32, u32), steps: &[Step]) -> Result<(), String> {
 }
 
 fn main() -> ExitCode {
-    let result =
-        parse_args(std::env::args().skip(1)).and_then(|(extent, steps)| run(extent, &steps));
+    let result = parse_args(std::env::args().skip(1)).and_then(|args| run(&args));
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {

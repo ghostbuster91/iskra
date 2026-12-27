@@ -4,5 +4,6 @@
 pub mod keys;
 pub mod notifier;
 pub mod pointer;
+pub mod repeat;
 pub mod watch;
 pub mod window;

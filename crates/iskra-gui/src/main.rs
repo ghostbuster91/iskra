@@ -27,6 +27,7 @@ mod wayland;
 use wayland::keys::{input_mods, key_input, physical_key};
 use wayland::notifier::DesktopNotifier;
 use wayland::pointer::pointer_input;
+use wayland::repeat::KeyRepeat;
 use wayland::watch::ConfigWatcher;
 use wayland::window::{window_info, xdg_resize_edge};
 
@@ -41,7 +42,10 @@ use smithay_client_toolkit::data_device_manager::{DataDeviceManagerState, ReadPi
 use smithay_client_toolkit::output::{OutputHandler, OutputState};
 use smithay_client_toolkit::reexports::calloop::channel as loop_channel;
 use smithay_client_toolkit::reexports::calloop::generic::Generic;
-use smithay_client_toolkit::reexports::calloop::{EventLoop, Interest, Mode, PostAction};
+use smithay_client_toolkit::reexports::calloop::timer::{TimeoutAction, Timer};
+use smithay_client_toolkit::reexports::calloop::{
+    EventLoop, Interest, Mode, PostAction, RegistrationToken,
+};
 use smithay_client_toolkit::reexports::calloop_wayland_source::WaylandSource;
 use smithay_client_toolkit::reexports::client::globals::registry_queue_init;
 use smithay_client_toolkit::reexports::client::protocol::wl_data_device_manager::DndAction;
@@ -94,6 +98,8 @@ struct App {
     window: Window,
     compositor: CompositorState,
     keyboard: Option<wl_keyboard::WlKeyboard>,
+    key_repeat: KeyRepeat,
+    key_repeat_timer: Option<RegistrationToken>,
     keyboard_seat: Option<wl_seat::WlSeat>,
     pointer: Option<ThemedPointer>,
     /// Seat owning `pointer`, for `xdg_toplevel` move/resize/menu requests.
@@ -115,8 +121,7 @@ struct App {
     /// Pastes made files by `staging::stage`, delivered back onto the event loop (ADR-0032).
     staged_paste_tx: loop_channel::Sender<StagedPaste>,
     /// The event loop sources watching each server's connection.
-    server_sources:
-        HashMap<ServerId, smithay_client_toolkit::reexports::calloop::RegistrationToken>,
+    server_sources: HashMap<ServerId, RegistrationToken>,
     activation: Option<ActivationState>,
     /// Whether a `wl_surface.frame` callback is already in flight on `self.window`.
     frame_callback_pending: bool,
@@ -143,6 +148,26 @@ impl App {
         let pressed = action != WireKeyAction::Release;
         let input = key_input(event, self.core.modifiers, pressed);
         self.core.handle_key_tagged(input, action, tag);
+    }
+
+    /// Repeat the held key `delay` from now, and then as fast as the compositor says.
+    fn repeat_key_after(&mut self, delay: Duration) {
+        if let Some(token) = self.key_repeat_timer.take() {
+            self.loop_handle.remove(token);
+        }
+        let timer =
+            self.loop_handle
+                .insert_source(Timer::from_duration(delay), |_, (), app: &mut App| {
+                    let Some((event, gap)) = app.key_repeat.tick() else {
+                        return TimeoutAction::Drop;
+                    };
+                    app.handle_wl_key(event, WireKeyAction::Repeat, "(timer)");
+                    TimeoutAction::ToDuration(gap)
+                });
+        match timer {
+            Ok(token) => self.key_repeat_timer = Some(token),
+            Err(err) => eprintln!("iskra-gui: a held key will not repeat: {err}"),
+        }
     }
 
     /// Before a draw while a custom shader is loaded: ask the compositor to say when it wants
@@ -766,15 +791,7 @@ impl SeatHandler for App {
         }
         if capability == Capability::Keyboard
             && self.keyboard.is_none()
-            && let Ok(kbd) = self.seat_state.get_keyboard_with_repeat(
-                qh,
-                &seat,
-                None,
-                self.loop_handle.clone(),
-                Box::new(move |state, _wl_kbd, event| {
-                    state.handle_wl_key(event, WireKeyAction::Repeat, "(timer)");
-                }),
-            )
+            && let Ok(kbd) = self.seat_state.get_keyboard(qh, &seat, None)
         {
             if self.core.debug_keys {
                 eprintln!(
@@ -814,6 +831,7 @@ impl SeatHandler for App {
             && let Some(kbd) = self.keyboard.take()
         {
             self.keyboard_seat = None;
+            self.key_repeat.stop();
             kbd.release();
         }
         if capability == Capability::Pointer
@@ -831,6 +849,7 @@ impl SeatHandler for App {
             && let Some(kbd) = self.keyboard.take()
         {
             self.keyboard_seat = None;
+            self.key_repeat.stop();
             kbd.release();
         }
         if self.pointer_seat.as_ref() == Some(&seat)
@@ -870,6 +889,7 @@ impl KeyboardHandler for App {
         _: &wl_surface::WlSurface,
         _: u32,
     ) {
+        self.key_repeat.stop();
         // Wayland sends no key-release or modifier-clear after `wl_keyboard.leave` (e.g. Alt+Tab).
         self.core
             .on_modifiers(iskra_gui::input::InputMods::default());
@@ -885,7 +905,10 @@ impl KeyboardHandler for App {
         event: KeyEvent,
     ) {
         self.last_serial = serial;
-        self.handle_wl_key(event, WireKeyAction::Press, "");
+        self.handle_wl_key(event.clone(), WireKeyAction::Press, "");
+        if let Some(delay) = self.key_repeat.press(&event) {
+            self.repeat_key_after(delay);
+        }
     }
 
     fn release_key(
@@ -896,6 +919,7 @@ impl KeyboardHandler for App {
         _: u32,
         event: KeyEvent,
     ) {
+        self.key_repeat.release(event.raw_code);
         self.handle_wl_key(event, WireKeyAction::Release, "");
     }
 
@@ -923,7 +947,11 @@ impl KeyboardHandler for App {
                 raw_modifiers.locked,
             );
         }
-        self.core.on_modifiers(input_mods(modifiers));
+        let mods = input_mods(modifiers);
+        if mods != self.core.modifiers {
+            self.key_repeat.modifiers_changed();
+        }
+        self.core.on_modifiers(mods);
     }
 
     fn repeat_key(
@@ -944,6 +972,7 @@ impl KeyboardHandler for App {
         _: &wl_keyboard::WlKeyboard,
         info: RepeatInfo,
     ) {
+        self.key_repeat.set_info(info);
         if self.core.debug_keys {
             eprintln!(
                 "[iskra:keys] +{}ms repeat_info={info:?}",
@@ -1512,6 +1541,8 @@ fn main() -> std::process::ExitCode {
         window,
         compositor,
         keyboard: None,
+        key_repeat: KeyRepeat::default(),
+        key_repeat_timer: None,
         keyboard_seat: None,
         pointer: None,
         pointer_seat: None,
