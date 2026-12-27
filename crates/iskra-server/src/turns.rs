@@ -302,14 +302,27 @@ impl PaneTurns {
         self.open.is_none() && self.done.is_empty()
     }
 
-    /// Start rows of every turn whose start mark still resolves, sorted and deduplicated.
+    /// Where a completed turn starts. One without a start mark (the agent went on by itself after
+    /// it had stopped) starts where the turn before it ended.
+    pub fn start_row(
+        &self,
+        turn: &DoneTurn,
+        row_of: impl Fn(MarkId) -> Option<u64>,
+    ) -> Option<u64> {
+        let mark = turn.begin.or_else(|| {
+            let index = self.done.iter().position(|t| t.id == turn.id)?;
+            self.done.get(index.checked_sub(1)?)?.end
+        });
+        row_of(mark?)
+    }
+
+    /// Start rows of every turn that has one, sorted and deduplicated.
     pub fn anchor_rows(&self, row_of: impl Fn(MarkId) -> Option<u64>) -> Vec<u64> {
         let mut rows: Vec<u64> = self
             .done
             .iter()
-            .filter_map(|t| t.begin)
-            .chain(self.open.as_ref().and_then(|o| o.begin))
-            .filter_map(&row_of)
+            .filter_map(|t| self.start_row(t, &row_of))
+            .chain(self.open.as_ref().and_then(|o| row_of(o.begin?)))
             .collect();
         rows.sort_unstable();
         rows.dedup();
@@ -326,7 +339,7 @@ impl PaneTurns {
             .done
             .iter()
             .enumerate()
-            .filter_map(|(i, t)| Some(TurnAt::Done(i, row_of(t.begin?)?)))
+            .filter_map(|(i, t)| Some(TurnAt::Done(i, self.start_row(t, &row_of)?)))
             .chain(
                 self.open
                     .as_ref()
@@ -501,6 +514,13 @@ mod tests {
         assert_eq!(t.turn_at(49, rows), Some(TurnAt::Done(1, 30)));
         assert_eq!(t.turn_at(99, rows), Some(TurnAt::Open(50)));
         assert_eq!(t.anchor_rows(rows), vec![10, 30, 50]);
+
+        // The agent stopped, went on by itself and stopped again.
+        t.end_ipc(None, "c".into(), m(6), 0, &mut rel);
+        t.end_ipc(None, "d".into(), m(8), 0, &mut rel);
+        assert_eq!(t.turn_at(59, rows), Some(TurnAt::Done(2, 50)));
+        assert_eq!(t.turn_at(75, rows), Some(TurnAt::Done(3, 60)));
+        assert_eq!(t.anchor_rows(rows), vec![10, 30, 50, 60]);
 
         t.release_all(&mut rel);
         assert!(t.is_empty());

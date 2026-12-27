@@ -9613,8 +9613,9 @@ fn resolve_block(p: &Pane, at_row: Option<u64>, yank: bool, source: WireBlockSou
         return command();
     }
     let row_of = |m: MarkId| term.mark_row(m);
+    let turns = p.turns.as_deref();
     let turn_block = |t: &DoneTurn| -> Block {
-        let begin = t.begin.and_then(row_of);
+        let begin = turns.and_then(|all| all.start_row(t, row_of));
         let end = t.end.and_then(row_of);
         let range = begin.map(|b| (b, end.filter(|&e| e >= b).unwrap_or(b)));
         (
@@ -9623,7 +9624,6 @@ fn resolve_block(p: &Pane, at_row: Option<u64>, yank: bool, source: WireBlockSou
             Some(t.meta.clone()),
         )
     };
-    let turns = p.turns.as_deref();
     let last_done = turns.and_then(|t| t.last_done());
 
     // The turn the query lands on, and the row its start mark is on (`None` without a mark).
