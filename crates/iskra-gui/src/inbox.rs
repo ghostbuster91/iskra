@@ -7,10 +7,10 @@
 use std::ops::Range;
 use std::time::{Duration, Instant};
 
-use iskra_config::{ApprovalKey, Config};
+use iskra_config::{ApprovalKey, ApprovalKeys, Config};
 use iskra_proto::{
-    AttentionItem, MailId, PaneId, QuestionId, WireAgentState, WireBlockedKind, WireHumanQuestion,
-    WireInboxSnapshot, WireMailDelivery, WireMailKind, WireMailMessage,
+    AttentionItem, MailId, PaneId, QuestionId, WireAgentState, WireAgentStatus, WireBlockedKind,
+    WireHumanQuestion, WireInboxSnapshot, WireMailDelivery, WireMailKind, WireMailMessage,
 };
 use iskra_vt::Key;
 
@@ -638,7 +638,7 @@ impl InboxState {
                     };
                 }
                 if it.status.state == WireAgentState::Waiting && plain {
-                    let approvals = config.approval_keys(it.status.app.as_deref());
+                    let approvals = approval_keys(&it.status, config);
                     if utf8 == Some("a")
                         && let Some(app_key) = approvals.approve
                     {
@@ -892,7 +892,7 @@ impl InboxState {
             InboxInputMode::Browse => match self.selected_item() {
                 None => "Inbox is empty · Esc close".to_string(),
                 Some(InboxItem::Attention(it)) if it.status.state == WireAgentState::Waiting => {
-                    let approvals = config.approval_keys(it.status.app.as_deref());
+                    let approvals = approval_keys(&it.status, config);
                     let mut parts = Vec::new();
                     if let Some(k) = approvals.approve {
                         parts.push(format!("a:approve({})", k.display_label()));
@@ -938,6 +938,15 @@ impl InboxState {
     }
 }
 
+/// The keys that approve and deny what a waiting agent asks. They answer a request for permission:
+/// in a question of its own the same keys pick one of the answers.
+fn approval_keys(status: &WireAgentStatus, config: &Config) -> ApprovalKeys {
+    match status.kind {
+        None | Some(WireBlockedKind::Permission) => config.approval_keys(status.app.as_deref()),
+        Some(WireBlockedKind::Question | WireBlockedKind::Auth) => ApprovalKeys::default(),
+    }
+}
+
 /// Compact one-line summary for a mail item's kind/delivery tags.
 pub fn mail_badge(m: &WireMailMessage) -> &'static str {
     match m.kind {
@@ -950,7 +959,7 @@ pub fn mail_badge(m: &WireMailMessage) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use iskra_proto::{SessionId, TabId, WireAgentStatus, WirePickOption};
+    use iskra_proto::{SessionId, TabId, WirePickOption};
 
     fn sample_waiting(pane: u64, app: &str, since: u64) -> AttentionItem {
         AttentionItem {
@@ -1047,6 +1056,37 @@ mod tests {
                 option_index: Some(1),
             }
         );
+    }
+
+    #[test]
+    fn only_a_request_for_permission_can_be_approved_or_denied() {
+        let cfg = Config::default();
+        let mods = InputMods::default();
+        for (kind, can) in [
+            (Some(WireBlockedKind::Permission), true),
+            // An agent that does not say what it waits for.
+            (None, true),
+            (Some(WireBlockedKind::Question), false),
+            (Some(WireBlockedKind::Auth), false),
+        ] {
+            let mut waiting = sample_waiting(2, "claude-code", 100);
+            waiting.status.kind = kind;
+            let snap = WireInboxSnapshot {
+                attention: vec![waiting],
+                questions: vec![],
+                mail: vec![],
+            };
+            let mut inbox = InboxState::new();
+            inbox.apply_snapshots([(ServerId::HOME, None, &snap)]);
+            for (key, text) in [(Key::KeyA, "a"), (Key::KeyN, "n")] {
+                let got = inbox.handle_key(key, Some(text), &mods, &cfg);
+                assert_eq!(got != InboxCommand::None, can, "{kind:?} {text}: {got:?}");
+            }
+            let hint = inbox.footer_hint(&cfg);
+            assert_eq!(hint.contains("approve"), can, "{kind:?}: {hint}");
+            assert_eq!(hint.contains("deny"), can, "{kind:?}: {hint}");
+            assert!(hint.contains("1-9/y:key"), "{kind:?}: {hint}");
+        }
     }
 
     #[test]
