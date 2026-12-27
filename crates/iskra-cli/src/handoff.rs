@@ -44,7 +44,7 @@ use iskra_proto::{ClientMsg, PaneId, ServerMsg, WirePickOption, WireUiPromptKind
 use crate::agent::{
     CliError, Placement, SourcePane, ask_text, ask_ui, branch_worktree, find_pane, get_overview,
     load_config, no_session, on_path, open_placed, pane_id_or_null, pick_agent,
-    resolve_source_pane, take_value,
+    resolve_source_pane, source_root, take_value,
 };
 use crate::git::{current_branch, git_output, toplevel};
 use crate::{AgentLaunch, resolve_single_pane, rpc, wt};
@@ -728,6 +728,9 @@ pub fn run_handoff(socket: &Path, args: &[String]) -> Result<(), CliError> {
     let template = adapter.prompt.clone().unwrap_or_default();
 
     if wt_mode {
+        crate::remote::refuse_in_a_remote_shell("a new worktree")?;
+        let root = source_root(src.pane, src_cwd.as_deref(), src.session_cwd.as_deref())?;
+        crate::wt::require_agent_pane(&root, None)?;
         let b = branch_worktree(
             src.pane,
             src_cwd.as_deref(),

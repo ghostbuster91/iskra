@@ -10870,3 +10870,20 @@ fn claudes_reply_is_reported_before_it_is_done() {
     let order = std::fs::read_to_string(&log).expect("the log");
     assert_eq!(order, "set-turn\nset-status\n");
 }
+
+#[test]
+fn a_fork_needs_a_layout_with_a_pane_for_the_agent() {
+    let repo = WtRepo::new("[layouts.fixed]\npanes = [{ command = \"claude\" }]\n");
+    let run = |args: &[&str]| run_cli_in(&repo.server, &repo.at("repo"), &repo.env(), args);
+    let dir = repo.at("repo").display().to_string();
+    let (code, out) = run(&["new-session", "work", "--cwd", &dir]);
+    assert_eq!(code, Some(0), "{out}");
+    let pane = panes_of(&repo.server, "work").0[0][0].0.to_string();
+    let session = ["set-agent-session", "--app", "claude-code", "--id", "abc-1"];
+    let (code, out) = run(&[&session[..], &["--pane", &pane]].concat());
+    assert_eq!(code, Some(0), "{out}");
+    let (code, out) = run(&["fork", &pane, "--wt", "try", "--layout", "fixed"]);
+    assert_eq!(code, Some(1), "{out}");
+    assert!(out.contains("layout `fixed` has no pane"), "{out}");
+    assert_eq!(repo.branches("repo"), ["main"]);
+}

@@ -20,7 +20,7 @@ use crate::git::{
     branch_exists, current_branch, git_bytes, git_dir, git_ok, git_output, is_ignored,
     local_branch, merge_conflicts, merge_target, record_merge_target, toplevel,
 };
-use crate::{AgentLaunch, env_session, pane_option, rpc, spawn_layout_tab};
+use crate::{AgentLaunch, env_session, is_agent_command, pane_option, rpc, spawn_layout_tab};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GitWorktree {
@@ -1150,6 +1150,25 @@ fn worktree_layout(cfg: &Config, name: Option<&str>) -> Result<LayoutSpec, Strin
             .ok_or_else(|| format!("unknown layout `{name}` in config")),
         None => Ok(default_worktree_layout()),
     }
+}
+
+/// Fail unless the layout for a new worktree of the repository at `cwd` has a pane for the agent: no
+/// other one would run a forked session or read a brief.
+pub(crate) fn require_agent_pane(cwd: &Path, layout: Option<&str>) -> Result<(), String> {
+    let cfg = load_effective_config(&main_worktree_root(cwd)?)?;
+    let panes = worktree_layout(&cfg, layout)?.panes;
+    if panes
+        .iter()
+        .filter_map(|p| p.command.as_deref())
+        .any(is_agent_command)
+    {
+        return Ok(());
+    }
+    let name = layout.or(cfg.worktree.default_layout.as_deref());
+    Err(format!(
+        "layout `{}` has no pane with the command `<agent>`, so nothing would run the agent",
+        name.unwrap_or("default")
+    ))
 }
 
 /// Open the worktree's layout tab (`--layout`, else `[worktree] default_layout`, else built-in).

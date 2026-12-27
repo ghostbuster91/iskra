@@ -386,12 +386,18 @@ impl AgentLaunch<'_> {
     }
 }
 
+/// Whether a layout's pane runs the agent it is opened for.
+pub(crate) fn is_agent_command(command: &str) -> bool {
+    let command = command.trim();
+    command == "<agent>" || command.starts_with("<agent> ")
+}
+
 fn resolve_pane_command(raw_cmd: Option<&str>, launch: &AgentLaunch) -> Option<Vec<String>> {
     let raw = raw_cmd?.trim();
     if raw.is_empty() {
         return None;
     }
-    let is_agent = raw == "<agent>" || raw.starts_with("<agent> ");
+    let is_agent = is_agent_command(raw);
     match launch {
         AgentLaunch::Argv(argv) if is_agent && !argv.is_empty() => {
             let extras = split_shell_words(&raw["<agent>".len()..]);

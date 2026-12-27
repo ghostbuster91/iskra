@@ -1059,6 +1059,9 @@ panes = [
 ]
 ```
 
+`<agent>` is the pane that runs the agent. `iskra fork --wt` and `iskra handoff --wt` need a layout that
+has one: the forked session or the brief goes to it.
+
 `dir` is the directory new worktrees go in; the default puts them next to the main checkout.
 `{project}` is the main checkout's directory name, `~` and `$VAR` are expanded, and a relative path
 starts at the main checkout. To keep them out of sight, for example:

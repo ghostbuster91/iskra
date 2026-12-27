@@ -1002,7 +1002,7 @@ fn snapshot_carried(wt_path: &Path, branch: &str) -> Result<(), String> {
 
 /// Top level of the git checkout the source pane works in (falling back to the session's root
 /// directory when the pane itself is not inside a git repository).
-fn source_root(
+pub(crate) fn source_root(
     src_pane: PaneId,
     src_cwd: Option<&str>,
     session_cwd: Option<&str>,
@@ -1102,11 +1102,13 @@ pub fn fork_into_worktree(
     // Fail on a missing fork command before touching git.
     fork_argv(&adapter, src, Some("probe"))?;
 
+    crate::remote::refuse_in_a_remote_shell("a new worktree")?;
     let src_cwd = src.cwd().map(str::to_string);
+    let root = source_root(src.pane, src_cwd.as_deref(), src.session_cwd.as_deref())?;
+    wt::require_agent_pane(&root, opts.layout)?;
     let branch = match opts.branch {
         Some(b) => Some(b.to_string()),
         None if opts.ask => {
-            let root = source_root(src.pane, src_cwd.as_deref(), src.session_cwd.as_deref())?;
             let default = wt::next_free_branch(&root, "fork")?;
             Some(ask_branch(
                 socket,
