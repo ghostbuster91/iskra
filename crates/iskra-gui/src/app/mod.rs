@@ -7105,9 +7105,15 @@ impl AppCore {
                     self.request_redraw();
                 }
             }
-            LocalAction::FocusDir(dir) if action == WireKeyAction::Press => {
-                let try_sidebar =
-                    dir == Direction::Left && self.sidebar.open && !self.has_floating_popup();
+            // A repeat is only for a program that takes the key.
+            LocalAction::FocusDir(dir)
+                if action == WireKeyAction::Press
+                    || (action == WireKeyAction::Repeat && passthrough.is_some()) =>
+            {
+                let try_sidebar = action == WireKeyAction::Press
+                    && dir == Direction::Left
+                    && self.sidebar.open
+                    && !self.has_floating_popup();
                 self.pending_focus_moves.push_back(try_sidebar);
                 self.send(&ClientMsg::FocusDirection {
                     session: None,

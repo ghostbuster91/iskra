@@ -2849,13 +2849,16 @@ impl ServerState {
                     );
                     return true;
                 }
+                let held = passthrough
+                    .as_ref()
+                    .is_some_and(|pt| pt.key.action == iskra_proto::WireKeyAction::Repeat);
                 let mut at_edge = false;
                 let (prev, next, moved, unzoomed) = {
                     let Some(s) = self.sessions.get_mut(&sid) else {
                         return true;
                     };
                     let cur = s.focused_pane();
-                    if s.floating.is_some() {
+                    if s.floating.is_some() || held {
                         (cur, cur, false, false)
                     } else {
                         let bounds = s.viewport_bounds();

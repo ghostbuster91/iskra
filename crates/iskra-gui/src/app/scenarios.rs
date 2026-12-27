@@ -11050,3 +11050,35 @@ fn a_program_gets_the_mouse_only_on_its_live_screen() {
     h.wait_screen("what was typed", |screen| screen.contains("end"));
     assert!(!h.screen().contains("^[[<0;"), "{}", h.screen());
 }
+
+#[test]
+fn a_held_focus_key_repeats_in_a_passthrough_program_only() {
+    let mut h = Harness::start("a_held_focus_key_repeats_in_a_passthrough_program_only");
+    let home = TestHome::with(&[("bin", "")]);
+    let fakevim = home.path().join("fakevim");
+    write_script(&fakevim, "#!/bin/sh\necho ready\ncat -v\n");
+    h.edit_config("[keys]\npassthrough = [\"fakevim\"]\n");
+    let mut panes = vec![h.core().focused_pane.expect("attached")];
+    for _ in 0..2 {
+        h.key("ctrl+b");
+        h.key("%");
+        let known = panes.clone();
+        panes.push(h.wait_until("a new pane with focus", |core, _| {
+            core.focused_pane.filter(|p| !known.contains(p))
+        }));
+    }
+    // In shells: one step, however long it is held.
+    h.hold_key("alt+left");
+    h.wait_until("focus one pane to the left", |core, _| {
+        (core.focused_pane == Some(panes[1])).then_some(())
+    });
+    h.wait_prompt();
+    h.type_text(&format!("{}\n", fakevim.display()));
+    h.wait_line("ready");
+    h.hold_key("alt+left");
+    h.wait_screen("Alt+Left pressed and repeated", |screen| {
+        // The narrow pane wraps it.
+        screen.replace('\n', "").matches("^[[1;3D").count() == 5
+    });
+    assert_eq!(h.core().focused_pane, Some(panes[1]));
+}
