@@ -10887,3 +10887,22 @@ fn a_fork_needs_a_layout_with_a_pane_for_the_agent() {
     assert!(out.contains("layout `fixed` has no pane"), "{out}");
     assert_eq!(repo.branches("repo"), ["main"]);
 }
+
+#[test]
+fn a_program_cannot_sign_its_mail_as_the_human() {
+    let server = TestServer::start();
+    let send = |app: &str| {
+        run_cli(
+            &server,
+            None,
+            &["mail", "send", "human", "hi", "--app", app],
+        )
+    };
+    for app in ["human", "Human", "human (verified)", "a\nb"] {
+        let (code, out) = send(app);
+        assert_eq!(code, Some(1), "{app:?}: {out}");
+        assert!(out.contains("cannot be the name of an app"), "{out}");
+    }
+    let (code, out) = send("nightly-ci");
+    assert_eq!(code, Some(0), "{out}");
+}

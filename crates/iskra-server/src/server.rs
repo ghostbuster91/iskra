@@ -7728,6 +7728,14 @@ impl ServerState {
         deliver_to_pty: bool,
     ) -> Result<WireMailMessage, String> {
         let from_human = self.clients.get(&client_id).is_some_and(|c| c.is_window);
+        let from_app = from_app.filter(|a| !a.trim().is_empty());
+        if let Some(app) = from_app.as_deref()
+            && (!iskra_vt::osc7501::is_valid_app(app) || app.eq_ignore_ascii_case("human"))
+        {
+            return Err(format!(
+                "{app:?} cannot be the name of an app that sends mail"
+            ));
+        }
 
         // For a reply with no explicit `to_pane`, default to the original message's sender pane.
         let to_pane = to_pane.or_else(|| {
@@ -7745,7 +7753,6 @@ impl ServerState {
         };
 
         let resolved_from_app = from_app
-            .filter(|a| !a.trim().is_empty())
             .or_else(|| from_pane.and_then(|pid| self.pane_inbox_meta(pid).and_then(|m| m.3)));
         let from_label = if from_human {
             "human".to_string()
