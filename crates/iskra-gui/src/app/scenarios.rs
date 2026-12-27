@@ -10696,3 +10696,37 @@ fn a_daemon_that_does_not_answer_is_given_up_on() {
     assert_eq!(out.status.code(), Some(1), "{out:?}");
     assert!(String::from_utf8_lossy(&out.stderr).contains("does not answer"));
 }
+
+#[test]
+fn a_message_or_question_may_start_with_a_dash() {
+    let server = TestServer::start();
+    let run = |args: &[&str]| run_cli(&server, None, args);
+    let ok = |args: &[&str]| {
+        let (code, out) = run(args);
+        assert_eq!(code, Some(0), "{args:?}: {out}");
+        out
+    };
+    ok(&[
+        "mail",
+        "send",
+        "human",
+        "--subject",
+        "s",
+        "--",
+        "- fixed one",
+    ]);
+    let listed = ok(&["mail", "list", "--all", "--json"]);
+    assert!(listed.contains("- fixed one"), "{listed}");
+    ok(&["mail", "reply", "1", "--", "-- two"]);
+    let listed = ok(&["mail", "list", "--all", "--json"]);
+    assert!(listed.contains("-- two"), "{listed}");
+    // Nobody answers it.
+    let (code, out) = run(&["ask-human", "--timeout", "0.3", "--", "- why?"]);
+    assert_eq!(code, Some(124), "{out}");
+
+    let (code, out) = run(&["mail", "send", "human", "- fixed one"]);
+    assert_eq!(code, Some(1), "{out}");
+    assert!(out.contains("for `iskra mail send`"), "{out}");
+    let (code, out) = run(&["mail", "send", "human", "one", "two"]);
+    assert!(code == Some(1) && out.contains("Usage"), "{out}");
+}

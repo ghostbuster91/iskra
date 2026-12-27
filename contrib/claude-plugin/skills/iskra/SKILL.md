@@ -151,6 +151,7 @@ mailbox. A reply that `mail ask` is waiting for is returned there and not typed 
 ```bash
 iskra mail send 42 "Schema changed; re-run cargo test" --subject "Schema"
 iskra mail send human "Nightly run finished with 2 warnings" --subject "CI"
+iskra mail send 42 --subject "Done" -- "- schema changed"    # -- before a text that starts with a dash
 iskra mail ask 42 "Did the migration tests pass?" --timeout 600 --json
 iskra mail reply 4 "Yes, all 42 passed"
 iskra mail list --unread --json

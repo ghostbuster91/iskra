@@ -9,6 +9,7 @@ use iskra_proto::{
     WireMailKind, WirePickOption, WireReply, WireRequest,
 };
 
+use crate::args::Args;
 use crate::target::{live_pane_or_fail, pane_or_fail};
 use crate::{connect_handshake, env_pane, fail, fail_code, json, rpc_with_timeout};
 
@@ -18,7 +19,8 @@ pub(crate) const MAIL_USAGE: &str = "Usage:\n  \
   iskra mail reply <id> <message> [--to TARGET] [--from PANE] [--app A] [--no-deliver] [--json]\n  \
   iskra mail list [--pane TARGET] [--unread] [--all] [--json]\n  \
   iskra mail read <id> [--no-mark-read] [--json]\n  \
-  iskra mail dismiss <id>";
+  iskra mail dismiss <id>\n\
+  Put `--` before a message that starts with a dash: iskra mail send human -- \"- fixed the parser\"";
 
 pub(crate) fn request_rpc(socket: &Path, request: WireRequest) -> Result<WireReply, String> {
     let mut stream = connect_handshake(socket)?;
@@ -157,9 +159,24 @@ pub(crate) fn run_inbox(socket: &Path, args: &[String]) {
     }
 }
 
+const ASK_HUMAN_USAGE: &str = "Usage: iskra ask-human <question> [--option TEXT]... [--title T] [--app A] [--pane ID] [--allow-custom] [--timeout SEC] [--json]\n\
+     Put `--` before a question that starts with a dash.";
+
+/// The words of a command that takes exactly these.
+fn these_words<const N: usize>(words: Vec<String>, usage: &str) -> [String; N] {
+    words.try_into().unwrap_or_else(|_| fail(usage))
+}
+
+fn timeout_value(args: &mut Args, flag: &str) -> Duration {
+    let secs: f64 = args.parsed(flag, "number of seconds");
+    if !secs.is_finite() || secs <= 0.0 {
+        fail("--timeout must be > 0");
+    }
+    Duration::from_secs_f64(secs)
+}
+
 /// `iskra ask-human <question> [--option TEXT]... [--title T] [--app A] [--pane ID] [--allow-custom] [--timeout SEC] [--json]`
 pub(crate) fn run_ask_human(socket: &Path, args: &[String]) {
-    let mut question: Option<String> = None;
     let mut title: Option<String> = None;
     let mut app: Option<String> = None;
     let mut pane: Option<PaneId> = env_pane();
@@ -168,48 +185,24 @@ pub(crate) fn run_ask_human(socket: &Path, args: &[String]) {
     let mut timeout: Option<Duration> = None;
     let mut as_json = false;
 
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
+    let mut words = Vec::new();
+    let mut args = Args::new(args);
+    while let Some(arg) = args.next() {
+        match arg {
             "-h" | "--help" => {
-                println!(
-                    "Usage: iskra ask-human <question> [--option TEXT]... [--title T] [--app A] [--pane ID] [--allow-custom] [--timeout SEC] [--json]"
-                );
+                println!("{ASK_HUMAN_USAGE}");
                 return;
             }
-            "--title" => {
-                i += 1;
-                title = Some(
-                    args.get(i)
-                        .unwrap_or_else(|| fail("--title requires a value"))
-                        .clone(),
-                );
-            }
-            "--app" => {
-                i += 1;
-                app = Some(
-                    args.get(i)
-                        .unwrap_or_else(|| fail("--app requires a value"))
-                        .clone(),
-                );
-            }
-            "--pane" => {
-                i += 1;
-                let raw = args
-                    .get(i)
-                    .unwrap_or_else(|| fail("--pane requires a pane ID"));
-                pane = Some(pane_or_fail(socket, raw));
-            }
+            "--title" => title = Some(args.value(arg)),
+            "--app" => app = Some(args.value(arg)),
+            "--pane" => pane = Some(pane_or_fail(socket, &args.value(arg))),
             "--option" | "-o" => {
-                i += 1;
-                let raw = args
-                    .get(i)
-                    .unwrap_or_else(|| fail("--option requires a value"));
+                let raw = args.value(arg);
                 let (value, label) = match raw.split_once('=') {
                     Some((v, l)) if !v.is_empty() && !l.is_empty() => {
                         (v.to_string(), l.to_string())
                     }
-                    _ => (raw.clone(), raw.clone()),
+                    _ => (raw.clone(), raw),
                 };
                 options.push(WirePickOption {
                     value,
@@ -218,34 +211,14 @@ pub(crate) fn run_ask_human(socket: &Path, args: &[String]) {
                 });
             }
             "--allow-custom" => allow_custom = true,
-            "--timeout" => {
-                i += 1;
-                let secs: f64 = args
-                    .get(i)
-                    .unwrap_or_else(|| fail("--timeout requires seconds"))
-                    .parse()
-                    .unwrap_or_else(|_| fail("invalid --timeout value"));
-                if !secs.is_finite() || secs <= 0.0 {
-                    fail("--timeout must be > 0");
-                }
-                timeout = Some(Duration::from_secs_f64(secs));
-            }
+            "--timeout" => timeout = Some(timeout_value(&mut args, arg)),
             "--json" => as_json = true,
-            other if other.starts_with('-') => {
-                fail(format!("unknown flag `{other}` for `iskra ask-human`"));
-            }
-            pos => {
-                if question.is_none() {
-                    question = Some(pos.to_string());
-                } else {
-                    fail(format!("unexpected argument `{pos}` for `iskra ask-human`"));
-                }
-            }
+            "--" => words.extend(args.rest()),
+            flag if flag.starts_with('-') => args.reject(flag),
+            word => words.push(word.to_string()),
         }
-        i += 1;
     }
-
-    let question = question.unwrap_or_else(|| fail("`iskra ask-human` requires a question"));
+    let [question] = these_words(words, ASK_HUMAN_USAGE);
     let msg = ClientMsg::AskHuman {
         pane,
         app,
@@ -281,13 +254,13 @@ pub(crate) fn run_ask_human(socket: &Path, args: &[String]) {
 
 /// `iskra mail <send|ask|reply|list|read|dismiss> ...`
 pub(crate) fn run_mail(socket: &Path, args: &[String]) {
-    match args.first().map(String::as_str) {
-        Some("send") => run_mail_send(socket, &args[1..]),
-        Some("ask") => run_mail_ask(socket, &args[1..]),
-        Some("reply") => run_mail_reply(socket, &args[1..]),
-        Some("list") | Some("ls") => run_mail_list(socket, &args[1..]),
-        Some("read") => run_mail_read(socket, &args[1..]),
-        Some("dismiss") => run_mail_dismiss(socket, &args[1..]),
+    match args.get(1).map(String::as_str) {
+        Some("send") => run_mail_send(socket, args),
+        Some("ask") => run_mail_ask(socket, args),
+        Some("reply") => run_mail_reply(socket, args),
+        Some("list") | Some("ls") => run_mail_list(socket, &args[2..]),
+        Some("read") => run_mail_read(socket, &args[2..]),
+        Some("dismiss") => run_mail_dismiss(socket, &args[2..]),
         Some("-h") | Some("--help") | None => {
             println!("{MAIL_USAGE}");
         }
@@ -298,64 +271,31 @@ pub(crate) fn run_mail(socket: &Path, args: &[String]) {
 }
 
 fn run_mail_send(socket: &Path, args: &[String]) {
-    let mut target: Option<String> = None;
-    let mut body: Option<String> = None;
     let mut subject: Option<String> = None;
     let mut from_pane: Option<PaneId> = env_pane();
     let mut from_app: Option<String> = None;
     let mut deliver = true;
     let mut as_json = false;
 
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
+    let mut words = Vec::new();
+    let mut args = Args::after(args, 2);
+    while let Some(arg) = args.next() {
+        match arg {
             "-h" | "--help" => {
                 println!("{MAIL_USAGE}");
                 return;
             }
-            "--subject" | "-s" => {
-                i += 1;
-                subject = Some(
-                    args.get(i)
-                        .unwrap_or_else(|| fail("--subject requires a value"))
-                        .clone(),
-                );
-            }
-            "--from" => {
-                i += 1;
-                let raw = args
-                    .get(i)
-                    .unwrap_or_else(|| fail("--from requires a pane ID"));
-                from_pane = Some(pane_or_fail(socket, raw));
-            }
-            "--app" => {
-                i += 1;
-                from_app = Some(
-                    args.get(i)
-                        .unwrap_or_else(|| fail("--app requires a value"))
-                        .clone(),
-                );
-            }
+            "--subject" | "-s" => subject = Some(args.value(arg)),
+            "--from" => from_pane = Some(pane_or_fail(socket, &args.value(arg))),
+            "--app" => from_app = Some(args.value(arg)),
             "--no-deliver" => deliver = false,
             "--json" => as_json = true,
-            other if other.starts_with('-') => {
-                fail(format!("unknown flag `{other}` for `iskra mail send`"));
-            }
-            pos => {
-                if target.is_none() {
-                    target = Some(pos.to_string());
-                } else if body.is_none() {
-                    body = Some(pos.to_string());
-                } else {
-                    fail(format!("unexpected argument `{pos}` for `iskra mail send`"));
-                }
-            }
+            "--" => words.extend(args.rest()),
+            flag if flag.starts_with('-') => args.reject(flag),
+            word => words.push(word.to_string()),
         }
-        i += 1;
     }
-
-    let target = target.unwrap_or_else(|| fail("usage: iskra mail send <target|human> <message>"));
-    let body = body.unwrap_or_else(|| fail("usage: iskra mail send <target|human> <message>"));
+    let [target, body] = these_words(words, "Usage: iskra mail send <target|human> <message>");
     let to_pane = if matches!(target.as_str(), "human" | "inbox") {
         None
     } else {
@@ -401,8 +341,6 @@ fn delivery_text(delivery: &WireMailDelivery) -> String {
 }
 
 fn run_mail_ask(socket: &Path, args: &[String]) {
-    let mut target: Option<String> = None;
-    let mut body: Option<String> = None;
     let mut subject: Option<String> = None;
     let mut from_pane: Option<PaneId> = env_pane();
     let mut from_app: Option<String> = None;
@@ -410,68 +348,26 @@ fn run_mail_ask(socket: &Path, args: &[String]) {
     let mut timeout: Option<Duration> = None;
     let mut as_json = false;
 
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
+    let mut words = Vec::new();
+    let mut args = Args::after(args, 2);
+    while let Some(arg) = args.next() {
+        match arg {
             "-h" | "--help" => {
                 println!("{MAIL_USAGE}");
                 return;
             }
-            "--subject" | "-s" => {
-                i += 1;
-                subject = Some(
-                    args.get(i)
-                        .unwrap_or_else(|| fail("--subject requires a value"))
-                        .clone(),
-                );
-            }
-            "--from" => {
-                i += 1;
-                let raw = args
-                    .get(i)
-                    .unwrap_or_else(|| fail("--from requires a pane ID"));
-                from_pane = Some(pane_or_fail(socket, raw));
-            }
-            "--app" => {
-                i += 1;
-                from_app = Some(
-                    args.get(i)
-                        .unwrap_or_else(|| fail("--app requires a value"))
-                        .clone(),
-                );
-            }
+            "--subject" | "-s" => subject = Some(args.value(arg)),
+            "--from" => from_pane = Some(pane_or_fail(socket, &args.value(arg))),
+            "--app" => from_app = Some(args.value(arg)),
             "--no-deliver" => deliver = false,
-            "--timeout" => {
-                i += 1;
-                let secs: f64 = args
-                    .get(i)
-                    .unwrap_or_else(|| fail("--timeout requires seconds"))
-                    .parse()
-                    .unwrap_or_else(|_| fail("invalid --timeout value"));
-                if !secs.is_finite() || secs <= 0.0 {
-                    fail("--timeout must be > 0");
-                }
-                timeout = Some(Duration::from_secs_f64(secs));
-            }
+            "--timeout" => timeout = Some(timeout_value(&mut args, arg)),
             "--json" => as_json = true,
-            other if other.starts_with('-') => {
-                fail(format!("unknown flag `{other}` for `iskra mail ask`"));
-            }
-            pos => {
-                if target.is_none() {
-                    target = Some(pos.to_string());
-                } else if body.is_none() {
-                    body = Some(pos.to_string());
-                } else {
-                    fail(format!("unexpected argument `{pos}` for `iskra mail ask`"));
-                }
-            }
+            "--" => words.extend(args.rest()),
+            flag if flag.starts_with('-') => args.reject(flag),
+            word => words.push(word.to_string()),
         }
-        i += 1;
     }
-
-    let target = target.unwrap_or_else(|| fail("usage: iskra mail ask <target> <question>"));
-    let body = body.unwrap_or_else(|| fail("usage: iskra mail ask <target> <question>"));
+    let [target, body] = these_words(words, "Usage: iskra mail ask <target> <question>");
     let to_pane = Some(live_pane_or_fail(socket, &target));
 
     let sent = match request_rpc(
@@ -526,70 +422,37 @@ fn run_mail_ask(socket: &Path, args: &[String]) {
 }
 
 fn run_mail_reply(socket: &Path, args: &[String]) {
-    let mut id_arg: Option<MailId> = None;
-    let mut body: Option<String> = None;
     let mut to_target: Option<String> = None;
     let mut from_pane: Option<PaneId> = env_pane();
     let mut from_app: Option<String> = None;
     let mut deliver = true;
     let mut as_json = false;
 
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
+    let mut words = Vec::new();
+    let mut args = Args::after(args, 2);
+    while let Some(arg) = args.next() {
+        match arg {
             "-h" | "--help" => {
                 println!("{MAIL_USAGE}");
                 return;
             }
-            "--to" => {
-                i += 1;
-                to_target = Some(
-                    args.get(i)
-                        .unwrap_or_else(|| fail("--to requires a target"))
-                        .clone(),
-                );
-            }
-            "--from" => {
-                i += 1;
-                let raw = args
-                    .get(i)
-                    .unwrap_or_else(|| fail("--from requires a pane ID"));
-                from_pane = Some(pane_or_fail(socket, raw));
-            }
-            "--app" => {
-                i += 1;
-                from_app = Some(
-                    args.get(i)
-                        .unwrap_or_else(|| fail("--app requires a value"))
-                        .clone(),
-                );
-            }
+            "--to" => to_target = Some(args.value(arg)),
+            "--from" => from_pane = Some(pane_or_fail(socket, &args.value(arg))),
+            "--app" => from_app = Some(args.value(arg)),
             "--no-deliver" => deliver = false,
             "--json" => as_json = true,
-            other if other.starts_with('-') => {
-                fail(format!("unknown flag `{other}` for `iskra mail reply`"));
-            }
-            pos => {
-                if id_arg.is_none() {
-                    let raw = pos.strip_prefix('#').unwrap_or(pos);
-                    let id: u64 = raw
-                        .parse()
-                        .unwrap_or_else(|_| fail(format!("invalid mail id `{pos}`")));
-                    id_arg = Some(MailId(id));
-                } else if body.is_none() {
-                    body = Some(pos.to_string());
-                } else {
-                    fail(format!(
-                        "unexpected argument `{pos}` for `iskra mail reply`"
-                    ));
-                }
-            }
+            "--" => words.extend(args.rest()),
+            flag if flag.starts_with('-') => args.reject(flag),
+            word => words.push(word.to_string()),
         }
-        i += 1;
     }
-
-    let reply_to = id_arg.unwrap_or_else(|| fail("usage: iskra mail reply <id> <message>"));
-    let body = body.unwrap_or_else(|| fail("usage: iskra mail reply <id> <message>"));
+    let [id, body] = these_words(words, "Usage: iskra mail reply <id> <message>");
+    let reply_to = id
+        .strip_prefix('#')
+        .unwrap_or(&id)
+        .parse()
+        .map(MailId)
+        .unwrap_or_else(|_| fail(format!("invalid mail id `{id}`")));
     let to_pane = to_target.as_deref().and_then(|t| {
         if matches!(t, "human" | "inbox") {
             None

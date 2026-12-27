@@ -1992,8 +1992,8 @@ fn main() {
             }
         }
         Some("inbox") => inbox::run_inbox(&socket, &args[1..]),
-        Some("ask-human") => inbox::run_ask_human(&socket, &args[1..]),
-        Some("mail") => inbox::run_mail(&socket, &args[1..]),
+        Some("ask-human") => inbox::run_ask_human(&socket, &args),
+        Some("mail") => inbox::run_mail(&socket, &args),
         Some("pane") => pane::run_pane(&socket, &args[1..]),
         Some("input") => run_ui_input(&socket, &args[1..]),
         Some("pick") => run_ui_pick(&socket, &args[1..]),
