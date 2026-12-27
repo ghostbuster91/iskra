@@ -27,7 +27,7 @@ muxy solves this with a full version negotiation: it keeps a compatible server, 
 
 - **`iskra daemons [--json]`** lists every daemon with its version, pid, state and sessions, and collapses dead sockets into one line. For a daemon older than v31 it runs that daemon's own `iskra ls`. It prints an attach command using that daemon's own `iskra-gui`. Both binaries are found next to `/proc/<pid>/exe`, which on Nix is the old store path and is kept alive by the running process. Nothing is offered when the executable was replaced (`(deleted)`), because its siblings then belong to another build.
 - **`iskra daemons stop <vN|old> [--yes]`** lists what will end, asks on a terminal (`--yes` otherwise), checks the pid runs an `iskra-server` binary, sends `SIGTERM`, waits for the socket to refuse connections and removes it. It refuses to stop the daemon the CLI itself talks to. **`iskra daemons prune`** removes dead socket files.
-- **`iskra status` / `iskra ls`** print a one-line note on stderr when other daemons hold sessions, e.g. `note: 1 session on an older iskra-server (v30); see iskra daemons`.
+- **`iskra status` / `iskra ls`** print a one-line note on stderr when other daemons hold sessions (`iskra ensure-server` too, so that `iskra remote` and `iskra connect-host` tell of those on the host), e.g. `note: 1 session on an older iskra-server (v30); see iskra daemons`.
 - **`iskra-gui`** shows the same line as a startup toast. The probe runs once, after connecting locally, and only if no config-error toast is already shown.
 
 `PROTOCOL_VERSION` 30 → 31.

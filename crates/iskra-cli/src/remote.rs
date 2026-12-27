@@ -362,6 +362,7 @@ pub(crate) fn ensure_server_main() -> ! {
     match ensure_server(&socket, &find_sibling_binary("iskra-server")) {
         Ok(ensured) => {
             println!("{}", ensured.to_line());
+            crate::daemons::print_others_note(&socket);
             std::process::exit(0);
         }
         Err(e) => fail(e),

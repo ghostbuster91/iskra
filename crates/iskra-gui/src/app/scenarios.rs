@@ -10776,3 +10776,29 @@ fn a_file_at_the_path_of_the_socket_is_left_alone() {
     assert!(out.status.success(), "{out:?}");
     assert_eq!(std::fs::read_to_string(&notes).expect("the file"), "mine\n");
 }
+
+#[test]
+fn a_host_tells_of_sessions_on_its_older_daemon() {
+    let (current, old) = (TestServer::start(), TestServer::start());
+    let (code, out) = run_cli(&old, None, &["new-session", "left-behind"]);
+    assert_eq!(code, Some(0), "{out}");
+    let home = TestHome::with(&[("runtime/iskra/x", "")]);
+    let runtime = home.path().join("runtime");
+    let version = iskra_proto::PROTOCOL_VERSION;
+    for (server, v) in [(&current, version), (&old, version - 1)] {
+        let at = runtime.join(format!("iskra/server-v{v}.sock"));
+        std::fs::hard_link(server.socket(), at).expect("link the socket");
+    }
+    let out = std::process::Command::new(workspace_cli())
+        .arg("ensure-server")
+        .env("XDG_RUNTIME_DIR", &runtime)
+        .env_remove("ISKRA_SOCKET")
+        .output()
+        .expect("run the iskra CLI");
+    assert!(out.stdout.starts_with(b"socket="), "{out:?}");
+    let told = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        told.contains("1 session on an older iskra-server"),
+        "{out:?}"
+    );
+}
