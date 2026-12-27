@@ -148,6 +148,13 @@ pub enum LocalEvent {
         session: Option<u64>,
         session_name: String,
     },
+    /// The config was loaded again, which took back what handlers had set in the window. Has the
+    /// fields of [`Self::SessionAttached`], so that one handler can serve both.
+    WindowReloaded {
+        session: Option<u64>,
+        session_name: String,
+        cwd: Option<String>,
+    },
 }
 
 impl LocalEvent {
@@ -156,6 +163,7 @@ impl LocalEvent {
             Self::SessionAttached { .. } => "session.attached",
             Self::WindowFocused { .. } => "window.focused",
             Self::WindowUnfocused { .. } => "window.unfocused",
+            Self::WindowReloaded { .. } => "window.reloaded",
         }
     }
 }
@@ -166,7 +174,7 @@ pub(crate) enum EventFilter {
     /// Server-side filter validated by `WireEventKind::normalize_filter`.
     Server(String),
     /// Client-local UI event filter (`"session.attached"`, `"window.focused"`, `"window.unfocused"`,
-    /// or `"window"`).
+    /// `"window.reloaded"`, or `"window"`).
     Local(String),
 }
 
@@ -174,7 +182,9 @@ impl EventFilter {
     fn parse(raw: &str) -> Option<Self> {
         let norm = raw.trim().to_ascii_lowercase();
         match norm.as_str() {
-            "session.attached" | "window.focused" | "window.unfocused" => Some(Self::Local(norm)),
+            "session.attached" | "window.focused" | "window.unfocused" | "window.reloaded" => {
+                Some(Self::Local(norm))
+            }
             "window" | "window.*" | "window." => Some(Self::Local("window".to_string())),
             _ => WireEventKind::normalize_filter(&norm).map(Self::Server),
         }
@@ -999,7 +1009,7 @@ fn register_handler(lua: &Lua, shared: &Shared, filter: Value, func: Value) -> R
             format!(
                 "iskra.on: unknown event filter `{raw}` (use a server event/category like \
                  \"status.changed\", \"pane.*\", or a local event like \"session.attached\", \
-                 \"window.focused\", \"window.unfocused\")"
+                 \"window.focused\", \"window.unfocused\", \"window.reloaded\")"
             )
         })
     };
@@ -2674,6 +2684,11 @@ fn local_event_table(lua: &Lua, ev: &LocalEvent) -> mlua::Result<Table> {
     t.set("type", ev.event_name())?;
     let (session, session_name, cwd) = match ev {
         LocalEvent::SessionAttached {
+            session,
+            session_name,
+            cwd,
+        }
+        | LocalEvent::WindowReloaded {
             session,
             session_name,
             cwd,

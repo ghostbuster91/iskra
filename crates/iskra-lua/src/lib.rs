@@ -1450,6 +1450,22 @@ return {}
         assert_eq!(rt.matching_server_handlers("status.changed").len(), 1);
         assert_eq!(rt.matching_server_handlers("status.stalled").len(), 1);
         assert_eq!(rt.matching_local_handlers("window.focused").len(), 1);
+        assert!(rt.matching_local_handlers("window.reloaded").is_empty());
+
+        // A reload is an event of the window, with nothing to ask the server for.
+        let path = dir.write(
+            "reloaded.lua",
+            r#"
+local iskra = require("iskra")
+iskra.on({ "session.attached", "window.reloaded" }, function() end)
+iskra.on("window.*", function() end)
+return {}
+"#,
+        );
+        let rt = load_config_file(&path).unwrap().runtime.unwrap();
+        assert!(rt.server_event_filters().is_empty());
+        assert_eq!(rt.matching_local_handlers("window.reloaded").len(), 2);
+        assert_eq!(rt.matching_local_handlers("session.attached").len(), 1);
 
         // Registering past the handler cap errors cleanly instead of growing unboundedly.
         let too_many = dir.write(

@@ -4393,6 +4393,51 @@ return {}
 }
 
 #[test]
+fn a_reload_of_the_config_lets_lua_handlers_set_the_session_theme_again() {
+    let config = |size: u32| {
+        format!(
+            r#"
+local iskra = require("iskra")
+iskra.on("session.attached", function() iskra.window.toast("Attached") end)
+iskra.on({{ "session.attached", "window.reloaded" }}, function(ev)
+  if ev.session_name == "main" then
+    iskra.window.set_theme("nord", {{ scope = "session" }})
+  end
+end)
+return {{ theme = {{ name = "kanagawa" }}, font = {{ size = {size} }} }}
+"#
+        )
+    };
+    let mut h = Harness::start_with_lua_config(
+        "a_reload_of_the_config_lets_lua_handlers_set_the_session_theme_again",
+        &config(13),
+        &[],
+    );
+    let nord = {
+        let c = iskra_config::ThemePalette::by_name("nord").expect("built-in theme");
+        iskra_vt::Rgb::new(c.background.r, c.background.g, c.background.b)
+    };
+    let in_nord = |core: &super::AppCore, size: f32| {
+        let pane = core.focused_pane?;
+        (core.config.font.size == size
+            && core.theme().name == "nord"
+            && core.frames.get(&pane)?.default_bg == nord)
+            .then_some(())
+    };
+    h.wait_until("the theme of the session", |core, _| in_nord(core, 13.0));
+    h.wait_prompt();
+    assert!(h.write_config_file("config.lua", &config(14)));
+    h.wait_until("the theme after the reload", |core, _| in_nord(core, 14.0));
+    // The colors of the reload are behind what this prints.
+    h.type_text("echo after\n");
+    h.wait_line("after");
+    h.wait_until("the theme still there", |core, _| in_nord(core, 14.0));
+    // The window attached once.
+    let toast = h.core().toast.as_ref().map(|t| t.title.as_str());
+    assert_eq!(toast, Some("Config reloaded"));
+}
+
+#[test]
 fn lua_no_handlers_keeps_baseline_event_subscription() {
     let h = Harness::start_with_lua_config(
         "lua_no_handlers_keeps_baseline_event_subscription",

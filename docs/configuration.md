@@ -223,6 +223,16 @@ iskra.on("status.changed", function(ev)
 end)
 ```
 
+Saving the config takes back the theme, chrome and shader that handlers set. The new state of the config then gets `window.reloaded`, with the same fields as `session.attached`, so one handler can serve both:
+
+```lua
+iskra.on({ "session.attached", "window.reloaded" }, function(ev)
+  if ev.session_name:match("^prod%-") then
+    iskra.window.set_theme("rose-pine", { scope = "session" })
+  end
+end)
+```
+
 ```bash
 iskra do ./scripts/dev-workspace.lua -- --branch feat/auth
 iskra do -e 'local iskra = require("iskra"); print(iskra.overview()[1].name)'

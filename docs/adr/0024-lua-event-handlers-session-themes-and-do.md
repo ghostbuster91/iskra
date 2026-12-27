@@ -26,9 +26,12 @@ event loop (ADR-0023).
 
 1. **Reactive handlers (`iskra.on` / `iskra.off`) reuse the GUI coroutine scheduler.**
    - `iskra.on(filter, fn)` validates each filter against `iskra-proto`'s single shared event-name
-     and category-glob table (`WireEventKind::ALL_NAMES` / `CATEGORIES`) plus three client-local
-     window events (`session.attached`, `window.focused`, `window.unfocused`), and returns a
-     handler id for `iskra.off(id)`.
+     and category-glob table (`WireEventKind::ALL_NAMES` / `CATEGORIES`) plus four client-local
+     window events (`session.attached`, `window.focused`, `window.unfocused`, `window.reloaded`),
+     and returns a handler id for `iskra.off(id)`.
+   - `window.reloaded` goes to the new Lua state after a reload of the config, which takes back
+     the themes, chrome and shader set from Lua. `session.attached` is not repeated instead: its
+     handlers may also greet or open something, which must not happen on every save.
    - `AppCore` computes the union of its baseline subscriptions (`status.changed`, `pane.exited`
      for desktop notifications and pane cleanup) and whatever server-side filters `iskra.on`
      registered, and only sends `ClientMsg::SubscribeEvents` when that set changes. A config with

@@ -536,14 +536,16 @@ function iskra.window.reset_shader() end
 
 -- Reactive events (ADR-0024). Register handlers in `config.lua` with `iskra.on(filter, fn)`.
 -- Server events (`status.changed`, `pane.exited`, `tab.*`, ...) subscribe on the daemon only when
--- registered; client-local events (`session.attached`, `window.focused`, `window.unfocused`) fire
--- locally with no server subscription. Each invocation runs as a coroutine under the same budget
+-- registered; client-local events (`session.attached`, `window.focused`, `window.unfocused`,
+-- `window.reloaded`) fire locally with no server subscription. A reload of the config takes back the
+-- theme, chrome and shader set by handlers: set them again on `window.reloaded`. Each invocation runs as a coroutine under the same budget
 -- as an action.
 
 ---@alias iskra.EventFilter
 ---| "session.attached"
 ---| "window.focused"
 ---| "window.unfocused"
+---| "window.reloaded"
 ---| "session.*"
 ---| "session.created"
 ---| "session.closed"

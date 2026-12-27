@@ -1466,6 +1466,17 @@ impl AppCore {
                 );
                 // The shader file may have changed even when its path did not.
                 self.load_custom_shader();
+                // Last, so that what a handler sets goes on top of the config. A window with no
+                // session yet gets `session.attached` when it has one.
+                if self.has_live_session()
+                    && let Some(session) = self.layout.as_ref().map(|l| l.session.0)
+                {
+                    self.dispatch_lua_local_event(&LocalEvent::WindowReloaded {
+                        session: Some(session),
+                        session_name: self.session_name.clone(),
+                        cwd: self.session_cwd.clone(),
+                    });
+                }
             }
             Err(ConfigError { message, files }) => {
                 // The config stays as it was. Fixing any file it read, or creating a module
@@ -7855,7 +7866,7 @@ impl AppCore {
         }
     }
 
-    /// Dispatch a client-local event (`session.attached`, `window.focused`, `window.unfocused`).
+    /// Dispatch a client-local event (`session.attached`, `window.*`).
     fn dispatch_lua_local_event(&mut self, ev: &LocalEvent) {
         let Some(handlers) = self
             .lua
