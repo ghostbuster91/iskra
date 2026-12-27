@@ -31,7 +31,7 @@ pub fn key_input(event: KeyEvent, mods: InputMods, pressed: bool) -> KeyInput {
 /// The key at `raw_code`, unless the layout moved a function there or away (`caps:escape`,
 /// `ctrl:swapcaps`): those are where the layout says.
 pub fn physical_key(raw_code: u32, keysym: Keysym) -> Key {
-    if let Some(key) = function_key(keysym) {
+    if let Some(key) = function_key(keysym).or_else(|| keypad_function(keysym)) {
         return key;
     }
     let key = evdev_to_ghostty_key(raw_code);
@@ -52,6 +52,24 @@ const US_FUNCTION_KEYS: [Key; 9] = [
     Key::MetaLeft,
     Key::MetaRight,
 ];
+
+/// What a key of the keypad does without Num Lock.
+fn keypad_function(keysym: Keysym) -> Option<Key> {
+    Some(match keysym {
+        Keysym::KP_Up => Key::NumpadUp,
+        Keysym::KP_Down => Key::NumpadDown,
+        Keysym::KP_Left => Key::NumpadLeft,
+        Keysym::KP_Right => Key::NumpadRight,
+        Keysym::KP_Home => Key::NumpadHome,
+        Keysym::KP_End => Key::NumpadEnd,
+        Keysym::KP_Page_Up => Key::NumpadPageUp,
+        Keysym::KP_Page_Down => Key::NumpadPageDown,
+        Keysym::KP_Insert => Key::NumpadInsert,
+        Keysym::KP_Delete => Key::NumpadDelete,
+        Keysym::KP_Begin => Key::NumpadBegin,
+        _ => return None,
+    })
+}
 
 fn function_key(keysym: Keysym) -> Option<Key> {
     Some(match keysym {
@@ -304,7 +322,8 @@ mod tests {
         // Where nothing moved, and the keypad with and without Num Lock.
         assert_eq!(key(15, Keysym::ISO_Left_Tab), Key::Tab);
         assert_eq!(key(56, Keysym::Meta_L), Key::AltLeft);
-        assert_eq!(key(71, Keysym::KP_Home), Key::Numpad7);
+        assert_eq!(key(71, Keysym::KP_Home), Key::NumpadHome);
+        assert_eq!(key(83, Keysym::KP_Delete), Key::NumpadDelete);
         assert_eq!(key(71, Keysym::KP_7), Key::Numpad7);
         assert_eq!(key(96, Keysym::KP_Enter), Key::NumpadEnter);
     }
