@@ -416,7 +416,9 @@ iskra send work:@focused "run the tests" --enter    # the focused pane of sessio
 
 - The command is split into words like `[editor] run` and runs without a shell. `{path}` becomes the
   call's `path` param, as one argument whatever it holds; a call without it fails with
-  `invalid_params`. A text that would start with `-` gets a `--` before it.
+  `invalid_params`. A text that would start with `-` gets a `--` before it. After an option, as in
+  `git commit -m {message}`, such a text fails the call instead, since the program could take the `--`
+  for the option's value: write `--message={message}`.
 - All params are on the command's stdin as JSON, for optional ones, and `$ISKRA_RPC_METHOD` and
   `$ISKRA_RPC_PANE` say what was called. What it prints must be JSON and is the result.
 - Calls of one method run one after the other, those of different methods side by side. The reply

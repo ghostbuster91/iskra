@@ -832,9 +832,11 @@ fn parse_serve_stdin_line(
 /// `argv` with each `{name}` in its arguments replaced by the param of that name: text as it is,
 /// anything else as JSON. The command itself is never taken from a call. A param that is not
 /// given, or is `null`, is an error. An argument that is only a placeholder and would start with
-/// `-` gets a `--` before it, so a program does not read a caller's text as an option.
+/// `-` gets a `--` before it, so a program does not read a caller's text as an option. After an
+/// option it is an error: the `--` could be taken as the option's value, and the text as an option.
 fn expand_command(argv: &[String], params: &Value) -> Result<Vec<String>, String> {
     let mut missing = None;
+    let mut refused = None;
     let mut ended_options = false;
     let mut out = Vec::with_capacity(argv.len() + 1);
     for (i, arg) in argv.iter().enumerate() {
@@ -859,6 +861,15 @@ fn expand_command(argv: &[String], params: &Value) -> Result<Vec<String>, String
             }
         });
         if whole_text && expanded.starts_with('-') && !ended_options {
+            let before = &argv[i - 1];
+            if before.starts_with('-') {
+                refused.get_or_insert_with(|| {
+                    format!(
+                        "a text that starts with `-` is not passed after `{before}`; the command \
+                         has to say `--option={arg}`, or `--` before `{arg}`"
+                    )
+                });
+            }
             out.push("--".to_string());
             ended_options = true;
         }
@@ -866,7 +877,7 @@ fn expand_command(argv: &[String], params: &Value) -> Result<Vec<String>, String
     }
     match missing {
         Some(name) => Err(format!("param `{name}` is required")),
-        None => Ok(out),
+        None => refused.map_or(Ok(out), Err),
     }
 }
 
@@ -1482,6 +1493,17 @@ mod tests {
             run("{path} {line}", json!({"path": "rm", "line": -4})).unwrap(),
             ["{path}", "-4"],
             "the command is not the caller's to choose, and a number is not an option"
+        );
+        // After an option, `--` could be its value and the text an option.
+        let commit = |cmd: &str| run(cmd, json!({"message": "--amend"}));
+        assert!(
+            commit("git commit -m {message}")
+                .unwrap_err()
+                .contains("after `-m`")
+        );
+        assert_eq!(
+            commit("git commit --message={message}").unwrap(),
+            ["git", "commit", "--message=--amend"]
         );
         for params in [json!({}), json!({"path": null}), Value::Null] {
             assert_eq!(
