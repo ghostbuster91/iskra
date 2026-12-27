@@ -8710,6 +8710,9 @@ impl ServerState {
         let mut pending = std::mem::take(&mut self.dirty_scratch);
         pending.clear();
         pending.extend(self.dirty_panes.drain());
+        // A client takes one frame at a time. Whichever pane waited longest is first in line for
+        // it, or one that never stops printing could keep the others from ever being sent.
+        pending.sort_by_key(|pid| self.panes.get(pid).and_then(|p| p.last_frame_sent_at));
         for &pid in &pending {
             let Some((sid, immediate, last_sent, settle_at, pending_since)) =
                 self.panes.get(&pid).map(|p| {
@@ -13417,6 +13420,59 @@ mod tests {
         );
         type_line(&mut ctl, pane, "");
         watcher.pump_until("the finished update", |w| w.shows("HALF WHOLE"));
+    }
+
+    #[test]
+    fn panes_that_print_all_the_time_take_turns_on_a_slow_link() {
+        let srv = TestServer::start();
+        let mut ctl = srv.connect();
+        let mut slow = srv.connect();
+        let mut panes = Vec::new();
+        for n in 0..4 {
+            let msg = ClientMsg::NewSession {
+                name: format!("flood{n}"),
+                cols: 40,
+                rows: 10,
+                cwd: None,
+                command: vec![
+                    "/bin/sh".into(),
+                    "-c".into(),
+                    "while :; do echo line; sleep 0.002; done".into(),
+                ],
+                pinned: true,
+                hidden: false,
+            };
+            let ServerMsg::PaneCreated { pane, .. } = rpc(&mut ctl, &msg) else {
+                panic!("expected PaneCreated");
+            };
+            write_frame_blocking(
+                &mut slow,
+                &ClientMsg::WatchPane {
+                    pane,
+                    enabled: true,
+                },
+            )
+            .unwrap();
+            panes.push(pane);
+        }
+        // Every acknowledgement takes longer than the pause between two frames of a pane.
+        let mut frames: HashMap<PaneId, usize> = HashMap::new();
+        for _ in 0..24 {
+            let upd = loop {
+                if let Some(ServerMsg::FrameUpdate(upd)) = read_frame_blocking(&mut slow).unwrap()
+                    && !upd.full
+                {
+                    break upd;
+                }
+            };
+            *frames.entry(upd.pane).or_default() += 1;
+            std::thread::sleep(Duration::from_millis(10));
+            write_frame_blocking(&mut slow, &ClientMsg::FrameAck { seq: upd.seq }).unwrap();
+        }
+        for pane in panes {
+            let count = frames.get(&pane).copied().unwrap_or_default();
+            assert!(count >= 3, "frames: {frames:?}");
+        }
     }
 
     #[test]
