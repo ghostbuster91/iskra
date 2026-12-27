@@ -48,7 +48,11 @@ impl Selection {
         let (start, end) = if a <= b { (a, b) } else { (b, a) };
 
         match self.mode {
-            SelectionMode::Char => Some((start, end)),
+            SelectionMode::Char => {
+                let (first, _) = char_cols(frame, start.0, start.1);
+                let (_, last) = char_cols(frame, end.0, end.1);
+                Some(((start.0, first), (end.0, last)))
+            }
             SelectionMode::Line => Some(((start.0, 0), (end.0, max_c))),
             SelectionMode::Block => {
                 let c0 = start.1.min(end.1);
@@ -127,12 +131,23 @@ fn is_word_char(text: &str) -> bool {
     ch.is_alphanumeric() || matches!(ch, '_' | '-' | '.' | '/' | ':' | '~')
 }
 
+/// The first and the last column of the character that covers `col`.
+fn char_cols(frame: &Frame, row: u16, col: u16) -> (u16, u16) {
+    let width = |col| frame.cell(row, col).map(|c| c.width());
+    let first = match width(col) {
+        Some(CellWidth::SpacerTail) => col.saturating_sub(1),
+        _ => col,
+    };
+    let wide = width(first) == Some(CellWidth::Wide) && first + 1 < frame.cols;
+    (first, first + u16::from(wide))
+}
+
 pub(crate) fn word_bounds_at(frame: &Frame, row: u16, col: u16) -> (u16, u16) {
     let cols = frame.cols;
     if cols == 0 {
         return (0, 0);
     }
-    let col = col.min(cols - 1);
+    let (col, last) = char_cols(frame, row, col.min(cols - 1));
     let target_word = frame
         .cell(row, col)
         .is_some_and(|c| is_word_char(c.text.as_str()));
@@ -153,16 +168,20 @@ pub(crate) fn word_bounds_at(frame: &Frame, row: u16, col: u16) -> (u16, u16) {
             .cell(row, col)
             .is_none_or(|c| c.text.is_empty() || c.text == " ")
     {
-        return (col, col);
+        return (col, last);
     }
 
     let mut left = col;
-    while left > 0 && matches_kind(left - 1) {
-        left -= 1;
+    while left > 0 {
+        let (before, _) = char_cols(frame, row, left - 1);
+        if !matches_kind(before) {
+            break;
+        }
+        left = before;
     }
-    let mut right = col;
+    let mut right = last;
     while right + 1 < cols && matches_kind(right + 1) {
-        right += 1;
+        right = char_cols(frame, row, right + 1).1;
     }
     (left, right)
 }
@@ -198,6 +217,29 @@ mod tests {
         let frame = frame_from_lines(&["open /home/u/iskra now"], 30);
         let sel = Selection::new(PaneId(1), 0, 12, SelectionMode::Word);
         assert_eq!(sel.extract_text(&frame), "/home/u/iskra");
+    }
+
+    #[test]
+    fn a_wide_character_is_selected_by_either_of_its_cells() {
+        // `ab 日本語x c`, the wide ones two cells each.
+        let mut frame = frame_from_lines(&["ab 日 本 語 x c"], 14);
+        for lead in [3, 5, 7] {
+            frame.cells[lead].set_width(CellWidth::Wide);
+            frame.cells[lead + 1].set_width(CellWidth::SpacerTail);
+            frame.cells[lead + 1].text = iskra_vt::CellText::default();
+        }
+        for col in 3..=9 {
+            let sel = Selection::new(PaneId(1), 0, col, SelectionMode::Word);
+            assert_eq!(sel.extract_text(&frame), "日本語x", "from column {col}");
+            assert_eq!(sel.row_span(&frame, 0), Some((3, 9)));
+        }
+        // From the right half of the first to the left half of the second, both ways.
+        for (from, to) in [(4, 5), (5, 4)] {
+            let mut sel = Selection::new(PaneId(1), 0, from, SelectionMode::Char);
+            sel.update_head(0, to);
+            assert_eq!(sel.extract_text(&frame), "日本");
+            assert_eq!(sel.row_span(&frame, 0), Some((3, 6)));
+        }
     }
 
     #[test]
