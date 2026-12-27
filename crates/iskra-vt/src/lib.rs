@@ -165,17 +165,24 @@ fn one_line(text: &str) -> String {
     }
 }
 
+/// Bytes of text a cell holds without an allocation.
+const INLINE_TEXT: usize = 14;
+
 #[derive(Clone)]
 enum CellTextInner {
-    Inline { len: u8, buf: [u8; 15] },
-    Heap(Box<str>),
+    Inline {
+        len: u8,
+        buf: [u8; INLINE_TEXT],
+    },
+    /// Boxed twice for a pointer of one word: it is rare, and every cell pays for the size.
+    Heap(Box<Box<str>>),
 }
 
 impl CellText {
     pub const fn empty() -> Self {
         Self(CellTextInner::Inline {
             len: 0,
-            buf: [0; 15],
+            buf: [0; INLINE_TEXT],
         })
     }
 
@@ -185,14 +192,14 @@ impl CellText {
         if b >= 0x80 {
             return Self::empty();
         }
-        let mut buf = [0u8; 15];
+        let mut buf = [0u8; INLINE_TEXT];
         buf[0] = b;
         Self(CellTextInner::Inline { len: 1, buf })
     }
 
     #[inline]
     pub fn from_char(ch: char) -> Self {
-        let mut buf = [0u8; 15];
+        let mut buf = [0u8; INLINE_TEXT];
         let len = ch.encode_utf8(&mut buf).len() as u8;
         Self(CellTextInner::Inline { len, buf })
     }
@@ -200,15 +207,15 @@ impl CellText {
     #[inline]
     pub fn from_str_slice(s: &str) -> Self {
         let bytes = s.as_bytes();
-        if bytes.len() <= 15 {
-            let mut buf = [0u8; 15];
+        if bytes.len() <= INLINE_TEXT {
+            let mut buf = [0u8; INLINE_TEXT];
             buf[..bytes.len()].copy_from_slice(bytes);
             Self(CellTextInner::Inline {
                 len: bytes.len() as u8,
                 buf,
             })
         } else {
-            Self(CellTextInner::Heap(s.into()))
+            Self(CellTextInner::Heap(Box::new(s.into())))
         }
     }
 
@@ -225,7 +232,7 @@ impl CellText {
         match &self.0 {
             CellTextInner::Inline { len, buf } => {
                 // SAFETY: `CellTextInner::Inline` is private and only ever constructed from valid
-                // UTF-8 with `len <= 15`.
+                // UTF-8 with `len <= INLINE_TEXT`.
                 unsafe { std::str::from_utf8_unchecked(&buf[..*len as usize]) }
             }
             CellTextInner::Heap(s) => s,
@@ -283,8 +290,8 @@ impl AsRef<str> for CellText {
 impl PartialEq for CellText {
     #[inline]
     fn eq(&self, other: &Self) -> bool {
-        // `Inline` is canonical (<= 15 bytes) and always zero-padded, so two `Inline` values
-        // compare equal iff their length and fixed 15-byte buffer match (single 16B SIMD compare).
+        // `Inline` is canonical (short text is never on the heap) and always zero-padded, so two `Inline` values
+        // compare equal iff their length and whole buffer match.
         match (&self.0, &other.0) {
             (
                 CellTextInner::Inline { len: l1, buf: b1 },
@@ -341,10 +348,10 @@ impl From<&str> for CellText {
 impl From<String> for CellText {
     #[inline]
     fn from(s: String) -> Self {
-        if s.len() <= 15 {
+        if s.len() <= INLINE_TEXT {
             Self::from_str_slice(&s)
         } else {
-            Self(CellTextInner::Heap(s.into_boxed_str()))
+            Self(CellTextInner::Heap(Box::new(s.into_boxed_str())))
         }
     }
 }
@@ -478,7 +485,10 @@ pub const CELL_FLAG_WIDTH_MASK: u16 = 0b11 << CELL_FLAG_WIDTH_SHIFT;
 /// says something about the row, and sits on a cell so that it travels with the row's cells
 /// (the wire, `row_copies`, the server's row shadow) and costs a row that did not wrap nothing.
 pub const CELL_FLAG_WRAP_CONTINUATION: u16 = 1 << 12;
-pub const CELL_FLAG_WIRE_MASK: u16 = 0x03FF | CELL_FLAG_WRAP_CONTINUATION;
+/// The underline has a color of its own (SGR 58), [`Cell::line`]. Only on underlined cells.
+pub const CELL_FLAG_HAS_LINE_COLOR: u16 = 1 << 13;
+pub const CELL_FLAG_WIRE_MASK: u16 =
+    0x03FF | CELL_FLAG_WRAP_CONTINUATION | CELL_FLAG_HAS_LINE_COLOR;
 pub const CELL_FLAG_LINE_DECOR_MASK: u16 =
     CELL_FLAG_STRIKETHROUGH | CELL_FLAG_HAS_HYPERLINK | CELL_FLAG_UNDERLINE_MASK;
 const CELL_FLAG_HASH_STYLE_MASK: u16 =
@@ -493,6 +503,8 @@ pub struct Cell {
     pub text: CellText,
     pub fg: Rgb,
     pub bg: Rgb,
+    /// The color of the underline with [`CELL_FLAG_HAS_LINE_COLOR`], black without it.
+    pub line: Rgb,
     pub flags: u16,
 }
 
@@ -505,6 +517,7 @@ impl Cell {
             text: CellText::empty(),
             fg,
             bg,
+            line: Rgb::new(0, 0, 0),
             flags: if has_explicit_bg {
                 CELL_FLAG_HAS_EXPLICIT_BG
             } else {
@@ -518,6 +531,7 @@ impl Cell {
         text: CellText,
         fg: Rgb,
         bg: Rgb,
+        line: Rgb,
         wire_flags: u16,
         width: CellWidth,
     ) -> Self {
@@ -525,6 +539,11 @@ impl Cell {
             text,
             fg,
             bg,
+            line: if wire_flags & CELL_FLAG_HAS_LINE_COLOR != 0 {
+                line
+            } else {
+                Rgb::new(0, 0, 0)
+            },
             flags: (wire_flags & CELL_FLAG_WIRE_MASK) | ((width as u16) << CELL_FLAG_WIDTH_SHIFT),
         }
     }
@@ -604,6 +623,16 @@ impl Cell {
         UnderlineStyle::from_bits(
             (self.flags & CELL_FLAG_UNDERLINE_MASK) >> CELL_FLAG_UNDERLINE_SHIFT,
         )
+    }
+
+    /// The color of the underline.
+    #[inline]
+    pub const fn line_color(&self) -> Rgb {
+        if self.flags & CELL_FLAG_HAS_LINE_COLOR != 0 {
+            self.line
+        } else {
+            self.fg
+        }
     }
 
     #[inline]
@@ -3734,6 +3763,7 @@ impl Terminal {
             struct ResolvedStyle {
                 fg: Rgb,
                 bg: Rgb,
+                line: Rgb,
                 /// Pre-packed wire/style flags (`bits 0..=9`, excluding `HAS_HYPERLINK` and `WIDTH`).
                 flags: u16,
             }
@@ -3741,6 +3771,7 @@ impl Terminal {
             let default_resolved = ResolvedStyle {
                 fg: default_fg,
                 bg: default_bg,
+                line: Rgb::default(),
                 flags: 0,
             };
 
@@ -4043,6 +4074,7 @@ impl Terminal {
                                 text,
                                 fg: default_fg,
                                 bg: default_bg,
+                                line: Rgb::default(),
                                 flags: width_and_link,
                             });
                             if !is_grapheme {
@@ -4082,20 +4114,26 @@ impl Terminal {
                                     ffi::GHOSTTY_SGR_UNDERLINE_DASHED => UnderlineStyle::Dashed,
                                     _ => UnderlineStyle::None,
                                 };
+                                let (line, colored) =
+                                    resolve_style_color(style.underline_color, Rgb::default());
+                                let colored = colored && underline != UnderlineStyle::None;
+                                let line_flag = if colored { CELL_FLAG_HAS_LINE_COLOR } else { 0 };
                                 ResolvedStyle {
                                     fg,
                                     bg,
-                                    flags: Cell::pack_flags(
-                                        has_explicit_bg,
-                                        style.bold,
-                                        style.italic,
-                                        style.faint,
-                                        style.invisible,
-                                        style.strikethrough,
-                                        false,
-                                        underline,
-                                        CellWidth::Narrow,
-                                    ),
+                                    line: if colored { line } else { Rgb::default() },
+                                    flags: line_flag
+                                        | Cell::pack_flags(
+                                            has_explicit_bg,
+                                            style.bold,
+                                            style.italic,
+                                            style.faint,
+                                            style.invisible,
+                                            style.strikethrough,
+                                            false,
+                                            underline,
+                                            CellWidth::Narrow,
+                                        ),
                                 }
                             } else {
                                 default_resolved
@@ -4110,6 +4148,7 @@ impl Terminal {
                             text,
                             fg: rs.fg,
                             bg: rs.bg,
+                            line: rs.line,
                             flags: rs.flags | width_and_link,
                         });
                         if !is_grapheme {

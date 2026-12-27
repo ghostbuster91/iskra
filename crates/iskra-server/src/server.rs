@@ -13435,6 +13435,7 @@ mod tests {
                                 }
                                 BorrowedRun::Utf8Span { text: t, .. }
                                 | BorrowedRun::Cell { text: t, .. } => text.push_str(t),
+                                BorrowedRun::LineColor(_) => {}
                             }
                         }
                         self.rows[y as usize] = text;

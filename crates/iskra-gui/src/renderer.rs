@@ -510,6 +510,19 @@ fn contrast(a: Rgb, b: Rgb) -> f32 {
     (a.max(b) + 0.05) / (a.min(b) + 0.05)
 }
 
+/// Where the dots or dashes of an underline are in a cell `width` wide, as (offset, length). They
+/// go on evenly from one cell to the next.
+fn line_pieces(width: f32, dotted: bool) -> impl Iterator<Item = (f32, f32)> {
+    let count = if dotted {
+        (width / 3.5).round().max(2.0)
+    } else {
+        2.0
+    };
+    let step = width / count;
+    let len = if dotted { 1.5 } else { step * 0.6 };
+    (0..count as u8).map(move |i| (f32::from(i) * step + (step - len) * 0.5, len))
+}
+
 /// What one wgpu backend offers for the window.
 struct BackendProbe {
     instance: wgpu::Instance,
@@ -1667,11 +1680,11 @@ impl GpuRenderer {
                                     y + m.height - 3.5,
                                     m.width,
                                     3.0,
-                                    pack_rgb(cell_fg, 255),
+                                    pack_rgb(map_rgb(cell.line_color()), 255),
                                 ));
                             }
                             UnderlineStyle::Double => {
-                                let col = pack_rgb(cell_fg, 255);
+                                let col = pack_rgb(map_rgb(cell.line_color()), 255);
                                 instances.push(Instance::solid_rgba8(
                                     x,
                                     y + m.height - 3.0,
@@ -1687,13 +1700,25 @@ impl GpuRenderer {
                                     col,
                                 ));
                             }
-                            _ => {
+                            UnderlineStyle::Dotted | UnderlineStyle::Dashed => {
+                                let dotted = cell.underline() == UnderlineStyle::Dotted;
+                                for (dx, w) in line_pieces(m.width, dotted) {
+                                    instances.push(Instance::solid_rgba8(
+                                        x + dx,
+                                        y + m.height - 2.0,
+                                        w,
+                                        1.5,
+                                        pack_rgb(map_rgb(cell.line_color()), 255),
+                                    ));
+                                }
+                            }
+                            UnderlineStyle::Single => {
                                 instances.push(Instance::solid_rgba8(
                                     x,
                                     y + m.height - 2.0,
                                     m.width,
                                     1.25,
-                                    pack_rgb(cell_fg, 255),
+                                    pack_rgb(map_rgb(cell.line_color()), 255),
                                 ));
                             }
                         }

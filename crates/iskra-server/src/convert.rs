@@ -8,9 +8,9 @@ use iskra_proto::{
     WireTheme,
 };
 use iskra_vt::{
-    BlockedKind, CELL_FLAG_HAS_EXPLICIT_BG, Cell, CellWidth, CursorState, CursorStyle, DirtyFrame,
-    ExtractMode, Key, KeyAction, KeyInput, Mods, MouseAction, MouseButton, MouseInput,
-    ProgramStatusState, ProgressState, Rgb, Scrollbar, SearchMatch, Theme,
+    BlockedKind, CELL_FLAG_HAS_EXPLICIT_BG, CELL_FLAG_HAS_LINE_COLOR, Cell, CellWidth, CursorState,
+    CursorStyle, DirtyFrame, ExtractMode, Key, KeyAction, KeyInput, Mods, MouseAction, MouseButton,
+    MouseInput, ProgramStatusState, ProgressState, Rgb, Scrollbar, SearchMatch, Theme,
 };
 
 pub fn rgb_to_wire(c: Rgb) -> WireRgb {
@@ -174,7 +174,21 @@ fn encode_row_into_blob(row: &[Cell], writer: &mut RowBlobWriter<'_>, span_buf: 
         }
     };
 
+    let mut line = None;
     for c in row {
+        if c.flags & CELL_FLAG_HAS_LINE_COLOR != 0 && line != Some(c.line) {
+            flush_span(
+                writer,
+                &mut span_active,
+                &mut span_ascii,
+                span_fg,
+                span_bg,
+                span_flags,
+                span_buf,
+            );
+            writer.write_line_color(rgb_to_wire(c.line));
+            line = Some(c.line);
+        }
         let bytes = c.text.as_bytes();
         if is_plain_blank(c) {
             let bg = c.has_explicit_bg().then(|| rgb_to_wire(c.bg));

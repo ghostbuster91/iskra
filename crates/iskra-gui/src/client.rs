@@ -209,8 +209,10 @@ pub fn wire_update_to_dirty_frame(upd: WireFrameUpdate) -> DirtyFrame {
     let mut dirty_rows = Vec::with_capacity(upd.dirty_row_count as usize);
     for (y, runs) in RowBlobIter::new(&upd.rows_blob) {
         let mut row = Vec::with_capacity(cols);
+        let mut line = Rgb::default();
         for run in runs {
             match run {
+                BorrowedRun::LineColor(color) => line = wire_rgb(color),
                 BorrowedRun::Blank { count, bg } => {
                     let (has_explicit_bg, bg_rgb) = match bg {
                         Some(c) => (true, wire_rgb(c)),
@@ -232,6 +234,7 @@ pub fn wire_update_to_dirty_frame(upd: WireFrameUpdate) -> DirtyFrame {
                         CellText::from_ascii_byte(byte),
                         wire_rgb(fg),
                         bg_rgb,
+                        line,
                         flags,
                         CellWidth::Narrow,
                     ));
@@ -249,6 +252,7 @@ pub fn wire_update_to_dirty_frame(upd: WireFrameUpdate) -> DirtyFrame {
                             CellText::from_ascii_byte(b),
                             fg_rgb,
                             bg_rgb,
+                            line,
                             flags,
                             CellWidth::Narrow,
                         ));
@@ -267,6 +271,7 @@ pub fn wire_update_to_dirty_frame(upd: WireFrameUpdate) -> DirtyFrame {
                             CellText::from_char(ch),
                             fg_rgb,
                             bg_rgb,
+                            line,
                             flags,
                             CellWidth::Narrow,
                         ));
@@ -284,6 +289,7 @@ pub fn wire_update_to_dirty_frame(upd: WireFrameUpdate) -> DirtyFrame {
                         CellText::from_str_slice(text),
                         wire_rgb(fg),
                         bg_rgb,
+                        line,
                         flags,
                         wire_width(width),
                     ));
@@ -377,8 +383,10 @@ pub fn apply_wire_update(frame: &mut Frame, upd: WireFrameUpdate) {
         let mut h = (cols as u64).wrapping_mul(K);
         let mut decor_acc: u16 = 0;
 
+        let mut line = Rgb::default();
         for run in runs {
             match run {
+                BorrowedRun::LineColor(color) => line = wire_rgb(color),
                 BorrowedRun::Blank { count, bg } => {
                     let n = (count as usize).min(cols - col);
                     let (has_explicit_bg, bg_rgb) = match bg {
@@ -420,6 +428,7 @@ pub fn apply_wire_update(frame: &mut Frame, upd: WireFrameUpdate) {
                         CellText::from_ascii_byte(byte),
                         fg_rgb,
                         bg_rgb,
+                        line,
                         wf,
                         CellWidth::Narrow,
                     );
@@ -447,6 +456,7 @@ pub fn apply_wire_update(frame: &mut Frame, upd: WireFrameUpdate) {
                             CellText::from_ascii_byte(b),
                             fg_rgb,
                             bg_rgb,
+                            line,
                             wf,
                             CellWidth::Narrow,
                         );
@@ -480,7 +490,7 @@ pub fn apply_wire_update(frame: &mut Frame, upd: WireFrameUpdate) {
                             h = (h.rotate_left(5) ^ word).wrapping_mul(K);
                         }
                         row_slice[col] =
-                            Cell::from_wire_flags(t, fg_rgb, bg_rgb, wf, CellWidth::Narrow);
+                            Cell::from_wire_flags(t, fg_rgb, bg_rgb, line, wf, CellWidth::Narrow);
                         col += 1;
                     }
                 }
@@ -500,6 +510,7 @@ pub fn apply_wire_update(frame: &mut Frame, upd: WireFrameUpdate) {
                         CellText::from_str_slice(text),
                         wire_rgb(fg),
                         bg_rgb,
+                        line,
                         wf,
                         wire_width(width),
                     );

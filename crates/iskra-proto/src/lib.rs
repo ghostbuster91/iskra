@@ -885,6 +885,8 @@ pub const WIRE_FLAG_UNDERLINE_MASK: u16 = 0b111 << WIRE_FLAG_UNDERLINE_SHIFT;
 /// On a row's first cell: the row goes on from the one above, which soft-wrapped onto it. Bits
 /// `10..=11` stay free: a cell's width has them in `iskra_vt::Cell::flags`.
 pub const WIRE_FLAG_WRAP_CONTINUATION: u16 = 1 << 12;
+/// The underline has the color of the last `LineColor` of the row (see [`rows_blob`]).
+pub const WIRE_FLAG_HAS_LINE_COLOR: u16 = 1 << 13;
 
 #[inline]
 #[allow(clippy::too_many_arguments)]

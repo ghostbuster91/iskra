@@ -204,6 +204,15 @@ check "a held key repeats until it is released" \
 K --layout us:intl key:ctrl+l 'type:echo a' press:shift "press:'" release:shift "release:'" \
   key:u 'type:b' key:enter
 check "a shifted dead key puts the accent on the next letter" until_true on_screen aüb
+
+# The cursor is on the X; a window without a keyboard draws it hollow, so this holds one.
+K key:ctrl+l "type:printf '\\033[4:3m\\033[58:5:1mXcurly\\033[4:4mdots\\033[4:5mdash\\033[0m\\r'; read _" \
+  key:enter sleep:1500 key:enter &
+holding=$!
+until_true on_screen Xcurlydotsdash
+sleep 0.5
+shot 00a-cursor-and-underlines
+wait "$holding"
 log "prompt over the Inbox"
 # The left borders of the two cards: bright when a card is on top, dark under another's backdrop.
 bright() { local c; c=$(px "$1" "$2"); [ "${c%% *}" -gt 100 ] 2>/dev/null; }

@@ -30,11 +30,16 @@
 //! - `0x50`: `Cell` (wide, spacer, grapheme cluster, or empty styled cell):
 //!   - Payload: `width: u8`, `flags: u16 LE`, `fg: [u8; 3]`, `[bg: 3B if flags & HAS_EXPLICIT_BG]`,
 //!     `text_len: u16 LE`, `text: [u8; text_len]`
+//! - `0x51`: `LineColor`, `rgb: [u8; 3]`: the underlines of the runs that follow in this row have
+//!   this color, where their flags have `WIRE_FLAG_HAS_LINE_COLOR`
 //!
 //! `flags` are the `WIRE_FLAG_*` bits. A row that goes on from a soft-wrapped one has
 //! `WIRE_FLAG_WRAP_CONTINUATION` on its first cell, so that cell is a run of its own.
 
-use crate::{WIRE_FLAG_HAS_EXPLICIT_BG, WIRE_FLAG_WRAP_CONTINUATION, WireCellWidth, WireRgb};
+use crate::{
+    WIRE_FLAG_HAS_EXPLICIT_BG, WIRE_FLAG_HAS_LINE_COLOR, WIRE_FLAG_WRAP_CONTINUATION,
+    WireCellWidth, WireRgb,
+};
 
 const OP_BLANK_U8: u8 = 0x00;
 const OP_BLANK_U16: u8 = 0x01;
@@ -55,8 +60,9 @@ const OP_ASCII1_HAS_BG: u8 = 0x01;
 const OP_ASCII1_HAS_ATTRS: u8 = 0x02;
 
 const OP_CELL: u8 = 0x50;
+const OP_LINE_COLOR: u8 = 0x51;
 
-const WIRE_FLAGS_MASK: u16 = 0x03FF | WIRE_FLAG_WRAP_CONTINUATION;
+const WIRE_FLAGS_MASK: u16 = 0x03FF | WIRE_FLAG_WRAP_CONTINUATION | WIRE_FLAG_HAS_LINE_COLOR;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct StyleKey {
@@ -124,6 +130,14 @@ impl<'a> RowBlobWriter<'a> {
                 }
             }
         }
+    }
+
+    /// The color of the underlines from here to the end of the row, for the runs that have
+    /// `WIRE_FLAG_HAS_LINE_COLOR`.
+    #[inline]
+    pub fn write_line_color(&mut self, rgb: WireRgb) {
+        self.out
+            .extend_from_slice(&[OP_LINE_COLOR, rgb.r, rgb.g, rgb.b]);
     }
 
     #[inline]
@@ -280,6 +294,8 @@ impl<'a> RowBlobWriter<'a> {
 /// Zero-allocation decoded run yielded by [`RowRunsIter`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BorrowedRun<'a> {
+    /// No cells: see [`RowBlobWriter::write_line_color`].
+    LineColor(WireRgb),
     Blank {
         count: u16,
         bg: Option<WireRgb>,
@@ -528,6 +544,7 @@ impl<'a> RowRunsIter<'a> {
                     flags,
                 })
             }
+            OP_LINE_COLOR => Some(BorrowedRun::LineColor(self.take_rgb()?)),
             OP_CELL => {
                 let width = match self.take_u8()? {
                     1 => WireCellWidth::Wide,

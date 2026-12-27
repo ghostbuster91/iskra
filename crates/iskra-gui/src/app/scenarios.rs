@@ -1459,6 +1459,51 @@ fn copy_mode_yanks_a_line_from_the_keyboard() {
 }
 
 #[test]
+fn an_underline_keeps_the_color_and_the_shape_the_program_gave_it() {
+    use iskra_vt::{Rgb, UnderlineStyle};
+
+    let mut h = Harness::start("an_underline_keeps_the_color_and_the_shape_the_program_gave_it");
+    // Two colors side by side in one style, one from the palette, and none.
+    h.type_text(concat!(
+        r"printf '\033[4:3m\033[58:2::255:0:0mre\033[58:2::0:255:0mgr\033[4:5m\033[58:5:1mpa",
+        r"\033[59mno\033[0m \033[58:5:1mx\033[0m\n'",
+        "\n"
+    ));
+    h.wait_line("regrpano x");
+    let core = h.core();
+    let frame = &core.frames[&core.focused_pane.expect("a pane")];
+    let row = frame
+        .cells
+        .chunks(usize::from(frame.cols))
+        .find(|row| {
+            row.iter()
+                .map(|c| c.text.as_str())
+                .collect::<String>()
+                .starts_with("regrpano")
+        })
+        .expect("the row");
+    let palette_1 = core.theme().ansi_16[1];
+    let palette_1 = Rgb::new(palette_1.r, palette_1.g, palette_1.b);
+    let (red, green) = (Rgb::new(255, 0, 0), Rgb::new(0, 255, 0));
+    for (cells, style, color) in [
+        (0..2, UnderlineStyle::Curly, red),
+        (2..4, UnderlineStyle::Curly, green),
+        (4..6, UnderlineStyle::Dashed, palette_1),
+        (6..8, UnderlineStyle::Dashed, row[6].fg),
+        // Without an underline its color says nothing.
+        (9..10, UnderlineStyle::None, row[9].fg),
+    ] {
+        for cell in &row[cells] {
+            assert_eq!(
+                (cell.underline(), cell.line_color()),
+                (style, color),
+                "{cell:?}"
+            );
+        }
+    }
+}
+
+#[test]
 fn a_pane_shown_again_is_not_taken_for_what_was_drawn_before() {
     let mut h = Harness::start("a_pane_shown_again_is_not_taken_for_what_was_drawn_before");
     h.wait_prompt();
