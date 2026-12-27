@@ -10980,3 +10980,41 @@ fn a_title_and_a_mode_set_without_output_reach_the_window() {
         (mouse && core.window_title.starts_with("quiet")).then_some(())
     });
 }
+
+#[test]
+fn the_window_is_named_after_the_pane_with_the_focus() {
+    let mut h = Harness::start("the_window_is_named_after_the_pane_with_the_focus");
+    h.wait_prompt();
+    let left = h.core().focused_pane.expect("attached");
+    // A program that says nothing after its title, and wants key releases.
+    h.type_text("printf '\\033]2;editor\\007\\033[>2u'; exec cat -v\n");
+    h.wait_until("the title of the left pane", |core, _| {
+        core.window_title.starts_with("editor").then_some(())
+    });
+    let untitled = h.cli_request(&ClientMsg::SplitPane {
+        session: None,
+        pane: Some(left),
+        axis: iskra_proto::SplitAxis::Horizontal,
+        ratio: 0.5,
+        cwd: None,
+        command: Some(vec!["sleep".to_string(), "600".to_string()]),
+        focus: true,
+    });
+    let ServerMsg::PaneCreated { pane: right, .. } = untitled else {
+        panic!("expected PaneCreated, got {untitled:?}");
+    };
+    h.wait_until("the window named after the session alone", |core, _| {
+        (core.focused_pane == Some(right) && core.window_title == "iskra [main]").then_some(())
+    });
+    h.key("alt+left");
+    h.wait_until("the focus back on the left pane", |core, _| {
+        (core.focused_pane == Some(left)).then_some(())
+    });
+    assert!(
+        h.core().window_title.starts_with("editor"),
+        "{}",
+        h.core().window_title
+    );
+    h.key("a");
+    h.wait_screen("the release of a key", |screen| screen.contains(":3u"));
+}

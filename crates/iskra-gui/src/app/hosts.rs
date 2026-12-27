@@ -1168,6 +1168,7 @@ impl AppCore {
         self.frames.clear();
         self.pane_scrollbars.clear();
         self.pane_mouse_tracking.clear();
+        self.pane_kitty_flags.clear();
         self.pane_placements.clear();
         self.pane_command_times.clear();
         self.images.clear();
@@ -1195,7 +1196,6 @@ impl AppCore {
         self.pending_frame_ack = None;
         self.last_title.clear();
         self.focused_pane = None;
-        self.kitty_flags = 0;
         self.text.prune_panes(&HashSet::new());
         self.pending_requests.retain(|_, r| {
             matches!(

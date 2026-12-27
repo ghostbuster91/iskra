@@ -557,6 +557,7 @@ pub struct AppCore {
     pub frames: HashMap<PaneId, Frame>,
     pub pane_scrollbars: HashMap<PaneId, WireScrollbar>,
     pub pane_mouse_tracking: HashMap<PaneId, bool>,
+    pub pane_kitty_flags: HashMap<PaneId, u8>,
     /// Kitty graphics placements per visible pane (replaced whenever the server sends `Some`).
     pub pane_placements: HashMap<PaneId, Vec<WirePlacement>>,
     /// When the commands visible in each pane ran (replaced whenever the server sends `Some`).
@@ -586,7 +587,6 @@ pub struct AppCore {
     /// The sidebar or switcher wants every server's `OverviewUpdate`s.
     pub overview_subscribed: bool,
     pub pending_focus_moves: VecDeque<bool>,
-    pub kitty_flags: u8,
     pub last_title: String,
     pub mouse_drag: Option<MouseDrag>,
     pub copy_mode: Option<CopyMode>,
@@ -945,6 +945,7 @@ impl AppCore {
             frames: HashMap::new(),
             pane_scrollbars: HashMap::new(),
             pane_mouse_tracking: HashMap::new(),
+            pane_kitty_flags: HashMap::new(),
             pane_placements: HashMap::new(),
             pane_command_times: HashMap::new(),
             show_time_marks: config.window.time_marks,
@@ -981,7 +982,6 @@ impl AppCore {
             inbox_badge_count: 0,
             overview_subscribed: false,
             pending_focus_moves: VecDeque::new(),
-            kitty_flags: 0,
             last_title: String::new(),
             mouse_drag: None,
             copy_mode: None,
@@ -1738,6 +1738,27 @@ impl AppCore {
         self.detach_requested = true;
         self.send(&ClientMsg::Detach);
         self.exit = true;
+    }
+
+    /// Name the window after the focused pane's title, or only the session when it has none.
+    fn show_pane_title(&mut self, title: &str) {
+        if title == self.last_title {
+            return;
+        }
+        self.last_title = title.to_string();
+        let tag = initial_window_title(&self.session_name, self.shown_host());
+        self.set_window_title(if title.is_empty() {
+            tag
+        } else {
+            format!("{title} — {tag}")
+        });
+    }
+
+    /// The Kitty keyboard flags of the program in the focused pane.
+    fn focused_kitty_flags(&self) -> u8 {
+        self.focused_pane
+            .and_then(|pane| self.pane_kitty_flags.get(&pane).copied())
+            .unwrap_or(0)
     }
 
     pub fn set_window_title(&mut self, title: String) {
@@ -3101,7 +3122,7 @@ impl AppCore {
             window_focused: self.focused,
             show_overlay: self.show_overlay,
             leader_active: self.keys.is_leader_active(),
-            kitty_flags: self.kitty_flags,
+            kitty_flags: self.focused_kitty_flags(),
             session_name: &self.session_name,
             theme_name: &theme.name,
             font_info: &font_info,
@@ -3226,7 +3247,7 @@ impl AppCore {
                 stats.row_hits + stats.row_misses,
                 stats.ascii_fast_runs,
                 stats.harfbuzz_runs,
-                self.kitty_flags,
+                self.focused_kitty_flags(),
             );
             self.last_ipc_ms = 0.0;
             self.last_ipc_msgs = 0;
@@ -3720,6 +3741,8 @@ impl AppCore {
                     .retain(|pid, _| visible_ids.contains(&pid.0));
                 self.pane_mouse_tracking
                     .retain(|pid, _| visible_ids.contains(&pid.0));
+                self.pane_kitty_flags
+                    .retain(|pid, _| visible_ids.contains(&pid.0));
                 self.pane_placements
                     .retain(|pid, _| visible_ids.contains(&pid.0));
                 self.pane_command_times
@@ -3776,6 +3799,8 @@ impl AppCore {
                     .as_ref()
                     .and_then(|pick| pick.refreshed(&layout));
                 self.text.prune_panes(&visible_ids);
+                let focused = layout.panes.iter().find(|p| p.pane == layout.focused_pane);
+                self.show_pane_title(focused.map_or("", |p| &p.title));
                 self.layout = Some(layout);
                 // Panes came or went: a window-wide flash session labels the ones shown now.
                 if let Some(host) = self
@@ -4043,15 +4068,9 @@ impl AppCore {
                     self.rows_moved(pane_id, upd.rows_moved);
                 }
                 self.pane_mouse_tracking.insert(pane_id, upd.mouse_tracking);
+                self.pane_kitty_flags.insert(pane_id, upd.kitty_flags);
                 if self.focused_pane == Some(pane_id) {
-                    self.kitty_flags = upd.kitty_flags;
-                    if let Some(ref title) = upd.title
-                        && *title != self.last_title
-                    {
-                        self.last_title = title.clone();
-                        let tag = initial_window_title(&self.session_name, self.shown_host());
-                        self.set_window_title(format!("{title} — {tag}"));
-                    }
+                    self.show_pane_title(upd.title.as_deref().unwrap_or_default());
                 }
                 let absent = !self.frames.contains_key(&pane_id);
                 if absent && !upd.full {
@@ -6786,7 +6805,7 @@ impl AppCore {
         };
         // Skip forwarding key-release IPC when Kitty `REPORT_EVENTS` (bit 1) is off:
         // legacy VT protocols never encode key releases, avoiding unnecessary server wakeups.
-        if action == WireKeyAction::Release && (self.kitty_flags & 0b00010) == 0 {
+        if action == WireKeyAction::Release && (self.focused_kitty_flags() & 0b00010) == 0 {
             return;
         }
         let wire_event = to_wire_key_event(&event, &self.modifiers, action);
