@@ -9331,6 +9331,58 @@ impl WtRepo {
 }
 
 #[test]
+fn removing_a_worktree_closes_its_tab_and_no_other() {
+    let repo = WtRepo::new("");
+    repo.ok("repo", &["add", "feat", "--headless"]);
+    let feat = repo.at(&repo.wt("feat")).display().to_string();
+    let main = repo.at("repo").display().to_string();
+    let run = |args: &[&str]| {
+        let (code, out) = run_cli(&repo.server, None, args);
+        assert_eq!(code, Some(0), "{args:?}: {out}");
+        out.trim().to_string()
+    };
+    run(&["new-session", "work", "--cwd", &main]);
+    // The first tab has one split in the worktree, the second is the worktree's own.
+    let env = [("ISKRA_SESSION", "work".to_string())];
+    let in_work = |args: &[&str]| {
+        let (code, out) = run_cli_in(&repo.server, &repo.at("repo"), &env, args);
+        assert_eq!(code, Some(0), "{args:?}: {out}");
+        out.trim().to_string()
+    };
+    in_work(&["split", "--cwd", &feat, "--", "sleep", "600"]);
+    in_work(&[
+        "new-tab", "--name", "own", "--cwd", &feat, "--", "sleep", "600",
+    ]);
+    let tabs = || {
+        let mut ctl = repo.server.connect();
+        write_frame_blocking(&mut ctl, &ClientMsg::GetOverview).expect("ask");
+        let ServerMsg::OverviewUpdate(sessions) = Harness::cli_reply(&mut ctl) else {
+            panic!("expected OverviewUpdate");
+        };
+        let work = sessions.into_iter().find(|s| s.name == "work");
+        let tabs = work.expect("the session").tabs;
+        tabs.iter().map(|t| t.panes.len()).collect::<Vec<_>>()
+    };
+    iskra_server::testing::wait_until("both tabs, with their directories", || {
+        let list = repo.ok("repo", &["list"]);
+        (tabs() == [2, 1] && list.contains("work:tab=")).then_some(())
+    });
+    repo.ok("repo", &["remove", "feat"]);
+    iskra_server::testing::wait_until("the worktree's own tab to close", || {
+        (tabs() == [2]).then_some(())
+    });
+
+    // With the shared tab alone, that is left as it is.
+    repo.ok("repo", &["add", "feat", "--headless"]);
+    in_work(&["split", "--cwd", &feat, "--", "sleep", "600"]);
+    let (ok, out) = repo.run("repo", &["close", "feat"]);
+    assert!(!ok && out.contains("outside the worktree"), "{out}");
+    let out = repo.ok("repo", &["remove", "feat"]);
+    assert!(out.contains("outside the worktree"), "{out}");
+    assert_eq!(tabs(), [3]);
+}
+
+#[test]
 fn worktrees_of_a_bare_repository_go_by_the_branch_of_its_head() {
     let repo = WtRepo::new("[worktree]\ncopy_files = [\".env\"]\n");
     repo.git(".", &["clone", "-q", "--bare", "repo", "bare.git"]);

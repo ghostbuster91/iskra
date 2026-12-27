@@ -10,7 +10,9 @@ use std::process::{Command, Stdio};
 
 use iskra_config::agents::expand_path;
 use iskra_config::{Config, LayoutPaneSpec, LayoutSpec, MergeStrategy, WorktreeConfig};
-use iskra_proto::{ClientMsg, PaneId, PaneOverview, ServerMsg, SessionOverview, SplitAxis, TabId};
+use iskra_proto::{
+    ClientMsg, PaneId, PaneOverview, ServerMsg, SessionOverview, SplitAxis, TabId, TabOverview,
+};
 
 use serde_json::{Value, json};
 
@@ -581,76 +583,88 @@ fn fetch_overview_best_effort(socket: &Path) -> Vec<SessionOverview> {
     }
 }
 
+/// The tab of a worktree.
+#[derive(Debug, Clone)]
+struct WorktreeTab {
+    session: String,
+    id: TabId,
+    name: String,
+    agent: Option<String>,
+    /// Some of its panes are somewhere else, so it is not the worktree's alone.
+    shared: bool,
+}
+
+impl WorktreeTab {
+    /// Close it, unless it is shared. Best effort: what it was opened for is gone already.
+    fn close_after_worktree(&self, socket: &Path) {
+        if self.shared {
+            println!("{}", self.why_left_open());
+            return;
+        }
+        let _ = rpc(
+            socket,
+            ClientMsg::CloseTab {
+                session: Some(self.session.clone()),
+                tab: Some(self.id),
+            },
+        );
+    }
+
+    fn why_left_open(&self) -> String {
+        format!(
+            "left the tab `{}` of session `{}` open: it also has panes outside the worktree",
+            self.name, self.session
+        )
+    }
+}
+
+/// The tab of the worktree at `wt_path`, or without one the tab called `handle`. A tab that has
+/// nothing else in it comes before one that is shared, and then the current session's.
 fn find_tab_for_handle(
     overview: &[SessionOverview],
     handle: &str,
     wt_path: Option<&Path>,
-) -> Option<(String, TabId, Option<String>)> {
+) -> Option<WorktreeTab> {
     let cur_session = env_session();
-
-    // 1. With a worktree path, only a tab working in it: another repository can have a worktree
-    //    of the same name, and callers close or select what is found here.
-    if let Some(p) = wt_path {
-        let mut fallback = None;
-        for s in overview {
-            let is_cur = cur_session.as_deref() == Some(s.name.as_str());
-            for t in &s.tabs {
-                let path_matches = t.panes.iter().any(|pane| {
-                    pane.cwd
-                        .as_deref()
-                        .is_some_and(|c| Path::new(c).starts_with(p))
-                });
-                if path_matches {
-                    let hit = (
-                        s.name.clone(),
-                        t.id,
-                        t.agent.as_ref().map(|a| a.display_state().to_string()),
-                    );
-                    if is_cur {
-                        return Some(hit);
-                    }
-                    if fallback.is_none() {
-                        fallback = Some(hit);
-                    }
-                }
-            }
-        }
-        if fallback.is_some() {
-            return fallback;
-        }
-        // A tab that says where none of its panes are may still be it.
-        return overview
+    let elsewhere = |s: &SessionOverview| cur_session.as_deref() != Some(s.name.as_str());
+    let found = |s: &SessionOverview, t: &TabOverview, shared: bool| WorktreeTab {
+        session: s.name.clone(),
+        id: t.id,
+        name: t.name.clone(),
+        agent: t.agent.as_ref().map(|a| a.display_state().to_string()),
+        shared,
+    };
+    let tabs = || {
+        overview
             .iter()
             .flat_map(|s| s.tabs.iter().map(move |t| (s, t)))
-            .filter(|(_, t)| t.name == handle && t.panes.iter().all(|pane| pane.cwd.is_none()))
-            .min_by_key(|(s, _)| cur_session.as_deref() != Some(s.name.as_str()))
-            .map(|(s, t)| {
-                let agent = t.agent.as_ref().map(|a| a.display_state().to_string());
-                (s.name.clone(), t.id, agent)
-            });
-    }
+    };
 
-    // 2. No worktree of that name: match the tab name, preferring the current session when known.
-    let mut name_fallback = None;
-    for s in overview {
-        let is_cur = cur_session.as_deref() == Some(s.name.as_str());
-        for t in &s.tabs {
-            if t.name == handle {
-                let hit = (
-                    s.name.clone(),
-                    t.id,
-                    t.agent.as_ref().map(|a| a.display_state().to_string()),
-                );
-                if is_cur {
-                    return Some(hit);
-                }
-                if name_fallback.is_none() {
-                    name_fallback = Some(hit);
-                }
-            }
-        }
-    }
-    name_fallback
+    // No worktree of that name: go by the name of the tab.
+    let Some(wt_path) = wt_path else {
+        return tabs()
+            .filter(|(_, t)| t.name == handle)
+            .min_by_key(|(s, _)| elsewhere(s))
+            .map(|(s, t)| found(s, t, false));
+    };
+    // Only a tab working in it: another repository can have a worktree of the same name, and
+    // callers close or select what is found here.
+    let inside = |cwd: &str| Path::new(cwd).starts_with(wt_path);
+    tabs()
+        .filter_map(|(s, t)| {
+            let mut cwds = t.panes.iter().filter_map(|pane| pane.cwd.as_deref());
+            let shared = !cwds.clone().all(inside);
+            cwds.any(inside).then_some((s, t, shared))
+        })
+        .min_by_key(|(s, _, shared)| (*shared, elsewhere(s)))
+        .map(|(s, t, shared)| found(s, t, shared))
+        // A tab that says where none of its panes are may still be it.
+        .or_else(|| {
+            tabs()
+                .filter(|(_, t)| t.name == handle && t.panes.iter().all(|p| p.cwd.is_none()))
+                .min_by_key(|(s, _)| elsewhere(s))
+                .map(|(s, t)| found(s, t, false))
+        })
 }
 
 fn find_worktree<'a>(wts: &'a [GitWorktree], handle_or_branch: &str) -> Option<&'a GitWorktree> {
@@ -1173,7 +1187,7 @@ fn cmd_wt_list(socket: &Path, cwd: &Path, args: &[String]) -> Result<(), String>
                 let handle = w.handle();
                 let tab_match = find_tab_for_handle(&overview, &handle, Some(&w.path));
                 let (sess, tab_id, agent_st) = match tab_match {
-                    Some((s, tid, st)) => (Some(s), Some(tid.0), st),
+                    Some(t) => (Some(t.session), Some(t.id.0), t.agent),
                     None => (None, None, None),
                 };
                 let forked_from = crate::agent::read_lineage(&w.path).map(|(b, sha)| {
@@ -1199,8 +1213,10 @@ fn cmd_wt_list(socket: &Path, cwd: &Path, args: &[String]) -> Result<(), String>
             let handle = w.handle();
             let branch = w.branch.as_deref().unwrap_or("(detached)");
             let tab_info = match find_tab_for_handle(&overview, &handle, Some(&w.path)) {
-                Some((s, tid, Some(st))) => format!("{s}:tab={}  [{st}]", tid.0),
-                Some((s, tid, None)) => format!("{s}:tab={}", tid.0),
+                Some(t) => {
+                    let state = t.agent.map(|st| format!("  [{st}]")).unwrap_or_default();
+                    format!("{}:tab={}{state}", t.session, t.id.0)
+                }
                 None => "-".to_string(),
             };
             let lineage = crate::agent::read_lineage(&w.path)
@@ -1269,16 +1285,19 @@ fn cmd_wt_open(socket: &Path, cwd: &Path, args: &[String]) -> Result<(), String>
     let handle = wt.handle();
 
     let overview = fetch_overview_best_effort(socket);
-    if let Some((sess, tab_id, _)) = find_tab_for_handle(&overview, &handle, Some(&wt.path)) {
+    if let Some(found) = find_tab_for_handle(&overview, &handle, Some(&wt.path)) {
         match rpc(
             socket,
             ClientMsg::SelectTabById {
-                session: Some(sess.clone()),
-                tab: tab_id,
+                session: Some(found.session.clone()),
+                tab: found.id,
             },
         )? {
             ServerMsg::Ok => {
-                println!("switched to {sess}:tab={} ({handle})", tab_id.0);
+                println!(
+                    "switched to {}:tab={} ({handle})",
+                    found.session, found.id.0
+                );
                 return Ok(());
             }
             ServerMsg::Error { message } => return Err(message),
@@ -1314,14 +1333,17 @@ fn cmd_wt_close(socket: &Path, cwd: &Path, args: &[String]) -> Result<(), String
     let wts = list_git_worktrees(cwd).unwrap_or_default();
     let wt_path = find_worktree(&wts, target).map(|w| w.path.as_path());
     let overview = fetch_overview_best_effort(socket);
-    let Some((sess, tab_id, _)) = find_tab_for_handle(&overview, target, wt_path) else {
+    let Some(found) = find_tab_for_handle(&overview, target, wt_path) else {
         return Err(format!("no open iskra tab found for `{target}`"));
     };
+    if found.shared {
+        return Err(found.why_left_open());
+    }
     match rpc(
         socket,
         ClientMsg::CloseTab {
-            session: Some(sess),
-            tab: Some(tab_id),
+            session: Some(found.session),
+            tab: Some(found.id),
         },
     )? {
         ServerMsg::Ok => Ok(()),
@@ -1366,6 +1388,8 @@ fn cmd_wt_remove(socket: &Path, cwd: &Path, args: &[String]) -> Result<(), Strin
 
     let handle = wt.handle();
     let wt_str = wt.path.to_string_lossy().into_owned();
+    // Before the directory goes, and with it what the panes in it say about where they are.
+    let overview = fetch_overview_best_effort(socket);
     if force {
         git_output(
             &main_root,
@@ -1387,15 +1411,8 @@ fn cmd_wt_remove(socket: &Path, cwd: &Path, args: &[String]) -> Result<(), Strin
     }
 
     println!("removed worktree `{handle}`");
-    let overview = fetch_overview_best_effort(socket);
-    if let Some((sess, tab_id, _)) = find_tab_for_handle(&overview, &handle, Some(&wt.path)) {
-        let _ = rpc(
-            socket,
-            ClientMsg::CloseTab {
-                session: Some(sess),
-                tab: Some(tab_id),
-            },
-        );
+    if let Some(tab) = find_tab_for_handle(&overview, &handle, Some(&wt.path)) {
+        tab.close_after_worktree(socket);
     }
     Ok(())
 }
@@ -1643,14 +1660,8 @@ fn cmd_wt_merge(socket: &Path, cwd: &Path, args: &[String]) -> Result<(), String
             &main_root,
             &["update-ref", "-d", &crate::agent::carried_ref(&branch)],
         );
-        if let Some((sess, tab_id, _)) = find_tab_for_handle(&overview, &handle, Some(&wt.path)) {
-            let _ = rpc(
-                socket,
-                ClientMsg::CloseTab {
-                    session: Some(sess),
-                    tab: Some(tab_id),
-                },
-            );
+        if let Some(tab) = find_tab_for_handle(&overview, &handle, Some(&wt.path)) {
+            tab.close_after_worktree(socket);
         }
     }
     Ok(())
@@ -2277,12 +2288,12 @@ branch refs/heads/feat/auth
             "feat",
             Some(Path::new("/w/repo__worktrees/feat")),
         );
-        assert_eq!(found.map(|(_, tid, _)| tid), Some(TabId(2)));
+        assert_eq!(found.map(|t| t.id), Some(TabId(2)));
 
         // A tab of the same name in another repository is not this worktree's, and callers would
         // close it.
         let find = |handle, path| {
-            find_tab_for_handle(&overview, handle, Some(Path::new(path))).map(|(_, tid, _)| tid)
+            find_tab_for_handle(&overview, handle, Some(Path::new(path))).map(|t| t.id)
         };
         assert_eq!(find("other", "/w/elsewhere__worktrees/other"), None);
         assert_eq!(find("inside", "/w/elsewhere__worktrees/inside"), None);

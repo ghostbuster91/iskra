@@ -1106,6 +1106,8 @@ worktree on `[worktree] base_branch`, else on the bare repository's `HEAD`, stan
 checkout: its `.iskra.toml` and files are the ones used. A relative `dir` starts at the bare
 repository, or at the directory around a hidden one, and `{project}` is that directory's name.
 
+`close`, `remove` and `merge` leave a tab open that also has panes outside the worktree.
+
 ---
 
 ## 4.5. Agent Session Interop: fork, review, hand off (Slice 8)
