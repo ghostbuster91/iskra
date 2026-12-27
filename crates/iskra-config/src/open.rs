@@ -508,7 +508,8 @@ pub fn target_name(target: Option<CommandTarget>) -> &'static str {
 pub struct OpenRule {
     pub name: Option<String>,
     pub kind: KindFilter,
-    /// Globs: without a `/` against the name, with one against the whole path or address.
+    /// Globs: without a `/` against the name (of an address, also against all of it), with one
+    /// against the whole path or address.
     pub globs: Vec<String>,
     /// Lowercase, without the `.`.
     pub exts: Vec<String>,
@@ -522,6 +523,23 @@ pub struct OpenRule {
 impl OpenRule {
     /// Whether this rule takes `t`, opened from a pane in `cwd`.
     pub fn matches(&self, t: &ResolvedTarget, cwd: Option<&str>) -> bool {
+        if !self.takes(t) {
+            return false;
+        }
+        if !self.when_cwd.is_empty() {
+            let Some(cwd) = cwd else {
+                return false;
+            };
+            let cwd = cwd.trim_end_matches('/');
+            if !self.when_cwd.iter().any(|g| glob_match(g, cwd)) {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Whether this rule takes `t` from a pane in some directory.
+    fn takes(&self, t: &ResolvedTarget) -> bool {
         if !self.kind.takes(t.kind) {
             return false;
         }
@@ -533,23 +551,10 @@ impl OpenRule {
         }
         if !self.globs.is_empty() {
             let hit = self.globs.iter().any(|g| {
-                let subject = if g.contains('/') || t.kind == TargetKind::Uri {
-                    t.path.as_str()
-                } else {
-                    t.name.as_str()
-                };
-                glob_match(g, subject)
+                (!g.contains('/') && glob_match(g, &t.name))
+                    || ((g.contains('/') || t.kind == TargetKind::Uri) && glob_match(g, &t.path))
             });
             if !hit {
-                return false;
-            }
-        }
-        if !self.when_cwd.is_empty() {
-            let Some(cwd) = cwd else {
-                return false;
-            };
-            let cwd = cwd.trim_end_matches('/');
-            if !self.when_cwd.iter().any(|g| glob_match(g, cwd)) {
                 return false;
             }
         }
@@ -1759,6 +1764,41 @@ width = 90
             Some(CommandTarget::Split(SplitAxis::Vertical))
         );
         assert_eq!(placement.ratio(), 0.6);
+    }
+
+    #[test]
+    fn a_glob_matches_an_address_by_its_name_or_as_a_whole() {
+        let (open, warnings) = rules(
+            r#"
+[[open.rules]]
+name = "pdf"
+match = "*.pdf"
+run = "zathura"
+
+[[open.rules]]
+name = "work"
+match = "mailto:*@work.example"
+use = "yank"
+
+[[open.rules]]
+name = "code"
+scheme = "vscode"
+use = "desktop"
+"#,
+        );
+        assert!(warnings.is_empty(), "{warnings:?}");
+        let route = |uri: &str| {
+            let scheme = uri.split(':').next().unwrap();
+            let rule = open.route(&ResolvedTarget::uri(uri, scheme), None, 0).rule;
+            rule.map(|i| open.rules[i].label(i))
+        };
+        assert_eq!(
+            route("https://x.org/a/report.pdf?dl=1#p2").as_deref(),
+            Some("pdf")
+        );
+        assert_eq!(route("mailto:a@work.example").as_deref(), Some("work"));
+        assert_eq!(route("mailto:a@b.example"), None);
+        assert_eq!(route("https://x.org/pdf"), None);
     }
 
     #[test]

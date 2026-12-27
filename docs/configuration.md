@@ -118,7 +118,7 @@ tab_name = "{name}"
 | :--- | :--- |
 | `kind` | `"file"`, `"dir"`, `"uri"` or `"any"`. Left out, it is `"uri"` when `scheme` names something other than `file`, `"file"` when `ext` is given, else `"any"`. |
 | `ext` | The lowercase extension, without the dot. |
-| `match` | Globs. Without a `/` they match the name, with one the whole path (the address for a `uri`); `**/` crosses directories, `[a-z]` is a class. |
+| `match` | Globs. Without a `/` they match the name (the last one in the path of an address: `*.pdf` takes `https://x.org/a.pdf?dl=1`), with one the whole path or address; for an address without one, like `mailto:*@x.org`, also all of it; `**/` crosses directories, `[a-z]` is a class. |
 | `scheme` | The address's scheme (`https`, `mailto`, …; a path is `file`). |
 | `when_cwd` | Globs on the absolute directory of the pane it was opened from. |
 
