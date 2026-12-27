@@ -1669,6 +1669,9 @@ pub struct Terminal {
     /// The text of the whole screen as the last search read it, until the screen changes: each key
     /// typed in a search looks through it again.
     searched: Option<String>,
+    /// The last mouse report, not to write the same motion again. The encoder has an option for
+    /// that, but forgets the last cell whenever it is told the modes or the size.
+    last_mouse_report: Vec<u8>,
     _not_send_sync: PhantomData<*mut ()>,
 }
 
@@ -1779,15 +1782,6 @@ impl Terminal {
             }
             return Err(res);
         }
-        unsafe {
-            let track_last_cell = true;
-            ffi::ghostty_mouse_encoder_setopt(
-                mouse_encoder,
-                ffi::GHOSTTY_MOUSE_ENCODER_OPT_TRACK_LAST_CELL,
-                (&track_last_cell as *const bool).cast(),
-            );
-        }
-
         let callbacks = NonNull::from(Box::leak(Box::new(UnsafeCell::new(CallbackState {
             pty_writes: Vec::new(),
             events: Vec::new(),
@@ -1886,6 +1880,7 @@ impl Terminal {
             last_cursor: None,
             last_defaults: None,
             searched: None,
+            last_mouse_report: Vec::new(),
             _not_send_sync: PhantomData,
         };
         term.set_scrollback_lines(scrollback_lines);
@@ -3649,6 +3644,11 @@ impl Terminal {
                 out.extend_from_slice(&buf[..written.min(buf.len())]);
             }
         }
+        if input.action == MouseAction::Motion && *out == self.last_mouse_report {
+            out.clear();
+        } else {
+            self.last_mouse_report.clone_from(out);
+        }
     }
 
     pub fn update_render_state(&mut self) -> DirtyState {
@@ -4747,6 +4747,33 @@ mod tests {
         assert!(same_host("Box", "box.example.org"));
         assert!(!same_host("box.example.com", "box.example.org"));
         assert!(!same_host("box", "box2"));
+    }
+
+    #[test]
+    fn motion_inside_a_cell_is_reported_once() {
+        let mut term = Terminal::new(80, 24, 10, 20).expect("terminal init");
+        let mut move_to = |modes: &str, x_px: f32| {
+            term.vt_write(modes.as_bytes());
+            let report = term.encode_mouse(&MouseInput {
+                action: MouseAction::Motion,
+                button: None,
+                mods: Mods::default(),
+                x_px,
+                y_px: 65.0,
+                any_button_pressed: false,
+            });
+            String::from_utf8(report).expect("text")
+        };
+        assert_eq!(move_to("\x1b[?1003h\x1b[?1006h", 25.0), "\x1b[<35;3;4M");
+        assert_eq!(move_to("", 26.0), "");
+        assert_eq!(move_to("", 35.0), "\x1b[<35;4;4M");
+        assert_eq!(move_to("", 25.0), "\x1b[<35;3;4M");
+        // Reported by the pixel, every one counts.
+        assert_eq!(move_to("\x1b[?1016h", 25.0), "\x1b[<35;25;65M");
+        assert_eq!(move_to("", 26.0), "\x1b[<35;26;65M");
+        // The next program does not know what this one was told.
+        assert_eq!(move_to("\x1b[?1003l", 26.0), "");
+        assert_eq!(move_to("\x1b[?1003h", 26.0), "\x1b[<35;26;65M");
     }
 
     #[test]
