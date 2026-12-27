@@ -11082,3 +11082,20 @@ fn a_held_focus_key_repeats_in_a_passthrough_program_only() {
     });
     assert_eq!(h.core().focused_pane, Some(panes[1]));
 }
+
+#[test]
+fn a_shown_host_that_comes_back_with_another_version_says_so() {
+    let mut h = Harness::start_with_hosts(
+        "a_shown_host_that_comes_back_with_another_version_says_so",
+        &["box"],
+    );
+    let id = wait_host_up(&mut h, "box");
+    let remote = h.host_server("box");
+    new_session_on(&remote, "work");
+    show_host_session(&mut h, "box", id, "work");
+    h.make_protocol_mismatch("box", "box runs iskra protocol v1");
+    h.drop_link("box");
+    h.wait_until("the reason in place of the promise", |core, _| {
+        (core.shown_notice.as_deref()? == "box: box runs iskra protocol v1").then_some(())
+    });
+}

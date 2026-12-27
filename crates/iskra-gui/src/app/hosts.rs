@@ -758,12 +758,17 @@ impl AppCore {
             self.effects.push(PlatformEffect::UnwatchServer(server));
         }
         srv.forget_session_state();
+        srv.configured = false;
         let label = srv.label().to_string();
         srv.state = LinkState::Down {
             reason: message.clone(),
             retry_at: None,
         };
         self.forget_server_state(server);
+        if server == self.servers.shown {
+            self.shown_notice = Some(format!("{label}: {message}"));
+            self.request_redraw();
+        }
         self.answer_host_requests(server, WireHostOp::Connect, Some(&message));
         self.show_toast(
             format!("{label} refused this window"),
