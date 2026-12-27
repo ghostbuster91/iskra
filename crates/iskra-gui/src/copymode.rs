@@ -3,6 +3,8 @@
 //! All coordinates use absolute screen rows (`0..scrollbar.total`) so selections and
 //! cursor positions survive scrolling across arbitrary scrollback history.
 
+use std::time::{Duration, Instant};
+
 use iskra_config::FlashScope;
 use iskra_proto::{
     Direction, PaneId, WireJumpStop, WireScrollbar, WireSearchMatch, WireSelectionMode,
@@ -159,9 +161,31 @@ pub struct CopyMode {
     /// The pane a flash jump or hint `SELECT` brought Copy Mode here from. `p` pastes into it
     /// and returns there; entered in this pane, `p` pastes into this one.
     pub came_from: Option<PaneId>,
+    /// Where the view was asked to go, and when, until a frame shows it there.
+    asked_offset: Option<(u64, Instant)>,
 }
 
+/// A view that has not come by then went somewhere else.
+const VIEW_COMES_WITHIN: Duration = Duration::from_secs(1);
+
 impl CopyMode {
+    /// The view as it will be: over a slow link the frame shown is some keys behind, and each of
+    /// them moved the cursor.
+    fn coming_view(&self, sb: WireScrollbar) -> WireScrollbar {
+        let coming = self
+            .asked_offset
+            .filter(|(_, asked)| asked.elapsed() < VIEW_COMES_WITHIN);
+        WireScrollbar {
+            offset: coming.map_or(sb.offset, |(offset, _)| offset),
+            ..sb
+        }
+    }
+
+    fn scroll_to(&mut self, offset: u64) -> CopyCommand {
+        self.asked_offset = Some((offset, Instant::now()));
+        CopyCommand::ScrollToRow(offset)
+    }
+
     pub fn enter(pane: PaneId, frame: &Frame, sb: WireScrollbar) -> Self {
         let cur = frame
             .cursor
@@ -186,6 +210,7 @@ impl CopyMode {
             entered_for_prompt: false,
             last_mouse_selection: None,
             came_from: None,
+            asked_offset: None,
         }
     }
 
@@ -525,7 +550,8 @@ impl CopyMode {
         self.ensure_cursor_visible_cmd(frame, sb)
     }
 
-    fn ensure_cursor_visible_cmd(&self, frame: &Frame, sb: WireScrollbar) -> CopyCommand {
+    fn ensure_cursor_visible_cmd(&mut self, frame: &Frame, sb: WireScrollbar) -> CopyCommand {
+        let sb = self.coming_view(sb);
         let rows = u64::from(frame.rows.max(1));
         if self.cursor.0 >= sb.offset && self.cursor.0 < sb.offset + rows {
             return CopyCommand::Redraw;
@@ -533,7 +559,7 @@ impl CopyMode {
         let half = rows / 2;
         let max_off = sb.total.saturating_sub(rows);
         let target_off = self.cursor.0.saturating_sub(half).min(max_off);
-        CopyCommand::ScrollToRow(target_off)
+        self.scroll_to(target_off)
     }
 
     /// Visually select an inclusive absolute row range `(start_row..=end_row)` in Line mode
@@ -592,6 +618,12 @@ impl CopyMode {
             if let Some(ref mut flash) = self.flash {
                 flash.recompute(&views);
             }
+        }
+        if self
+            .asked_offset
+            .is_some_and(|(offset, _)| offset == sb.offset)
+        {
+            self.asked_offset = None;
         }
     }
 
@@ -803,15 +835,16 @@ impl CopyMode {
                 CopyCommand::Redraw
             }
             Some("H") => {
-                self.cursor.0 = sb.offset;
+                self.cursor.0 = self.coming_view(sb).offset;
                 CopyCommand::Redraw
             }
             Some("M") => {
-                self.cursor.0 = sb.offset + u64::from(frame.rows / 2);
+                self.cursor.0 = self.coming_view(sb).offset + u64::from(frame.rows / 2);
                 CopyCommand::Redraw
             }
             Some("L") => {
-                self.cursor.0 = sb.offset + u64::from(frame.rows.saturating_sub(1));
+                let last = u64::from(frame.rows.saturating_sub(1));
+                self.cursor.0 = self.coming_view(sb).offset + last;
                 CopyCommand::Redraw
             }
             Some("g") => {
@@ -1206,6 +1239,7 @@ impl CopyMode {
     }
 
     fn move_cursor_row(&mut self, delta: isize, frame: &Frame, sb: WireScrollbar) -> CopyCommand {
+        let sb = self.coming_view(sb);
         let max_row = sb.total.saturating_sub(1);
         let next_row = if delta < 0 {
             self.cursor.0.saturating_sub(delta.unsigned_abs() as u64)
@@ -1215,16 +1249,17 @@ impl CopyMode {
         self.cursor.0 = next_row;
         let vp_end = sb.offset + u64::from(frame.rows.max(1));
         if next_row < sb.offset {
-            CopyCommand::ScrollToRow(next_row)
+            self.scroll_to(next_row)
         } else if next_row >= vp_end {
             let new_off = next_row.saturating_sub(u64::from(frame.rows.saturating_sub(1)));
-            CopyCommand::ScrollToRow(new_off)
+            self.scroll_to(new_off)
         } else {
             CopyCommand::Redraw
         }
     }
 
     fn scroll_cursor_by(&mut self, delta: isize, frame: &Frame, sb: WireScrollbar) -> CopyCommand {
+        let sb = self.coming_view(sb);
         let max_row = sb.total.saturating_sub(1);
         self.cursor.0 = if delta < 0 {
             self.cursor.0.saturating_sub(delta.unsigned_abs() as u64)
@@ -1239,7 +1274,7 @@ impl CopyMode {
             (sb.offset + delta as u64).min(max_off)
         };
         if new_off != sb.offset {
-            CopyCommand::ScrollToRow(new_off)
+            self.scroll_to(new_off)
         } else {
             CopyCommand::Redraw
         }
@@ -1564,6 +1599,40 @@ mod tests {
         }
         f.refresh_row_metadata();
         f
+    }
+
+    #[test]
+    fn keys_pressed_before_the_view_has_moved_scroll_on_from_where_it_goes() {
+        let lines = vec!["x"; 10];
+        let frame = frame_from_lines(&lines, 10);
+        let at = |offset| WireScrollbar {
+            total: 200,
+            offset,
+            len: 10,
+        };
+        let mods = InputMods::default();
+        let mut cm = CopyMode::enter(PaneId(1), &frame, at(190));
+        let start = cm.cursor.0;
+        // Every frame still shows row 190.
+        for step in 1..=3 {
+            assert_eq!(
+                cm.scroll_by(-10, &frame, at(190)),
+                CopyCommand::ScrollToRow(190 - 10 * step)
+            );
+            assert_eq!(cm.cursor.0, start - 10 * step);
+        }
+        cm.handle_key(Key::KeyH, Some("H"), &mods, &frame, at(190), &[]);
+        assert_eq!(cm.cursor.0, 160, "the top row of the view to come");
+        assert_eq!(
+            cm.handle_key(Key::KeyK, Some("k"), &mods, &frame, at(190), &[]),
+            CopyCommand::ScrollToRow(159)
+        );
+        // The view came, and then the wheel moved it.
+        cm.on_frame_updated(&frame, at(159), &[]);
+        assert_eq!(
+            cm.scroll_by(-10, &frame, at(100)),
+            CopyCommand::ScrollToRow(90)
+        );
     }
 
     #[test]
