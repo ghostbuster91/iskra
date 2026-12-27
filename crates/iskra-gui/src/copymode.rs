@@ -930,18 +930,8 @@ impl CopyMode {
                 }
                 CopyCommand::Redraw
             }
-            Some("/") => {
-                self.search.editing = true;
-                self.search.backward = false;
-                self.search.query.clear();
-                self.entered_for_prompt = false;
-                CopyCommand::Redraw
-            }
-            Some("?") => {
-                self.search.editing = true;
-                self.search.backward = true;
-                self.search.query.clear();
-                self.entered_for_prompt = false;
+            Some(dir @ ("/" | "?")) => {
+                self.start_search(dir == "?");
                 CopyCommand::Redraw
             }
             Some("n") => self.step_search(!self.search.backward, frame, sb),

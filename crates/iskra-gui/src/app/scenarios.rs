@@ -4569,6 +4569,27 @@ fn a_paste_into_the_open_search_is_searched_for_and_not_run() {
 }
 
 #[test]
+fn a_search_begun_in_copy_mode_starts_at_the_cursor() {
+    let mut h = Harness::start("a_search_begun_in_copy_mode_starts_at_the_cursor");
+    h.wait_prompt();
+    h.type_text("printf '%s\\n' 1needle filler 2needle between 3needle end''ed\n");
+    h.wait_line("ended");
+    h.key("ctrl+shift+x");
+    let cursor = |core: &super::AppCore| core.copy_mode.as_ref().map(|cm| cm.cursor.0);
+    let prompt = h.wait_until("copy mode", |core, _| cursor(core));
+    // The line between the second and the third.
+    h.type_text("kkk/needle");
+    h.wait_until("the next match", |core, _| {
+        (cursor(core)? == prompt - 2).then_some(())
+    });
+    h.key("enter");
+    h.type_text("k?needle");
+    h.wait_until("the match before", |core, _| {
+        (cursor(core)? == prompt - 4).then_some(())
+    });
+}
+
+#[test]
 fn a_binding_takes_every_spelling_of_a_key_and_a_misspelled_one_is_reported() {
     let mut h =
         Harness::start("a_binding_takes_every_spelling_of_a_key_and_a_misspelled_one_is_reported");
