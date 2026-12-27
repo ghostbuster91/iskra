@@ -639,7 +639,7 @@ pub(crate) const USAGE: &str = "Usage:\n  \
            iskra rename-tab <name>                  Rename this pane's tab (outside a pane: the active one)\n  \
            iskra close-tab [slot|name | --tab ID] [--session S]  Close a tab and all its panes (default: this pane's tab, outside a pane the active one)\n  \
            iskra move-tab <new_slot> [--tab ID] [--session S]  Move a tab (default: as for close-tab) to a different slot\n  \
-           iskra split [-h|-v] [--ratio R] [--pane ID] [--cwd D] [-b] [-- cmd...]  Split pane\n  \
+           iskra split [-h|-v] [--ratio R] [--pane ID | --session S] [--cwd D] [-b] [-- cmd...]  Split pane\n  \
            iskra swap <left|right|up|down|pane_id>  Swap active pane with a neighbor or any pane in its tab\n  \
            iskra equalize                           Give all panes in this pane's tab (outside a pane: the active one) equal space\n  \
            iskra zoom                               Toggle zoom on active pane\n  \
@@ -2184,8 +2184,9 @@ fn main() {
             match rpc(
                 &socket,
                 ClientMsg::SplitPane {
+                    // The daemon goes by the pane first.
+                    pane: pane.or_else(|| env_pane().filter(|_| session.is_none())),
                     session: session.or_else(env_session),
-                    pane: pane.or_else(env_pane),
                     axis,
                     ratio,
                     cwd,

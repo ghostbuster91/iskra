@@ -10531,3 +10531,40 @@ fn a_command_whose_reader_is_gone_ends_quietly() {
         .expect("run the iskra CLI");
     assert!(out.status.success() && out.stderr.is_empty(), "{out:?}");
 }
+
+/// The panes of `session`, tab by tab, and its popup.
+fn panes_of(server: &TestServer, session: &str) -> (Vec<Vec<PaneId>>, Option<PaneId>) {
+    let mut ctl = server.connect();
+    write_frame_blocking(&mut ctl, &ClientMsg::GetOverview).expect("ask");
+    let ServerMsg::OverviewUpdate(sessions) = Harness::cli_reply(&mut ctl) else {
+        panic!("expected OverviewUpdate");
+    };
+    let s = sessions.into_iter().find(|s| s.name == session);
+    let s = s.expect("the session");
+    let tabs = s.tabs.iter();
+    let tabs = tabs.map(|t| t.panes.iter().map(|p| p.id).collect());
+    (tabs.collect(), s.floating.map(|p| p.id))
+}
+
+#[test]
+fn iskra_split_in_a_pane_takes_the_session_it_is_given() {
+    let server = TestServer::start();
+    for name in ["here", "there"] {
+        let (code, out) = run_cli(&server, None, &["new-session", name]);
+        assert_eq!(code, Some(0), "{out}");
+    }
+    let env = [
+        ("ISKRA_SESSION", "here".to_string()),
+        (
+            "ISKRA_PANE",
+            panes_of(&server, "here").0[0][0].0.to_string(),
+        ),
+    ];
+    let split = |args: &[&str]| {
+        let (code, out) = run_cli_in(&server, server.dir(), &env, args);
+        assert_eq!(code, Some(0), "{args:?}: {out}");
+        ["here", "there"].map(|s| panes_of(&server, s).0[0].len())
+    };
+    assert_eq!(split(&["split", "--session", "there"]), [1, 2]);
+    assert_eq!(split(&["split"]), [2, 2]);
+}
