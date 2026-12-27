@@ -103,10 +103,7 @@ pub fn create_preview(query: &str, default_dir_display: Option<&str>) -> Option<
 }
 
 fn first_error_line(stderr: &str) -> String {
-    stderr
-        .lines()
-        .map(|l| l.trim().trim_start_matches("error:").trim())
-        .find(|l| !l.is_empty())
+    crate::agent_cli::error_line(stderr)
         .unwrap_or("`iskra projects` failed")
         .to_string()
 }

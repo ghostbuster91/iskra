@@ -105,15 +105,21 @@ pub fn classify(code: Option<i32>, stdout: &str, stderr: &str) -> AgentCliOutcom
         Some(0) => AgentCliOutcome::Done(stdout.lines().next().unwrap_or("").trim().to_string()),
         Some(EXIT_CANCELLED) => AgentCliOutcome::Cancelled,
         _ => {
-            let msg = stderr
-                .lines()
-                .map(|l| l.trim().trim_start_matches("error:").trim())
-                .find(|l| !l.is_empty())
-                .unwrap_or("the iskra CLI failed")
-                .to_string();
-            AgentCliOutcome::Failed(msg)
+            let msg = error_line(stderr).unwrap_or("the iskra CLI failed");
+            AgentCliOutcome::Failed(msg.to_string())
         }
     }
+}
+
+/// What the CLI failed with: its last `error:` line, since warnings and the output of hooks come
+/// before it, else the first line there is.
+pub fn error_line(stderr: &str) -> Option<&str> {
+    let mut lines = stderr.lines().map(str::trim);
+    lines
+        .clone()
+        .rev()
+        .find_map(|l| Some(l.strip_prefix("error:")?.trim()).filter(|l| !l.is_empty()))
+        .or_else(|| lines.find(|l| !l.is_empty()))
 }
 
 /// Maximum concurrent background `iskra` CLI runs launched from GUI keybindings.
@@ -241,6 +247,14 @@ mod tests {
                 "\nerror: pane %1 has no agent session; install…\n"
             ),
             AgentCliOutcome::Failed("pane %1 has no agent session; install…".into())
+        );
+        assert_eq!(
+            classify(
+                Some(1),
+                "",
+                "iskra config warning: unknown key `x`\nerror: from a hook\nerror: no such branch\n"
+            ),
+            AgentCliOutcome::Failed("no such branch".into())
         );
         assert_eq!(
             classify(None, "", ""),
