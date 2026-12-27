@@ -1301,7 +1301,22 @@ fn run_ui_pick(socket: &Path, args: &[String]) {
     }
 }
 
+/// `println!` panics when stdout is closed, as by `| head -1`. That is no fault to report. Leaving
+/// SIGPIPE to end the process would also end it silently when the daemon hangs up.
+fn end_quietly_without_a_reader() {
+    let report = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        if info.payload_as_str().is_some_and(|m| {
+            m.starts_with("failed printing to stdout") && m.contains("Broken pipe")
+        }) {
+            std::process::exit(0);
+        }
+        report(info);
+    }));
+}
+
 fn main() {
+    end_quietly_without_a_reader();
     if iskra_version::requested() {
         println!("{}", iskra_version::line("iskra", PROTOCOL_VERSION));
         return;

@@ -10519,3 +10519,15 @@ fn help_that_was_asked_for_goes_to_stdout() {
     assert!(out.status.success() && out.stderr.is_empty(), "{out:?}");
     assert!(String::from_utf8_lossy(&out.stdout).contains("iskra split"));
 }
+
+#[test]
+fn a_command_whose_reader_is_gone_ends_quietly() {
+    let (reader, writer) = std::io::pipe().expect("a pipe");
+    drop(reader);
+    let out = std::process::Command::new(workspace_cli())
+        .args(["config", "path"])
+        .stdout(writer)
+        .output()
+        .expect("run the iskra CLI");
+    assert!(out.status.success() && out.stderr.is_empty(), "{out:?}");
+}
