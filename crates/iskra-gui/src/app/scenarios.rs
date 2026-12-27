@@ -11137,3 +11137,41 @@ fn an_attention_jump_leaves_the_tab_under_a_popup_alone() {
         (core.focused_pane == Some(agent)).then_some(())
     });
 }
+
+#[test]
+fn a_clicked_notification_shows_its_pane_without_the_inbox_over_it() {
+    let mut h = Harness::start("a_clicked_notification_shows_its_pane_without_the_inbox_over_it");
+    let agent = h.core().focused_pane.expect("attached");
+    h.key("ctrl+b");
+    h.key("c");
+    h.wait_until("a second tab", |core, _| {
+        core.focused_pane.filter(|p| *p != agent).map(|_| ())
+    });
+    h.key("ctrl+b");
+    h.key("i");
+    h.wait_until("the Inbox", |core, _| core.inbox.as_ref().map(|_| ()));
+    h.core_mut().show_overlay = true;
+    h.set_focus(false);
+    let reply = h.cli_request(&ClientMsg::SetAgentStatus {
+        pane: agent,
+        id: None,
+        state: Some(WireAgentState::Waiting),
+        kind: Some(iskra_proto::WireBlockedKind::Question),
+        progress: None,
+        app: Some("claude-code".to_string()),
+        title: None,
+        message: "which one?".to_string(),
+    });
+    assert_eq!(reply, ServerMsg::Ok);
+    h.wait_until("the notification", |_, effects| {
+        effects
+            .iter()
+            .any(|e| matches!(e, PlatformEffect::Notify(n) if n.tag.is_some()))
+            .then_some(())
+    });
+    h.notification_action(1, "default");
+    h.wait_until("the agent's pane", |core, _| {
+        (core.focused_pane == Some(agent)).then_some(())
+    });
+    assert!(h.core().inbox.is_none() && !h.core().show_overlay);
+}

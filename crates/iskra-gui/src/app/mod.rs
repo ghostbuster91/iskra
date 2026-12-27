@@ -2748,6 +2748,8 @@ impl AppCore {
                     NoticeAbout::State {
                         pane, session_name, ..
                     } => {
+                        self.close_inbox();
+                        self.show_overlay = false;
                         self.focus_pane_on(server, &session_name, pane);
                         self.raise_window(token);
                     }
