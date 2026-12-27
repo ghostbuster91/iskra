@@ -959,6 +959,8 @@ struct ServerState {
     /// Number of [`ClientConn::scrolled`] entries over all clients, so a frame for a pane nobody
     /// scrolled costs one comparison to find that out.
     scrolled_views: usize,
+    /// Messages wait for the caller to flush them, so that they arrive together.
+    hold_flushes: bool,
     next_session_id: u64,
     next_tab_id: u64,
     next_pane_id: u64,
@@ -1105,6 +1107,7 @@ impl ServerState {
             key_encode_scratch: Vec::with_capacity(128),
             targets_scratch: Vec::with_capacity(4),
             scrolled_views: 0,
+            hold_flushes: false,
             next_session_id: 1,
             next_tab_id: 1,
             next_pane_id: 1,
@@ -1871,7 +1874,9 @@ impl ServerState {
         if client.write_failed.is_some() {
             return;
         }
-        if !client.writer.is_empty()
+        let hold = self.hold_flushes;
+        if !hold
+            && !client.writer.is_empty()
             && let Err(e) = client.writer.flush_nonblocking(&mut &*client.stream)
         {
             self.client_write_failed(client_id, format!("write failed: {e}"));
@@ -1882,6 +1887,9 @@ impl ServerState {
             return;
         }
         let result = enqueue_or_say_why(&mut client.writer, client_id, msg).and_then(|len| {
+            if hold {
+                return Ok(len);
+            }
             client
                 .writer
                 .flush_nonblocking(&mut &*client.stream)
@@ -8565,6 +8573,8 @@ impl ServerState {
             .iter()
             .filter_map(|(&cid, c)| (c.attached_session == Some(session_id)).then_some(cid))
             .collect();
+        // A window draws what it has read, so a layout that comes alone shows empty panes.
+        self.hold_flushes = force_full_frames;
         if !clients.is_empty()
             && let Some(layout) = self.build_layout_snapshot(session_id)
         {
@@ -8575,6 +8585,8 @@ impl ServerState {
         }
         if force_full_frames {
             self.send_full_visible_frames(session_id);
+            self.hold_flushes = false;
+            self.flush_all_clients();
         }
     }
 
@@ -10970,6 +10982,72 @@ mod tests {
         )
         .unwrap();
         srv.wait_capture_contains(pane2, "^[[<0;2;3M");
+    }
+
+    #[test]
+    fn a_tab_switched_to_comes_with_its_contents() {
+        let srv = TestServer::start();
+        let mut ctl = srv.connect();
+        let quiet = || Some(vec!["sleep".to_string(), "600".to_string()]);
+        for tab in 0..2 {
+            let msg = if tab == 0 {
+                ClientMsg::NewSession {
+                    name: "tabs".to_string(),
+                    cols: 80,
+                    rows: 24,
+                    cwd: None,
+                    command: quiet().unwrap(),
+                    pinned: false,
+                    hidden: false,
+                }
+            } else {
+                ClientMsg::NewTab {
+                    session: Some("tabs".to_string()),
+                    name: None,
+                    cwd: None,
+                    command: quiet(),
+                    focus: true,
+                }
+            };
+            assert!(matches!(rpc(&mut ctl, &msg), ServerMsg::PaneCreated { .. }));
+        }
+        let mut window = srv.connect();
+        let attach = ClientMsg::Attach {
+            session: Some("tabs".to_string()),
+            viewport: WireViewport::for_grid(80, 24, 10, 20),
+        };
+        write_frame_blocking(&mut window, &attach).unwrap();
+        // What one read finds, as a window's loop does.
+        let mut read_once = || {
+            let mut buf = vec![0; 1 << 20];
+            let n = std::io::Read::read(&mut window, &mut buf).unwrap();
+            let mut rest = &buf[..n];
+            let mut msgs = Vec::new();
+            while let Ok(Some(msg)) = read_frame_blocking::<_, ServerMsg>(&mut rest) {
+                msgs.push(msg);
+            }
+            msgs
+        };
+        let is_frame = |m: &ServerMsg| matches!(m, ServerMsg::FrameUpdate(_));
+        while !read_once().iter().any(is_frame) {}
+        for switch in 0..40 {
+            let select = ClientMsg::SelectTab {
+                session: Some("tabs".to_string()),
+                index: switch % 2 + 1,
+                create_if_missing: false,
+            };
+            // The answer is left for later: the window has to read as soon as there is something.
+            write_frame_blocking(&mut ctl, &select).unwrap();
+            let msgs = loop {
+                let msgs = read_once();
+                if msgs.iter().any(|m| matches!(m, ServerMsg::LayoutUpdate(_))) {
+                    break msgs;
+                }
+            };
+            assert!(msgs.iter().any(is_frame), "switch {switch}: {msgs:?}");
+            let done: Option<ServerMsg> = read_frame_blocking(&mut ctl).unwrap();
+            assert_eq!(done, Some(ServerMsg::Ok));
+        }
     }
 
     #[test]
