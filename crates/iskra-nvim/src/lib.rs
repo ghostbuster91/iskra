@@ -261,15 +261,12 @@ pub fn find_sockets(pgid: i32, runtime_dir: &Path) -> CandidateSockets {
         .filter(|e| {
             let name = e.file_name();
             let name = name.to_string_lossy();
+            // `<$NVIM_APPNAME, or nvim>.<pid>.<n>`
             let valid_name = name
-                .strip_prefix("nvim.")
-                .and_then(|rest| rest.split_once('.'))
-                .and_then(|(pid, seq)| {
-                    if seq.is_empty() || !seq.bytes().all(|b| b.is_ascii_digit()) {
-                        return None;
-                    }
-                    pid.parse::<u32>().ok()
-                })
+                .rsplit_once('.')
+                .filter(|(_, seq)| !seq.is_empty() && seq.bytes().all(|b| b.is_ascii_digit()))
+                .and_then(|(rest, _)| rest.rsplit_once('.'))
+                .and_then(|(_, pid)| pid.parse::<u32>().ok())
                 .is_some_and(|pid| pids.contains(&pid));
             if !valid_name {
                 return false;
@@ -802,11 +799,14 @@ mod tests {
         std::os::unix::fs::symlink(&real_sock, dir.join(format!("nvim.{me}.2"))).unwrap();
         let non_numeric = dir.join(format!("nvim.{me}.sock"));
         let _listener2 = UnixListener::bind(&non_numeric).unwrap();
+        // With `NVIM_APPNAME=lazy.vim`.
+        let named = dir.join(format!("lazy.vim.{me}.0"));
+        let _named = UnixListener::bind(&named).unwrap();
         let other_pid = dir.join("nvim.1.0");
         let _listener3 = UnixListener::bind(&other_pid).unwrap();
 
         let found = find_sockets(me as i32, &dir);
-        assert_eq!(found.sockets, vec![real_sock.clone()]);
+        assert_eq!(found.sockets, vec![named, real_sock.clone()]);
         assert!(found.allowed_pids.contains(&me));
 
         // `open_file` keeps the connection until its request is answered.
