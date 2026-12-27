@@ -953,7 +953,7 @@ const KNOWN_SCHEMES: &[&str] = &["https", "http", "ftps", "ftp", "file", "ssh"];
 fn scan_row_urls(line: &str) -> Vec<(usize, usize)> {
     let mut raw: Vec<(usize, usize)> = Vec::new();
     for (start, from) in url_starts(line) {
-        let end = trim_url_tail(line, start, url_end(line.as_bytes(), from));
+        let end = trim_url_tail(line, start, url_end(line, from));
         let url = &line[start..end];
         if end > from && (!url.starts_with("iskra://") || linked_pane(url).is_some()) {
             raw.push((start, end));
@@ -1070,32 +1070,38 @@ fn scan_row_hints(line: &str) -> Vec<(usize, usize, HintKind)> {
     accepted
 }
 
-fn is_url_byte(b: u8) -> bool {
-    b > 0x20 && b < 0x7F && !matches!(b, b'"' | b'\'' | b'<' | b'>' | b'`' | b'|')
+fn is_url_char(c: char) -> bool {
+    (c.is_ascii_graphic() && !matches!(c, '"' | '\'' | '<' | '>' | '`' | '|'))
+        || is_foreign_letter(c)
 }
 
-/// Where the URL whose scheme ends at `from` ends: at the first byte no URL has, or at a `)`,
+/// A letter or digit that is not ASCII, or an accent put on the letter before it.
+fn is_foreign_letter(c: char) -> bool {
+    !c.is_ascii() && (c.is_alphanumeric() || ('\u{300}'..='\u{36f}').contains(&c))
+}
+
+/// Where the URL whose scheme ends at `from` ends: at the first character no URL has, or at a `)`,
 /// `]` or `}` that it did not open itself. So `[![x](https://a/b.svg)](https://a/c)` has two
 /// URLs, and `https://en.wikipedia.org/wiki/Go_(language)` is one.
-fn url_end(bytes: &[u8], from: usize) -> usize {
+fn url_end(line: &str, from: usize) -> usize {
     let (mut parens, mut brackets, mut braces) = (0usize, 0usize, 0usize);
-    for (at, &b) in bytes.iter().enumerate().skip(from) {
-        let open = match b {
-            b'(' | b')' => &mut parens,
-            b'[' | b']' => &mut brackets,
-            b'{' | b'}' => &mut braces,
-            _ if is_url_byte(b) => continue,
-            _ => return at,
+    for (at, c) in line[from..].char_indices() {
+        let open = match c {
+            '(' | ')' => &mut parens,
+            '[' | ']' => &mut brackets,
+            '{' | '}' => &mut braces,
+            _ if is_url_char(c) => continue,
+            _ => return from + at,
         };
-        if matches!(b, b'(' | b'[' | b'{') {
+        if matches!(c, '(' | '[' | '{') {
             *open += 1;
         } else if *open == 0 {
-            return at;
+            return from + at;
         } else {
             *open -= 1;
         }
     }
-    bytes.len()
+    line.len()
 }
 
 fn trim_url_tail(line: &str, start: usize, mut end: usize) -> usize {
@@ -1235,7 +1241,7 @@ fn is_file_path(s: &str) -> bool {
     let rooted =
         s.starts_with('/') || s.starts_with("./") || s.starts_with("../") || s.starts_with("~/");
     if !rooted {
-        let has_alpha = s.bytes().any(|b| b.is_ascii_alphabetic());
+        let has_alpha = s.chars().any(char::is_alphabetic);
         if !has_alpha {
             return false;
         }
@@ -1246,10 +1252,11 @@ fn is_file_path(s: &str) -> bool {
         }
     }
     // Must have a non-slash character after the first slash.
-    s.bytes().any(|b| b.is_ascii_alphanumeric())
-        && s.bytes().all(|b| {
-            b.is_ascii_alphanumeric()
-                || matches!(b, b'/' | b'.' | b'_' | b'-' | b'~' | b'@' | b'+' | b':')
+    s.chars().any(char::is_alphanumeric)
+        && s.chars().all(|c| {
+            c.is_ascii_alphanumeric()
+                || is_foreign_letter(c)
+                || matches!(c, '/' | '.' | '_' | '-' | '~' | '@' | '+' | ':')
         })
 }
 
@@ -1378,6 +1385,26 @@ mod tests {
             plain_url_at(&frame, 0, 6, &rules),
             Some((4, 11, "s3://b/k".to_string()))
         );
+    }
+
+    #[test]
+    fn addresses_and_paths_may_have_letters_of_any_language() {
+        let line = "see https://pl.wikipedia.org/wiki/Łódź, and ./zdjęcia/żółw.png:3 → done";
+        let hints: Vec<&str> = scan_row_hints(line)
+            .into_iter()
+            .map(|(start, end, _)| &line[start..end])
+            .collect();
+        assert_eq!(
+            hints,
+            ["https://pl.wikipedia.org/wiki/Łódź", "./zdjęcia/żółw.png:3"]
+        );
+        // Quotes and punctuation of other languages end them.
+        let line = "„https://a.example/ż” 「https://b.example/語」";
+        let urls: Vec<&str> = scan_row_urls(line)
+            .into_iter()
+            .map(|(start, end)| &line[start..end])
+            .collect();
+        assert_eq!(urls, ["https://a.example/ż", "https://b.example/語"]);
     }
 
     #[test]
