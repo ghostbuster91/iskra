@@ -3623,7 +3623,16 @@ impl AppCore {
                     Some(ModalOrigin::RenameTab(tab)) => !live_tabs.contains(tab),
                     Some(ModalOrigin::ConfirmClose { server, target }) if *server == from => {
                         match target {
-                            CloseTarget::Tab(tab) => !live_tabs.contains(tab),
+                            // The sidebar closes tabs of the other sessions too.
+                            CloseTarget::Tab(tab) => {
+                                !live_tabs.contains(tab)
+                                    && !self.servers.get(from).is_some_and(|s| {
+                                        s.overview
+                                            .iter()
+                                            .filter(|s| s.id != layout.session)
+                                            .any(|s| s.tabs.iter().any(|t| t.id == *tab))
+                                    })
+                            }
                             CloseTarget::Pane(pane) => !visible_ids.contains(&pane.0),
                         }
                     }

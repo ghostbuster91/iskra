@@ -1538,6 +1538,51 @@ fn a_reload_watches_the_config_files_anew() {
 }
 
 #[test]
+fn closing_a_tab_of_another_session_stays_asked_while_this_one_changes() {
+    let mut h =
+        Harness::start("closing_a_tab_of_another_session_stays_asked_while_this_one_changes");
+    let server = Rc::clone(h.home_server());
+    new_session_on(&server, "other");
+    let program = "echo started; cat";
+    let opened = h.cli_request(&ClientMsg::NewTab {
+        session: Some("other".to_string()),
+        cwd: None,
+        command: Some(["sh", "-c", program].map(String::from).to_vec()),
+        focus: false,
+        name: None,
+    });
+    let ServerMsg::PaneCreated { pane, .. } = opened else {
+        panic!("expected PaneCreated, got {opened:?}");
+    };
+    h.wait_until("its program", |_, _| {
+        capture_on(&server, pane).contains("started").then_some(())
+    });
+    select_sidebar_row(
+        &mut h,
+        "the other session's second tab",
+        |r| matches!(r, SidebarRow::Tab { session_name, tab_index: 2, .. } if session_name == "other"),
+    );
+    let asked = |core: &super::AppCore| {
+        let origin = core.modal.as_ref().map(|m| &m.origin);
+        matches!(origin, Some(ModalOrigin::ConfirmClose { .. }))
+    };
+    h.key("x");
+    h.wait_until("to be asked", |core, _| asked(core).then_some(()));
+    // Another tab here: a new layout of the session on screen.
+    let tabs = |core: &super::AppCore| core.layout.as_ref().map_or(0, |l| l.tabs.len());
+    let session = h.core().session_name.clone();
+    h.cli_send(&ClientMsg::NewTab {
+        session: Some(session),
+        cwd: None,
+        command: None,
+        focus: false,
+        name: None,
+    });
+    h.wait_until("the new layout", |core, _| (tabs(core) == 2).then_some(()));
+    assert!(asked(h.core()));
+}
+
+#[test]
 fn a_selection_stays_on_its_text_when_old_scrollback_is_dropped() {
     let mut h = Harness::start_with_server_config(
         "a_selection_stays_on_its_text_when_old_scrollback_is_dropped",
