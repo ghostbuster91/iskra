@@ -2354,15 +2354,18 @@ pub enum WireRequest {
     /// Mark a mailbox message dismissed (hides it from the Inbox) and read. Answered with `Ok` or `Error`.
     DismissMail { id: MailId },
     /// Find the file `location` (`path[:line[:col]]`, relative to `pane`'s cwd) names on the
-    /// server's machine. Answered with [`WireReply::Located`], or `Error` when there is none.
+    /// server's machine: the one of that whole name, if there is one. Answered with [`WireReply::Located`], or `Error` when there is none.
     LocatePath { pane: PaneId, location: String },
-    /// Open `location` (`path[:line[:col]]`, relative to `pane`'s cwd) on the server's machine.
+    /// Open `path`, relative to `pane`'s cwd, on the server's machine, at `line` and `col`
+    /// (1-based, 0 for none).
     /// A file goes to a Neovim already running in `pane`'s tab (only that tab). A directory is
     /// entered by typing `cd` at `cd_pane`'s shell prompt. Answered with
     /// [`WireReply::OpenResult`].
     OpenInEditor {
         pane: PaneId,
-        location: String,
+        path: String,
+        line: u32,
+        col: u32,
         cd_pane: PaneId,
     },
     /// Attach this client to `session`, creating it only when `create_if_missing` is true

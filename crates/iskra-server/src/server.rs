@@ -2366,10 +2366,12 @@ impl ServerState {
                 request:
                     WireRequest::OpenInEditor {
                         pane,
-                        location,
+                        path,
+                        line,
+                        col,
                         cd_pane,
                     },
-            } => self.dispatch_open_in_editor(client_id, id, pane, &location, cd_pane),
+            } => self.dispatch_open_in_editor(client_id, id, pane, (&path, line, col), cd_pane),
             ClientMsg::Request {
                 id,
                 request:
@@ -7297,11 +7299,11 @@ impl ServerState {
         client_id: ClientId,
         id: RequestId,
         pane: PaneId,
-        location: &str,
+        (path, line, col): (&str, u32, u32),
         cd_pane: PaneId,
     ) {
         let queued = self
-            .build_open_in_editor_request(pane, location)
+            .build_open_in_editor_request(pane, path, line, col)
             .zip(self.ensure_editor_worker())
             .is_some_and(|(req, tx)| {
                 tx.try_send(EditorJob {
@@ -7325,7 +7327,7 @@ impl ServerState {
         pane: PaneId,
         location: &str,
     ) {
-        let refused = match self.build_open_in_editor_request(pane, location) {
+        let refused = match self.build_open_in_editor_request(pane, location, 0, 0) {
             None => Some("not a path in this pane"),
             Some(req) => {
                 let job = EditorJob {
@@ -7457,11 +7459,13 @@ impl ServerState {
     fn build_open_in_editor_request(
         &self,
         pane: PaneId,
-        location: &str,
+        path: &str,
+        line: u32,
+        col: u32,
     ) -> Option<crate::nvim::OpenInEditorRequest> {
-        if location.is_empty()
-            || location.len() > crate::nvim::MAX_LOCATION_BYTES
-            || location.bytes().any(|b| b < 0x20 || b == 0x7f)
+        if path.is_empty()
+            || path.len() > crate::nvim::MAX_LOCATION_BYTES
+            || path.bytes().any(|b| b < 0x20 || b == 0x7f)
         {
             return None;
         }
@@ -7476,7 +7480,9 @@ impl ServerState {
             })
             .collect();
         Some(crate::nvim::OpenInEditorRequest {
-            location: location.to_string(),
+            path: path.to_string(),
+            line,
+            col,
             runtime_dir: self.runtime_dir.clone(),
             home: self.home.clone(),
             // The worker reads `/proc`, which is the daemon's directory until the child has run
@@ -10075,6 +10081,7 @@ mod tests {
         let root = srv.dir().join("located");
         std::fs::create_dir_all(root.join("src")).unwrap();
         std::fs::write(root.join("src/main.rs"), "fn main() {}\n").unwrap();
+        std::fs::write(root.join("log-10:30:05"), "x\n").unwrap();
         let root = root.canonicalize().unwrap().to_string_lossy().into_owned();
         let mut ctl = srv.connect();
         let mut rpc = |msg: ClientMsg| {
@@ -10125,6 +10132,16 @@ mod tests {
             }
         );
         assert!(matches!(locate("src/nope.rs"), WireReply::Error { .. }));
+        // A name that reads like a location.
+        assert_eq!(
+            locate("log-10:30:05"),
+            WireReply::Located {
+                path: format!("{root}/log-10:30:05"),
+                line: 0,
+                col: 0,
+                is_dir: false,
+            }
+        );
     }
 
     #[test]
@@ -10189,7 +10206,9 @@ mod tests {
                 id: RequestId(1),
                 request: WireRequest::OpenInEditor {
                     pane: shell,
-                    location: dir.clone(),
+                    path: dir.clone(),
+                    line: 0,
+                    col: 0,
                     cd_pane,
                 },
             },

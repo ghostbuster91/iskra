@@ -473,7 +473,9 @@ impl AppCore {
                     server,
                     WireRequest::OpenInEditor {
                         pane: source,
-                        location: t.dir.clone(),
+                        path: t.dir.clone(),
+                        line: 0,
+                        col: 0,
                         cd_pane,
                     },
                     PendingRequest::Open(id, OpenStep::Cd),
@@ -516,12 +518,14 @@ impl AppCore {
         match flow.target.as_ref() {
             Some(t) if t.kind == TargetKind::File => {
                 let (server, source) = (flow.server, flow.start.source);
-                let location = t.location();
+                let (path, line, col) = (t.path.clone(), t.line, t.col);
                 self.request_on(
                     server,
                     WireRequest::OpenInEditor {
                         pane: source,
-                        location,
+                        path,
+                        line,
+                        col,
                         cd_pane: source,
                     },
                     PendingRequest::Open(id, OpenStep::EditorNvim),

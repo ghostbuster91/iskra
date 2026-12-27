@@ -430,7 +430,9 @@ impl Opener {
         loop {
             let opened = self.request(WireRequest::OpenInEditor {
                 pane: started.unwrap_or(source),
-                location: t.location(),
+                path: t.path.clone(),
+                line: t.line,
+                col: t.col,
                 cd_pane: source,
             });
             if let Ok(WireReply::OpenResult(WireOpenOutcome::Editor(pane))) = opened {
@@ -774,7 +776,9 @@ impl Opener {
                 if let Some(source) = r.args.pane.filter(|_| !r.args.dry_run) {
                     let entered = self.request(WireRequest::OpenInEditor {
                         pane: source,
-                        location: dir.clone(),
+                        path: dir.clone(),
+                        line: 0,
+                        col: 0,
                         cd_pane: source,
                     })?;
                     if let WireReply::OpenResult(WireOpenOutcome::ChangedDir(pane)) = entered {

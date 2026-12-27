@@ -36,7 +36,10 @@ pub fn cd_command(dir: &Path) -> Option<String> {
 /// Off-thread request for opening a hinted location (a file in a same-tab Neovim instance, or a
 /// directory), or for finding the file it names.
 pub struct OpenInEditorRequest {
-    pub location: String,
+    /// To find a file, its whole location: `path[:line[:col]]`.
+    pub path: String,
+    pub line: u32,
+    pub col: u32,
     /// Where Neovim sockets live; without it no Neovim is looked for.
     pub runtime_dir: Option<PathBuf>,
     pub home: Option<PathBuf>,
@@ -47,12 +50,12 @@ pub struct OpenInEditorRequest {
     pub debug_osc: bool,
 }
 
-/// Resolve `req.location`: a directory is reported back, a file is dispatched to the first
+/// Resolve `req.path`: a directory is reported back, a file is dispatched to the first
 /// Neovim in `req.candidates`.
 /// Runs on a worker thread so `/proc`, `std::fs::metadata` (potentially NFS/FUSE),
 /// `$XDG_RUNTIME_DIR` scans, and socket probes never touch the server's `calloop` thread.
 pub fn run_open_in_editor(req: &OpenInEditorRequest) -> Option<OpenTarget> {
-    let (path, line, col) = iskra_nvim::split_location(&req.location);
+    let path = req.path.as_str();
     let cwd = iskra_nvim::resolve_source_cwd(
         req.source_osc7_cwd.as_deref(),
         req.source_fg_pgid,
@@ -71,7 +74,7 @@ pub fn run_open_in_editor(req: &OpenInEditorRequest) -> Option<OpenTarget> {
         }
         let found = iskra_nvim::find_sockets(cand.fg_pgid, runtime_dir);
         for socket in found.sockets {
-            match iskra_nvim::open_file(&socket, &found.allowed_pids, &abs_str, line, col) {
+            match iskra_nvim::open_file(&socket, &found.allowed_pids, &abs_str, req.line, req.col) {
                 Ok(()) => return Some(OpenTarget::Editor(cand.pane)),
                 Err(e) => {
                     if req.debug_osc {
@@ -93,34 +96,34 @@ pub struct Located {
     pub is_dir: bool,
 }
 
-/// Find what `req.location` names, or say why nothing was. Runs on a worker thread, as
+/// Find what the location `req.path` names, or say why nothing was. Runs on a worker thread, as
 /// [`run_open_in_editor`] does.
 pub fn run_locate(req: &OpenInEditorRequest) -> Result<Located, String> {
-    let (path, line, col) = iskra_nvim::split_location(&req.location);
     let cwd = iskra_nvim::resolve_source_cwd(
         req.source_osc7_cwd.as_deref(),
         req.source_fg_pgid,
         req.source_child_pid,
     );
-    let shown = iskra_proto::truncate_for_error(path, 120);
-    iskra_nvim::resolve_editor_path(path, req.home.as_deref(), cwd.as_deref())
-        .and_then(|abs| {
-            std::fs::metadata(&abs)
-                .ok()
-                .map(|meta| (abs, meta.is_dir()))
-        })
+    let find = |(path, line, col): (&str, u32, u32)| {
+        let abs = iskra_nvim::resolve_editor_path(path, req.home.as_deref(), cwd.as_deref())?;
+        let is_dir = std::fs::metadata(&abs).ok()?.is_dir();
         // Drop the `.` of a path like `./src`.
-        .and_then(|(abs, is_dir)| {
-            let path = abs.components().collect::<PathBuf>();
-            Some((path.into_os_string().into_string().ok()?, is_dir))
-        })
-        .map(|(path, is_dir)| Located {
-            path,
+        let abs = abs.components().collect::<PathBuf>();
+        Some(Located {
+            path: abs.into_os_string().into_string().ok()?,
             line,
             col,
             is_dir,
         })
-        .ok_or_else(|| format!("no such file: {shown}"))
+    };
+    let split = iskra_nvim::split_location(&req.path);
+    // A name may end like a location: `2026-12-25T10:30:00`.
+    find((&req.path, 0, 0))
+        .or_else(|| find(split))
+        .ok_or_else(|| {
+            let shown = iskra_proto::truncate_for_error(split.0, 120);
+            format!("no such file: {shown}")
+        })
 }
 
 #[cfg(test)]
