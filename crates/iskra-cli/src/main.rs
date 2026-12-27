@@ -82,17 +82,31 @@ fn parse_wait_states(spec: &str, flag: &str) -> (Vec<WireAgentState>, bool) {
     (states, stalled)
 }
 
+/// How long a daemon may take to greet us. It does so at once unless it hangs.
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
+
 pub(crate) fn connect_handshake(socket: &Path) -> Result<UnixStream, String> {
     let mut stream =
         connect_own(socket).map_err(|e| format!("cannot connect to {}: {e}", socket.display()))?;
-    write_frame_blocking(
-        &mut stream,
-        &ClientMsg::Hello {
-            protocol_version: PROTOCOL_VERSION,
-        },
-    )
-    .map_err(|e| e.to_string())?;
-    match read_frame_blocking::<_, ServerMsg>(&mut stream).map_err(|e| e.to_string())? {
+    let within = |limit: Option<Duration>, stream: &UnixStream| {
+        stream.set_read_timeout(limit)?;
+        stream.set_write_timeout(limit)
+    };
+    let hello = ClientMsg::Hello {
+        protocol_version: PROTOCOL_VERSION,
+    };
+    let reply = within(Some(HANDSHAKE_TIMEOUT), &stream)
+        .and_then(|()| write_frame_blocking(&mut stream, &hello))
+        .and_then(|()| read_frame_blocking::<_, ServerMsg>(&mut stream))
+        .and_then(|reply| within(None, &stream).map(|()| reply))
+        .map_err(|e| match e.kind() {
+            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut => format!(
+                "the iskra-server at {} does not answer; see `iskra daemons`",
+                socket.display()
+            ),
+            _ => e.to_string(),
+        })?;
+    match reply {
         Some(ServerMsg::Welcome { .. }) => Ok(stream),
         Some(ServerMsg::Error { message }) => Err(message),
         other => Err(format!("unexpected handshake response: {other:?}")),

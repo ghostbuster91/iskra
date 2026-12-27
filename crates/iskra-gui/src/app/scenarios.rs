@@ -10671,3 +10671,28 @@ fn iskra_events_fails_when_the_daemon_goes_away() {
     assert_eq!(out.status.code(), Some(1), "{out:?}");
     assert!(String::from_utf8_lossy(&out.stderr).contains("server closed connection"));
 }
+
+#[test]
+fn a_daemon_that_does_not_answer_is_given_up_on() {
+    let (_home, socket) = stand_in_daemon("silent", |conn| {
+        std::thread::sleep(Duration::from_secs(60));
+        drop(conn);
+    });
+    let mut cli = std::process::Command::new(workspace_cli())
+        .arg("ls")
+        .env("ISKRA_SOCKET", socket)
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("run the iskra CLI");
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while cli.try_wait().expect("wait").is_none() {
+        if Instant::now() > deadline {
+            cli.kill().expect("stop the CLI");
+            panic!("iskra ls still waits");
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let out = cli.wait_with_output().expect("its output");
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    assert!(String::from_utf8_lossy(&out.stderr).contains("does not answer"));
+}
