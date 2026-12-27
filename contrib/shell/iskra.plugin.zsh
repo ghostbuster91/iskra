@@ -40,8 +40,8 @@ fi
 [[ "$TERM" == (dumb|linux) ]] && return 0
 # Loaded once, but over an older copy: /etc/zshrc can have that of an installed iskra while a newer
 # daemon brings its own. Raise the number when the hooks change.
-(( ${_ISKRA_ZSH_LOADED:-0} >= 5 )) && return 0
-typeset -g _ISKRA_ZSH_LOADED=5
+(( ${_ISKRA_ZSH_LOADED:-0} >= 6 )) && return 0
+typeset -g _ISKRA_ZSH_LOADED=6
 typeset -gi _iskra_cmd_running=0
 # The id of the command that was reported as started. Empty when there is none.
 typeset -g _iskra_reported=
@@ -162,12 +162,19 @@ _iskra_urlencode() {
   REPLY=$out
 }
 
+# zsh runs this in `$(cd x; …)` and `(cd x; …)` as well, where the shell itself goes nowhere, and
+# with the output of the `cd` sent elsewhere: it is for the terminal alone.
 _iskra_report_cwd() {
+  (( ZSH_SUBSHELL )) && return 0
   local REPLY
   local host=${HOST:-localhost}
   host=${host//[^A-Za-z0-9._-]/}
   _iskra_urlencode "$PWD"
-  printf '\e]7;file://%s%s\a' "${host:-localhost}" "$REPLY"
+  if [[ -w ${TTY-} ]]; then
+    printf '\e]7;file://%s%s\a' "${host:-localhost}" "$REPLY" >| $TTY
+  else
+    printf '\e]7;file://%s%s\a' "${host:-localhost}" "$REPLY"
+  fi
 }
 
 # Run first in precmd so no other hook (prompt themes included) changes `$?` before we read it.

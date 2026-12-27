@@ -366,6 +366,41 @@ mod tests {
     }
 
     #[test]
+    fn only_the_shell_itself_reports_where_it_is() {
+        let home = TestHome::with(&[(".zshrc", "PS1='$ '\n")]);
+        let srv = TestServer::start_with_zsh(&home, "");
+        let pane = open_shell(&srv, &[]);
+        let real = |name: &str| {
+            let dir = srv.dir().join(name);
+            std::fs::create_dir_all(&dir).expect("create a directory");
+            let dir = dir.canonicalize().expect("a real path");
+            dir.to_str().expect("UTF-8").to_string()
+        };
+        let (sub, there) = (real("sub"), real("there"));
+        let cwd = || {
+            let mut conn = srv.connect();
+            write_frame_blocking(&mut conn, &ClientMsg::GetOverview).expect("ask");
+            match read_frame_blocking(&mut conn).expect("read") {
+                Some(ServerMsg::OverviewUpdate(sessions)) => {
+                    let panes = sessions.iter().flat_map(|s| &s.tabs).flat_map(|t| &t.panes);
+                    let pane = panes.clone().find(|p| p.id == pane);
+                    pane.and_then(|p| p.cwd.clone())
+                }
+                other => panic!("expected OverviewUpdate, got {other:?}"),
+            }
+        };
+        type_line(&srv, pane, &format!("cd {there} > /dev/null"));
+        wait_until("the new directory", || {
+            (cwd().as_deref() == Some(there.as_str())).then_some(())
+        });
+        // Neither what `$(...)` gives nor the pane's directory has anything of a `cd` in there.
+        let line = format!("x=$(cd {sub} && pwd); (cd {sub}); print -r -- \"${{#x}} ${{(q)x}}.\"");
+        type_line(&srv, pane, &line);
+        srv.wait_capture_contains(pane, &format!("{} {sub}.", sub.len()));
+        assert_eq!(cwd().as_deref(), Some(there.as_str()));
+    }
+
+    #[test]
     fn a_pane_with_a_conversation_resumes_it_at_its_first_prompt() {
         // Stands in for the CLI: says that it ran, and what a program started here inherits.
         let cli = "#!/bin/sh\necho \"iskra $* [${ISKRA_RESUME-unset}]\"\n";
