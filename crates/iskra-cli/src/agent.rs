@@ -511,8 +511,8 @@ pub(crate) enum Placement {
 impl Placement {
     pub(crate) fn parse(flag: &str) -> Option<Self> {
         match flag {
-            "--right" | "-h" => Some(Self::Right),
-            "--down" | "-v" => Some(Self::Down),
+            "--right" => Some(Self::Right),
+            "--down" => Some(Self::Down),
             "--tab" => Some(Self::Tab),
             "--popup" => Some(Self::Popup),
             _ => None,

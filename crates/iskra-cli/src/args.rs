@@ -133,8 +133,6 @@ pub(crate) fn canonical_dir(raw: &str) -> Result<String, String> {
         .unwrap_or(dir))
 }
 
-/// Commands that take `-h` for something else (`split -h` is a horizontal split).
-const SHORT_H_TAKEN: [&str; 4] = ["split", "fork", "review", "handoff"];
 /// Commands with a longer help of their own.
 const OWN_HELP: [&str; 11] = [
     "wt",
@@ -156,7 +154,8 @@ pub(crate) fn command_help(args: &[String], usage: &str) -> Option<String> {
     let command = args.first()?.as_str();
     let asked = match args.get(1)?.as_str() {
         "--help" => true,
-        "-h" => !SHORT_H_TAKEN.contains(&command),
+        // As in tmux, a horizontal split.
+        "-h" => command != "split",
         _ => false,
     };
     if !asked || OWN_HELP.contains(&command) {
@@ -189,6 +188,11 @@ mod tests {
         assert_eq!(close_popup.lines().count(), 2, "{close_popup}");
         assert!(help(&["attach", "-h"]).is_some());
         assert!(help(&["split", "--help"]).is_some());
+
+        for command in ["fork", "review", "handoff"] {
+            let text = help(&[command, "-h"]).expect("its help");
+            assert!(text.contains("--right|--down|--tab|--popup"), "{text}");
+        }
 
         assert_eq!(help(&["split", "-h"]), None);
         assert_eq!(help(&["attach", "work"]), None);

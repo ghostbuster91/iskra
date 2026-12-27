@@ -635,7 +635,7 @@ pub(crate) const USAGE: &str = "Usage:\n  \
            iskra fork [pane] [--right|--down|--tab|--popup] [-p TEXT] [-b] [--json]  Fork a pane's agent conversation into a new pane\n  \
            iskra fork [pane] --wt [BRANCH | --ask] [--or-new | --new] [--layout L] [--no-carry] [-p TEXT] [-b] [--json]  Fork it into a new git worktree tab (--or-new: fresh worktree + agent if the pane has none; --new: always fresh)\n  \
            iskra review [pane] [--agent APP] [--scope worktree|staged|branch] [--right|--down|--tab|--popup] [-b] [--json]  Read-only review by another agent\n  \
-           iskra handoff [pane] [--to-agent APP | --to-pane P [--submit] | --wt [BRANCH]] [-p TASK] [--turns N] [--no-git] [-b] [--json]  Hand the task to another agent with a brief\n  \
+           iskra handoff [pane] [--to-agent APP | --to-pane P [--submit] | --wt [BRANCH]] [-p TASK] [--turns N] [--no-git] [--right|--down|--tab|--popup] [-b] [--json]  Hand the task to another agent with a brief\n  \
            iskra attention [--json]                 List agents needing you: waiting, then error, stalled, then done (longest first)\n  \
            iskra inbox [--json]                     List everything waiting for you: attention agents, queued questions, and active mail\n  \
            iskra ask-human <question> [--option TEXT]... [--title T] [--app A] [--pane ID] [--allow-custom] [--timeout SEC] [--json]  Queue a question in the Inbox and wait for a verified human answer\n  \
