@@ -8217,8 +8217,9 @@ fn disconnect_host_recreates_main_when_home_main_was_deleted_while_away() {
         request_host(&mut h, "box", WireHostOp::Disconnect),
         ServerMsg::Ok
     );
-    assert_eq!(h.core().servers.shown, ServerId::HOME);
-    assert_eq!(h.core().session_name, "main");
+    h.wait_until("`main` at home", |core, _| {
+        (core.servers.shown == ServerId::HOME && core.session_name == "main").then_some(())
+    });
     assert!(h.core().servers.find_host("box").is_none());
 }
 
