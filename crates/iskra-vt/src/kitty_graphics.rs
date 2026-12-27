@@ -267,6 +267,12 @@ impl Terminal {
         self.image_files.set_options(*opts);
     }
 
+    /// A reset puts the library's own settings back; go on with those of [`Self::set_kitty_graphics`].
+    pub(crate) fn restore_kitty_graphics(&mut self) {
+        let options = self.image_files.options();
+        self.set_kitty_graphics(&options);
+    }
+
     /// Current Kitty image storage limit in bytes (`0` = disabled).
     pub fn kitty_storage_limit(&self) -> u64 {
         let mut out: u64 = 0;
@@ -688,6 +694,27 @@ mod tests {
         let mut placements = Vec::new();
         term.kitty_placements(&mut placements);
         assert!(placements.is_empty());
+    }
+
+    #[test]
+    fn a_reset_keeps_the_graphics_settings() {
+        let mut term = Terminal::new(40, 10, 10, 20).expect("terminal init");
+        term.set_kitty_graphics(&KittyGraphicsOptions::DISABLED);
+        // The image follows in the same write, and the reset is split across two.
+        let mut bytes = b"c".to_vec();
+        bytes.extend(apc("a=T,f=32,s=2,v=2,i=7,q=2", &rgba_2x2()));
+        term.vt_write(b"\x1b");
+        term.vt_write(&bytes);
+        assert_eq!(term.kitty_storage_limit(), 0);
+        assert!(term.kitty_image(7).is_none());
+
+        let options = KittyGraphicsOptions {
+            storage_limit_bytes: 12_345_678,
+            ..KittyGraphicsOptions::default()
+        };
+        term.set_kitty_graphics(&options);
+        term.vt_write(b"\x1bc");
+        assert_eq!(term.kitty_storage_limit(), 12_345_678);
     }
 
     /// Transmit `payload` in 4096-byte base64 chunks (`m=1`), as clients send large images.

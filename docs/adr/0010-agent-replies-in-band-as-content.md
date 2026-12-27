@@ -38,7 +38,8 @@ sequences.
    in-band `begin` the VT write is split at the end of the sequence, so the mark is the exact
    cursor row at that point of the stream. For IPC `begin` the server looks for the prompt text
    between the top of the active area and the cursor, falling back to the cursor row. A mark on
-   the screen that isn't active (primary vs. alternate) isn't reported.
+   the screen that isn't active (primary vs. alternate) isn't reported. Marks in the scrollback are
+   released when a program erases it (`CSI 3 J`): the library would move them to the first row left.
 4. **Turns are blocks, like command outputs.** Prompt jumps stop at turn starts as well as `OSC 133`
    prompts. `QueryCommandOutput` resolves a row to whichever anchor is nearest above it, a shell
    prompt or a turn start. For a turn, it returns the reported text (`yank`) and the rows from the

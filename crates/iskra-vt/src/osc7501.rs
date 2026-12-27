@@ -390,7 +390,8 @@ pub fn parse_payload(payload: &str) -> Option<ProgramStatusReport> {
 
 /// Zero-overhead streaming byte scanner for `OSC 7501`, `OSC 7502`, `OSC 133;A`, `;C` and `;D`,
 /// `ESC c` (RIS),
-/// `CSI ? 2026 l` (synchronized output end), and `CSI ? 2048 h/l` (in-band resize reporting).
+/// `CSI 3 J` (erased scrollback), `CSI ? 2026 l` (synchronized output end), and `CSI ? 2048 h/l`
+/// (in-band resize reporting).
 /// All protocols share one SIMD `memchr2` pass over PTY output so non-escape bytes and unrelated
 /// escapes (`CSI`, `APC` / Kitty graphics) are skipped without per-byte state transitions.
 ///
@@ -427,15 +428,23 @@ enum OscKind {
     Osc133D,
 }
 
-/// Where an `OSC 7502` `begin` or `end`, or an `OSC 133;A` or `;C`, ended inside the chunk passed
-/// to [`Osc7501Scanner::feed`], so the terminal can mark the cursor row at exactly that point of
-/// the stream.
+/// A point inside the chunk passed to [`Osc7501Scanner::feed`] at which the terminal has something
+/// to do itself, with everything before it parsed and nothing after it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct TurnMarkAt {
-    /// Index of the event that takes the mark in the event vector.
-    pub event_index: usize,
-    /// Byte offset just past the sequence terminator.
+pub(crate) struct Cut {
     pub offset: usize,
+    pub at: CutAt,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CutAt {
+    /// Just past an `OSC 7502` `begin` or `end`, or an `OSC 133;A`, `;C` or `;D`. The event with
+    /// this index takes a mark of the cursor's row.
+    Mark(usize),
+    /// Just before the end of `CSI 3 J`, which erases the scrollback.
+    EraseScrollback,
+    /// Just past `ESC c`, which resets the terminal.
+    Reset,
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -445,6 +454,8 @@ enum Osc7501Phase {
     SawEsc,
     /// Matched `ESC [`, waiting for `'?'` to enter DEC private mode parsing.
     CsiStart,
+    /// Matched `ESC [ 3`, which `J` makes an erased scrollback.
+    Csi3,
     /// Matched `ESC [ ?`, collecting `;`-separated numeric mode numbers until `h` or `l`.
     DecPrivate,
     /// Matched `ESC ]` or `0x9d`, waiting for first prefix byte (`'7'` or `'1'`).
@@ -459,6 +470,15 @@ enum Osc7501Phase {
     Payload,
     /// Saw `ESC` inside payload (or `Osc133AfterMark`); waiting for `\` to finalize ST.
     PayloadEsc,
+}
+
+/// The terminal was reset by an `ESC c` that ends at `offset`.
+fn reset_at(offset: usize, out: &mut Vec<TerminalEvent>, cuts: &mut Vec<Cut>) {
+    out.push(TerminalEvent::TerminalReset);
+    cuts.push(Cut {
+        offset,
+        at: CutAt::Reset,
+    });
 }
 
 impl Osc7501Scanner {
@@ -569,7 +589,7 @@ impl Osc7501Scanner {
         bytes: &[u8],
         out: &mut Vec<TerminalEvent>,
         pty_writes: &mut Vec<Vec<u8>>,
-        turn_marks: &mut Vec<TurnMarkAt>,
+        cuts: &mut Vec<Cut>,
         in_band_resize: &mut bool,
         mut make_size_report: impl FnMut() -> Vec<u8>,
     ) -> bool {
@@ -591,11 +611,19 @@ impl Osc7501Scanner {
                                     // Fast-path CSI: almost all CSIs are SGR/CUP (`ESC [ <digit>`),
                                     // not DEC private modes (`ESC [ ? ...`).
                                     if pos + 2 < len {
-                                        if bytes[pos + 2] == b'?' {
-                                            self.start_dec_private();
-                                            pos += 3;
-                                        } else {
-                                            pos += 2;
+                                        match bytes[pos + 2] {
+                                            b'?' => {
+                                                self.start_dec_private();
+                                                pos += 3;
+                                            }
+                                            // Mostly a color (`ESC [ 38 ; ...`).
+                                            b'3' => {
+                                                pos += 3;
+                                                if pos == len || bytes[pos] == b'J' {
+                                                    self.phase = Osc7501Phase::Csi3;
+                                                }
+                                            }
+                                            _ => pos += 2,
                                         }
                                     } else {
                                         self.phase = Osc7501Phase::CsiStart;
@@ -611,8 +639,8 @@ impl Osc7501Scanner {
                                     // ECMA-48 RIS (Reset to Initial State): aborts any open OSC 7502
                                     // turn and clears DEC private modes including mode 2048.
                                     *in_band_resize = false;
-                                    out.push(TerminalEvent::TerminalReset);
                                     pos += 2;
+                                    reset_at(pos, out, cuts);
                                 }
                                 0x1b => {
                                     pos += 1;
@@ -653,7 +681,7 @@ impl Osc7501Scanner {
                         }
                         b'c' => {
                             *in_band_resize = false;
-                            out.push(TerminalEvent::TerminalReset);
+                            reset_at(pos, out, cuts);
                             self.phase = Osc7501Phase::Ground;
                         }
                         0x1b => self.phase = Osc7501Phase::SawEsc,
@@ -669,12 +697,24 @@ impl Osc7501Scanner {
                     pos += 1;
                     match b {
                         b'?' => self.start_dec_private(),
+                        b'3' => self.phase = Osc7501Phase::Csi3,
                         0x1b => self.phase = Osc7501Phase::SawEsc,
                         0x9d => {
                             self.phase = Osc7501Phase::OscStart;
                             self.seq_bytes = 1;
                         }
                         _ => self.phase = Osc7501Phase::Ground,
+                    }
+                }
+                Osc7501Phase::Csi3 => {
+                    // Anything else is looked at again as if the sequence had not been matched.
+                    self.phase = Osc7501Phase::Ground;
+                    if bytes[pos] == b'J' {
+                        cuts.push(Cut {
+                            offset: pos,
+                            at: CutAt::EraseScrollback,
+                        });
+                        pos += 1;
                     }
                 }
                 Osc7501Phase::DecPrivate => {
@@ -806,7 +846,7 @@ impl Osc7501Scanner {
                     let b = bytes[pos];
                     if b == 0x07 || (b == 0x9c && !self.is_utf8_continuation(bytes, pos)) {
                         pos += 1;
-                        self.finish(1, pos, out, pty_writes, turn_marks);
+                        self.finish(1, pos, out, pty_writes, cuts);
                         self.reset();
                     } else if b == 0x1b {
                         pos += 1;
@@ -866,7 +906,7 @@ impl Osc7501Scanner {
                         let b = bytes[pos];
                         pos += 1;
                         if b == 0x07 || b == 0x9c {
-                            self.finish(1, pos, out, pty_writes, turn_marks);
+                            self.finish(1, pos, out, pty_writes, cuts);
                             self.reset();
                         } else if b == 0x1b {
                             self.phase = Osc7501Phase::PayloadEsc;
@@ -885,7 +925,7 @@ impl Osc7501Scanner {
                     let b = bytes[pos];
                     pos += 1;
                     if b == b'\\' {
-                        self.finish(2, pos, out, pty_writes, turn_marks);
+                        self.finish(2, pos, out, pty_writes, cuts);
                         self.reset();
                     } else if b == b']' {
                         // New OSC started without terminating the previous one.
@@ -898,7 +938,7 @@ impl Osc7501Scanner {
                         self.phase = Osc7501Phase::CsiStart;
                     } else if b == b'c' {
                         *in_band_resize = false;
-                        out.push(TerminalEvent::TerminalReset);
+                        reset_at(pos, out, cuts);
                         self.reset();
                     } else if b == 0x1b {
                         self.payload.clear();
@@ -921,14 +961,14 @@ impl Osc7501Scanner {
         end_offset: usize,
         out: &mut Vec<TerminalEvent>,
         pty_writes: &mut Vec<Vec<u8>>,
-        turn_marks: &mut Vec<TurnMarkAt>,
+        cuts: &mut Vec<Cut>,
     ) {
         if self.kind == OscKind::Osc133C
             || (self.kind == OscKind::Osc133A && crate::osc133::starts_prompt(&self.payload))
         {
-            turn_marks.push(TurnMarkAt {
-                event_index: out.len(),
+            cuts.push(Cut {
                 offset: end_offset,
+                at: CutAt::Mark(out.len()),
             });
             out.push(if self.kind == OscKind::Osc133C {
                 TerminalEvent::CommandStarted {
@@ -953,9 +993,9 @@ impl Osc7501Scanner {
             };
             let prefix = std::str::from_utf8(&self.payload[..valid_len]).unwrap_or("");
             let exit_code = crate::osc133::parse_command_finished_payload(prefix);
-            turn_marks.push(TurnMarkAt {
-                event_index: out.len(),
+            cuts.push(Cut {
                 offset: end_offset,
+                at: CutAt::Mark(out.len()),
             });
             out.push(TerminalEvent::CommandFinished { exit_code });
             return;
@@ -972,9 +1012,9 @@ impl Osc7501Scanner {
                     crate::osc7502::TurnMessage::Begin { .. }
                         | crate::osc7502::TurnMessage::End { .. }
                 ) {
-                    turn_marks.push(TurnMarkAt {
-                        event_index: out.len(),
+                    cuts.push(Cut {
                         offset: end_offset,
+                        at: CutAt::Mark(out.len()),
                     });
                 }
                 out.push(TerminalEvent::AgentTurn(msg));

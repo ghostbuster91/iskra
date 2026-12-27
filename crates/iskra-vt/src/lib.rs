@@ -39,6 +39,8 @@ use std::marker::PhantomData;
 use std::ops::Deref;
 use std::ptr::{self, NonNull};
 
+use osc7501::{Cut, CutAt};
+
 /// Scrollbar geometry for the active terminal screen (all units in physical rows).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Scrollbar {
@@ -1611,8 +1613,8 @@ pub struct Terminal {
     in_band_resize: bool,
     /// Reusable `GhosttyRenderStateColors` buffer (784 B) avoiding per-snapshot zero-init.
     cached_colors: ffi::GhosttyRenderStateColors,
-    /// `OSC 7502` begins and ends found by the scanner in the chunk being written (reused buffer).
-    turn_marks: Vec<osc7501::TurnMarkAt>,
+    /// Where the scanner cut the chunk being written (reused buffer).
+    cuts: Vec<Cut>,
     /// Tracked rows handed out by [`Terminal::mark_cursor_row`], keyed by id.
     marks: HashMap<MarkId, TrackedMark>,
     next_mark: u64,
@@ -1834,7 +1836,7 @@ impl Terminal {
             in_band_resize: false,
             image_files: image_files::ImageFiles::new(),
             cached_colors: ffi::GhosttyRenderStateColors::default(),
-            turn_marks: Vec::new(),
+            cuts: Vec::new(),
             marks: HashMap::new(),
             next_mark: 0,
             last_cursor: None,
@@ -2016,30 +2018,41 @@ impl Terminal {
                 bytes,
                 &mut cb.events,
                 &mut cb.pty_writes,
-                &mut self.turn_marks,
+                &mut self.cuts,
                 &mut self.in_band_resize,
                 || Self::format_in_band_size_report(rows, cols, cell_h, cell_w),
             ) {
                 self.saw_dec2026_end = true;
             }
         }
-        if self.turn_marks.is_empty() {
+        if self.cuts.is_empty() {
             self.feed_vt(bytes);
             return;
         }
-        // These sequences mark the cursor row as it is right after each of them, so feed
-        // the VT up to each mark point, pin the cursor row, then continue with the rest of the chunk.
-        let marks = std::mem::take(&mut self.turn_marks);
+        // Most of these mark the cursor row as it is right after a sequence, so feed the VT up to
+        // each cut, act on it, then continue with the rest of the chunk.
+        let cuts = std::mem::take(&mut self.cuts);
         let mut done = 0usize;
         let mut not_ours = Vec::new();
-        for at in &marks {
-            let upto = at.offset.min(bytes.len());
+        for cut in &cuts {
+            let upto = cut.offset.min(bytes.len());
             if upto > done {
                 self.feed_vt(&bytes[done..upto]);
                 done = upto;
             }
+            let event_index = match cut.at {
+                CutAt::Mark(event_index) => event_index,
+                CutAt::EraseScrollback => {
+                    self.drop_scrollback_marks();
+                    continue;
+                }
+                CutAt::Reset => {
+                    self.restore_kitty_graphics();
+                    continue;
+                }
+            };
             let alternate = self.is_alternate_screen();
-            match self.callbacks_mut().events.get(at.event_index) {
+            match self.callbacks_mut().events.get(event_index) {
                 // A shell inside a full-screen program (tmux) says nothing about the command that
                 // runs in the pane, which is that program.
                 Some(
@@ -2047,7 +2060,7 @@ impl Terminal {
                     | TerminalEvent::CommandStarted { .. }
                     | TerminalEvent::CommandFinished { .. },
                 ) if alternate => {
-                    not_ours.push(at.event_index);
+                    not_ours.push(event_index);
                     continue;
                 }
                 Some(TerminalEvent::CommandFinished { .. }) => continue,
@@ -2059,7 +2072,7 @@ impl Terminal {
             } else {
                 self.mark_cursor_row()
             };
-            let matched_slot = match self.callbacks_mut().events.get_mut(at.event_index) {
+            let matched_slot = match self.callbacks_mut().events.get_mut(event_index) {
                 Some(
                     TerminalEvent::AgentTurn(TurnMessage::Begin { mark: slot, .. })
                     | TerminalEvent::AgentTurn(TurnMessage::End { mark: slot, .. })
@@ -2081,8 +2094,34 @@ impl Terminal {
         for index in not_ours.into_iter().rev() {
             self.callbacks_mut().events.remove(index);
         }
-        self.turn_marks = marks;
-        self.turn_marks.clear();
+        self.cuts = cuts;
+        self.cuts.clear();
+    }
+
+    /// Let go of the marks in the scrollback of the active screen, which is about to be erased: the
+    /// library moves them to the first row that is left instead.
+    fn drop_scrollback_marks(&mut self) {
+        let screen = self.active_screen();
+        let erased: Vec<MarkId> = self
+            .marks
+            .iter()
+            .filter(|(_, mark)| mark.screen == screen)
+            .filter(|(_, mark)| {
+                let mut at = ffi::GhosttyPointCoordinate::default();
+                let res = unsafe {
+                    ffi::ghostty_tracked_grid_ref_point(
+                        mark.raw,
+                        ffi::GHOSTTY_POINT_TAG_ACTIVE,
+                        &mut at,
+                    )
+                };
+                res != ffi::GHOSTTY_SUCCESS
+            })
+            .map(|(&id, _)| id)
+            .collect();
+        for id in erased {
+            self.release_mark(id);
+        }
     }
 
     /// Whether the terminal is currently displaying the alternate screen buffer.
@@ -2160,7 +2199,7 @@ impl Terminal {
     }
 
     /// Absolute screen row (as used by [`Self::scrollbar`] and copy-mode coordinates) of a mark,
-    /// or `None` if its row was discarded or it belongs to the screen that is not active.
+    /// or `None` if its row was discarded or erased, or it belongs to the screen that is not active.
     pub fn mark_row(&self, id: MarkId) -> Option<u64> {
         let mark = self.marks.get(&id)?;
         if mark.screen != self.active_screen() {
@@ -4713,6 +4752,32 @@ mod tests {
             assert_eq!(frame.dirty_rows.len(), 3);
             assert_eq!(frame.dirty_rows[0].1[0].fg, fg);
             assert!(term.snapshot_dirty(false).is_none());
+        }
+    }
+
+    #[test]
+    fn marks_do_not_outlive_an_erased_scrollback() {
+        for split in [false, true] {
+            let mut term = Terminal::new(20, 4, 10, 20).expect("terminal init");
+            let old = term.mark_cursor_row().expect("mark");
+            term.vt_write(b"\r\n\n\n\n\n\n");
+            let on_screen = term.mark_cursor_row().expect("mark");
+            assert_eq!(term.mark_row(old), Some(0));
+
+            // The alternate screen has no scrollback, and its erasure is not the shell's.
+            term.vt_write(b"\x1b[?1049h\x1b[3J\x1b[?1049l");
+            assert_eq!(term.mark_row(old), Some(0));
+
+            if split {
+                for byte in b"\x1b[3J" {
+                    term.vt_write(&[*byte]);
+                }
+            } else {
+                term.vt_write(b"\x1b[3mx\x1b[3J");
+            }
+            assert_eq!(term.mark_row(old), None);
+            assert_eq!(term.mark_row(on_screen), Some(3));
+            assert_eq!(term.mark_count(), 1);
         }
     }
 

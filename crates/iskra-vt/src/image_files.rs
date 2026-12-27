@@ -61,6 +61,10 @@ impl ImageFiles {
         }
     }
 
+    pub(crate) fn options(&self) -> KittyGraphicsOptions {
+        self.options
+    }
+
     pub(crate) fn set_options(&mut self, options: KittyGraphicsOptions) {
         self.options = options;
     }
