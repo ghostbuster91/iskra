@@ -64,6 +64,8 @@ pub struct CreatedProject {
     pub name: String,
     pub path: String,
     pub created_dir: bool,
+    /// The live session of the project, if it has one.
+    pub session: Option<String>,
 }
 
 /// Asynchronous reply from a background `iskra projects` worker.
@@ -247,6 +249,7 @@ pub fn parse_created_project(raw: &str) -> Result<CreatedProject, String> {
             .get("created_dir")
             .and_then(Value::as_bool)
             .unwrap_or(false),
+        session: str_field(&obj, "session"),
     })
 }
 

@@ -40,7 +40,7 @@ pub(crate) fn run(socket: &Path, args: &[String]) -> Result<(), String> {
         }
         "list" | "ls" => run_list(socket, &args[1..]),
         "open" => run_open(socket, &args[1..]),
-        "mkdir" => run_mkdir(&args[1..]),
+        "mkdir" => run_mkdir(socket, &args[1..]),
         other => Err(format!(
             "unknown projects subcommand `{other}`\n{PROJECTS_USAGE}"
         )),
@@ -441,7 +441,7 @@ fn ensure_project_dir(path: &Path, create: bool) -> Result<bool, String> {
     Ok(true)
 }
 
-fn run_mkdir(args: &[String]) -> Result<(), String> {
+fn run_mkdir(socket: &Path, args: &[String]) -> Result<(), String> {
     let mut target: Option<String> = None;
     let mut as_json = false;
     let mut i = 0;
@@ -487,12 +487,22 @@ fn run_mkdir(args: &[String]) -> Result<(), String> {
                 "name": name,
                 "path": abs_str,
                 "created_dir": created_dir,
+                "session": session_of_project(&abs, &best_effort_overview(socket)),
             })
         );
     } else {
         println!("{abs_str}");
     }
     Ok(())
+}
+
+/// The session a person has open on the project at `path`, a canonical one.
+fn session_of_project(path: &Path, overview: &[SessionOverview]) -> Option<String> {
+    let is_here = |cwd: &str| canonical_or_self(Path::new(cwd)) == path;
+    overview
+        .iter()
+        .find(|s| !s.hidden && s.cwd.as_deref().is_some_and(is_here))
+        .map(|s| s.name.clone())
 }
 
 fn pick_unique_session_name(base: &str, existing: &[SessionOverview]) -> String {
@@ -555,16 +565,7 @@ fn run_open(socket: &Path, args: &[String]) -> Result<(), String> {
     let abs = canonical_or_self(&path);
     let abs_str = abs.to_string_lossy().into_owned();
 
-    // Reuse an existing non-hidden session whose `cwd` matches this project.
-    let existing_session = overview
-        .iter()
-        .filter(|s| !s.hidden)
-        .find(|s| {
-            s.cwd
-                .as_deref()
-                .is_some_and(|c| canonical_or_self(Path::new(c)) == abs)
-        })
-        .map(|s| s.name.clone());
+    let existing_session = session_of_project(&abs, &overview);
 
     let (session_name, created_session) = if let Some(name) = existing_session {
         (name, false)

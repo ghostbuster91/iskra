@@ -2576,14 +2576,7 @@ impl AppCore {
                 self.show_toast("Open project failed", msg, Duration::from_secs(5));
             }
             ProjectWorkerEvent::Created(Ok(created)) => {
-                // Reuse an existing live session pinned to `created.path` if we already know one.
-                let existing = self.servers.get(server).and_then(|s| {
-                    s.overview
-                        .iter()
-                        .find(|o| !o.hidden && o.cwd.as_deref() == Some(created.path.as_str()))
-                        .map(|o| o.name.clone())
-                });
-                let (session, create) = match existing {
+                let (session, create) = match created.session {
                     Some(name) => (name, false),
                     None => (self.pick_project_session_name(server, &created.name), true),
                 };

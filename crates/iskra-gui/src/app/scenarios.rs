@@ -4731,6 +4731,7 @@ fn project_sessions_and_new_tab_cwd() {
         name: "gamma".to_string(),
         path: gamma_s.clone(),
         created_dir: true,
+        session: None,
     })));
     h.wait_until("switched to newly created session gamma", |core, _| {
         (core.session_name == "gamma" && core.session_cwd.as_deref() == Some(gamma_s.as_str()))
@@ -4751,6 +4752,44 @@ fn project_sessions_and_new_tab_cwd() {
     });
 
     let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn creating_a_project_that_has_a_session_already_shows_that_session() {
+    let mut h = Harness::start("creating_a_project_that_has_a_session_already_shows_that_session");
+    let server = Rc::clone(h.home_server());
+    let dir = server.dir().join("gamma");
+    std::fs::create_dir(&dir).expect("create the project");
+    // A session is at the path it was given, a symlink here.
+    let link = server.dir().join("link");
+    std::os::unix::fs::symlink(server.dir(), &link).expect("link the directory");
+    let there = link.join("gamma").to_string_lossy().into_owned();
+    let mut ctl = server.connect();
+    let new_session = ClientMsg::NewSession {
+        name: "gamma".to_string(),
+        cols: 80,
+        rows: 24,
+        cwd: Some(there),
+        command: Vec::new(),
+        pinned: false,
+        hidden: false,
+    };
+    write_frame_blocking(&mut ctl, &new_session).expect("ask for a session");
+    let reply: Option<ServerMsg> = read_frame_blocking(&mut ctl).expect("an answer");
+    assert!(
+        matches!(reply, Some(ServerMsg::PaneCreated { .. })),
+        "{reply:?}"
+    );
+    let path = dir.to_string_lossy().into_owned();
+    let (code, out) = run_cli(&server, None, &["projects", "mkdir", "--json", "--", &path]);
+    assert_eq!(code, Some(0), "{out}");
+    let created = crate::projects::parse_created_project(&out).expect("the CLI's answer");
+    assert_eq!(created.session.as_deref(), Some("gamma"), "{out}");
+
+    h.deliver_project_event(crate::projects::ProjectWorkerEvent::Created(Ok(created)));
+    h.wait_until("the session that is there", |core, _| {
+        (core.session_name == "gamma").then_some(())
+    });
 }
 
 #[test]
