@@ -1886,12 +1886,24 @@ impl Terminal {
         }
     }
 
+    /// Leaves a report in [`Self::take_pty_writes`] for a program that asked to be told when the
+    /// terminal turns light or dark.
     pub fn set_theme(&mut self, theme: &Theme) {
-        self.callbacks_mut().color_scheme = if theme.is_light() {
+        let scheme = if theme.is_light() {
             ffi::GHOSTTY_COLOR_SCHEME_LIGHT
         } else {
             ffi::GHOSTTY_COLOR_SCHEME_DARK
         };
+        let turned = self.callbacks_mut().color_scheme != scheme;
+        self.callbacks_mut().color_scheme = scheme;
+        if turned && self.mode_enabled(ffi::GHOSTTY_MODE_COLOR_SCHEME_REPORT) {
+            let report: &[u8] = if theme.is_light() {
+                b"\x1b[?997;2n"
+            } else {
+                b"\x1b[?997;1n"
+            };
+            self.callbacks_mut().pty_writes.push(report.to_vec());
+        }
         let fg: ffi::GhosttyColorRgb = theme.foreground.into();
         let bg: ffi::GhosttyColorRgb = theme.background.into();
         let cursor: ffi::GhosttyColorRgb = theme.cursor.into();
@@ -4657,6 +4669,24 @@ mod tests {
         term.vt_write(b"\x1b[?996n");
         let light_resp: Vec<u8> = term.take_pty_writes().into_iter().flatten().collect();
         assert_eq!(light_resp, b"\x1b[?997;2n");
+    }
+
+    #[test]
+    fn a_program_that_asked_is_told_when_the_terminal_turns_light() {
+        let mut term = Terminal::new(40, 4, 10, 20).expect("terminal init");
+        let mut light = Theme::kanagawa();
+        light.background = Rgb::new(0xef, 0xf1, 0xf5);
+        light.foreground = Rgb::new(0x4c, 0x4f, 0x69);
+        term.set_theme(&light);
+        assert!(term.take_pty_writes().is_empty());
+
+        term.vt_write(b"\x1b[?2031h");
+        term.set_theme(&light);
+        assert!(term.take_pty_writes().is_empty());
+        term.set_theme(&Theme::kanagawa());
+        assert_eq!(term.take_pty_writes(), [b"\x1b[?997;1n".to_vec()]);
+        term.set_theme(&light);
+        assert_eq!(term.take_pty_writes(), [b"\x1b[?997;2n".to_vec()]);
     }
 
     #[test]

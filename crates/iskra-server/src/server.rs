@@ -347,6 +347,13 @@ impl Pane {
                 .is_some_and(|comm| is_shell_name(&comm, self.pty.program_name()))
     }
 
+    fn set_theme(&mut self, theme: &Theme) {
+        self.terminal.set_theme(theme);
+        for report in self.terminal.take_pty_writes() {
+            self.pty.queue_write(&report);
+        }
+    }
+
     /// Whether an agent runs in the pane and gets what is typed there. Its records can outlive it,
     /// so what has the terminal now counts as well.
     fn agent_reads_keys(&self) -> bool {
@@ -5005,7 +5012,7 @@ impl ServerState {
             .collect();
         for pid in &pane_ids {
             if let Some(pane) = self.panes.get_mut(pid) {
-                pane.terminal.set_theme(&self.theme);
+                pane.set_theme(&self.theme);
             }
         }
         for pid in pane_ids {
@@ -5030,7 +5037,7 @@ impl ServerState {
             .collect();
         for pid in &pane_ids {
             if let Some(pane) = self.panes.get_mut(pid) {
-                pane.terminal.set_theme(&effective);
+                pane.set_theme(&effective);
             }
         }
         for pid in pane_ids {
@@ -13410,6 +13417,28 @@ mod tests {
         );
         type_line(&mut ctl, pane, "");
         watcher.pump_until("the finished update", |w| w.shows("HALF WHOLE"));
+    }
+
+    #[test]
+    fn a_program_is_told_when_its_session_turns_light() {
+        let srv = TestServer::start();
+        let mut ctl = srv.connect();
+        let script = "stty raw -echo; printf '\\033[?2031hREADY'; \
+            dd bs=1 count=9 2>/dev/null | od -An -c; sleep 60";
+        let mut watcher = watched_script(&srv, &mut ctl, script);
+        let dark = iskra_config::ThemePalette::kanagawa();
+        let light = iskra_proto::WireTheme {
+            foreground: dark.background,
+            background: dark.foreground,
+            cursor: dark.background,
+            ansi_16: dark.ansi_16,
+        };
+        let msg = ClientMsg::SetTheme {
+            session: Some("script".to_string()),
+            theme: Some(light),
+        };
+        assert_eq!(rpc(&mut ctl, &msg), ServerMsg::Ok);
+        watcher.pump_until("the report", |w| w.shows("[   ?   9   9   7   ;   2   n"));
     }
 
     #[test]
