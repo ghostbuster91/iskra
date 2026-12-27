@@ -10838,7 +10838,13 @@ fn claudes_reply_is_reported_before_it_is_done() {
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../contrib/claude-plugin");
     let manifest = std::fs::read(plugin.join(".claude-plugin/plugin.json")).expect("the plugin");
     let manifest: serde_json::Value = serde_json::from_slice(&manifest).expect("JSON");
-    let home = TestHome::with(&[("log", "")]);
+    let home = TestHome::with(&[("log", ""), ("hooks/README", "")]);
+    // A build sandbox has no `/usr/bin/env`.
+    for script in ["agent-turn.sh", "agent-status.sh"] {
+        let text = std::fs::read_to_string(plugin.join("hooks").join(script)).expect("a hook");
+        let text = text.replacen("#!/usr/bin/env sh", "#!/bin/sh", 1);
+        write_script(&home.path().join("hooks").join(script), &text);
+    }
     let log = home.path().join("log");
     let iskra = home.path().join("iskra");
     let slow = "[ \"$1\" != set-turn ] || { cat >/dev/null; sleep 0.3; }";
@@ -10856,7 +10862,7 @@ fn claudes_reply_is_reported_before_it_is_done() {
         .map(|hook| {
             std::process::Command::new("sh")
                 .args(["-c", hook["command"].as_str().expect("a command")])
-                .env("CLAUDE_PLUGIN_ROOT", &plugin)
+                .env("CLAUDE_PLUGIN_ROOT", home.path())
                 .env("ISKRA_BIN", &iskra)
                 .env("ISKRA_PANE", "1")
                 .stdin(std::process::Stdio::null())
