@@ -9315,6 +9315,13 @@ impl WtRepo {
         std::fs::read_to_string(self.at(path)).ok()
     }
 
+    fn branches(&self, dir: &str) -> Vec<String> {
+        let out = self.git(
+            dir,
+            &["for-each-ref", "--format=%(refname:short)", "refs/heads"],
+        );
+        out.lines().map(str::to_string).collect()
+    }
 
     /// `iskra wt <args>` in `dir`: whether it succeeded, and what it printed.
     fn run(&self, dir: &str, args: &[&str]) -> (bool, String) {
@@ -9328,6 +9335,36 @@ impl WtRepo {
         assert!(ok, "{args:?}: {out}");
         out
     }
+}
+
+#[test]
+fn wt_merge_into_the_branch_of_another_worktree_deletes_the_merged_one() {
+    let repo = WtRepo::new("");
+    repo.ok("repo", &["add", "dev", "--headless"]);
+    repo.commit(&repo.wt("dev"), "dev", "dev\n");
+    // Made in `dev`, so it goes back there, and `main` never has its commits.
+    repo.ok(&repo.wt("dev"), &["add", "feat", "--headless"]);
+    repo.commit(&repo.wt("feat"), "new", "from feat\n");
+    let out = repo.ok("repo", &["merge", "feat"]);
+    assert!(out.contains("into `dev`"), "{out}");
+    assert_eq!(repo.branches("repo"), ["dev", "main"], "{out}");
+    assert!(repo.read(&format!("{}/new", repo.wt("dev"))).is_some());
+    assert_eq!(repo.read("repo/new"), None);
+
+    // One that was merged nowhere is kept, and that is said.
+    repo.ok("repo", &["add", "lone", "--headless"]);
+    repo.commit(&repo.wt("lone"), "lone", "x\n");
+    let out = repo.ok("repo", &["remove", "lone"]);
+    assert!(out.contains("kept the branch `lone`"), "{out}");
+    assert_eq!(repo.branches("repo"), ["dev", "lone", "main"]);
+    // Unless it is to go anyway, with what is not committed.
+    repo.ok("repo", &["add", "lone", "--headless"]);
+    std::fs::write(repo.at(&repo.wt("lone")).join("lone"), "y\n").expect("write lone");
+    let (ok, out) = repo.run("repo", &["remove", "lone"]);
+    assert!(!ok && repo.at(&repo.wt("lone")).exists(), "{out}");
+    let out = repo.ok("repo", &["remove", "lone", "--force"]);
+    assert!(!out.contains("kept"), "{out}");
+    assert_eq!(repo.branches("repo"), ["dev", "main"]);
 }
 
 #[test]

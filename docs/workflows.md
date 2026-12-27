@@ -1106,7 +1106,8 @@ worktree on `[worktree] base_branch`, else on the bare repository's `HEAD`, stan
 checkout: its `.iskra.toml` and files are the ones used. A relative `dir` starts at the bare
 repository, or at the directory around a hidden one, and `{project}` is that directory's name.
 
-`close`, `remove` and `merge` leave a tab open that also has panes outside the worktree.
+`remove` and `merge` delete the branch if its commits are in the branch it merges into (or git finds
+them merged); a branch they keep is named. A tab that also has panes outside the worktree stays open.
 
 ---
 
