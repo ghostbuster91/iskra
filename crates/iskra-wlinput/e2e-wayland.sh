@@ -394,6 +394,7 @@ check "focused: frames while it has one" until_true clock_moves
 wait "$holding"
 K key:ctrl+u
 
+cp "$RUN/probe.glsl" "$RUN/probe-past-edge.glsl"
 printf 'void mainImage(out vec4 fragColor, in vec2 fragCoord) { fragColor = nope; }\n' > "$RUN/probe.glsl"
 write_config nord "$RUN/probe.glsl" 1.5
 check "a shader that does not compile is reported" until_true grep -q 'shader error' "$OUT/gui.log"
@@ -431,6 +432,18 @@ write_config gruvbox-light
 sleep 1
 shot 08-reloaded
 check "theme change on disk is picked up live" differs 07-before-reload 08-reloaded
+
+log "a session larger than the window"
+# As a second, larger window leaves it: the panes reach past this window's edges.
+fresh
+write_config nord "$RUN/probe-past-edge.glsl" 1.5
+until_true px_is 6 6 "$GREEN"
+"$BIN/iskra" resize-session e2e 400x120
+sleep 0.5
+K type:x
+check "the shader still runs over a pane that ends off the window" until_true clock_moves
+check "and finds its cursor" until_true px_is 6 6 "$GREEN"
+shot 08a-shader-past-the-edge
 
 log "close"
 swaymsg kill > /dev/null

@@ -3188,6 +3188,12 @@ impl AppCore {
             self.inbox_rows = inbox_rows;
             self.inbox_bounds = inbox_bounds;
             presented = did_present;
+            // The shader did not run, so there is no animation to draw frames for.
+            if !renderer.can_replay()
+                && let Some(shader) = self.custom_shader.as_mut()
+            {
+                shader.idle();
+            }
         }
 
         if !presented {

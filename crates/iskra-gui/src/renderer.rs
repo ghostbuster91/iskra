@@ -1072,14 +1072,17 @@ impl GpuRenderer {
     fn prepare_custom_pass(&mut self, globals: &Globals, target: [f32; 4]) -> Option<[u32; 4]> {
         let custom = self.custom.as_mut()?;
         let [x0, y0, w, h] = target.map(f32::round);
-        // A target that is not wholly on the surface, or not the size its uniforms were made
-        // for, would not match them.
+        // The uniforms are made for a target of one size and with its corner on the surface. Its
+        // far edges may be off it: a session has one size, and a larger window may have set it.
+        let largest = self.device.limits().max_texture_dimension_2d as f32;
         if x0 < 0.0
             || y0 < 0.0
             || w < 1.0
             || h < 1.0
-            || x0 + w > self.config.width as f32
-            || y0 + h > self.config.height as f32
+            || w > largest
+            || h > largest
+            || x0 >= self.config.width as f32
+            || y0 >= self.config.height as f32
             || globals.resolution[..2] != [w, h]
         {
             return None;
@@ -1214,6 +1217,9 @@ impl GpuRenderer {
                 self.draw_instances(&mut pass, 0..total);
             }
             Some((split, [x, y, w, h], custom, pane)) => {
+                // What of the target is on the surface.
+                let w = w.min(self.config.width.saturating_sub(x));
+                let h = h.min(self.config.height.saturating_sub(y));
                 // The scene up to and including the shader's target.
                 {
                     let mut pass = begin_pass(&mut encoder, &view, clear);

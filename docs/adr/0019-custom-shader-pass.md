@@ -48,6 +48,9 @@ pass over **the focused pane**, or over the whole window when asked.
   Over a pane the rest is the split borders, sidebar, tab bar, popups, modals, toasts and title
   bar; over the window there is no rest. Without a shader the frame is the single pass it
   always was, and the surface is not even configured as a copy source.
+  A pane can reach past the window, when a larger one gave the session its size: the uniforms are
+  those of the whole pane, and what is on the surface is copied and drawn. A target the pass cannot
+  run over is drawn without it, and then nothing animates either.
 - **Uniforms come from the GUI.** `AppCore` already has the cursor, cell metrics, pane geometry,
   focus and theme. `custom_shader::CustomShader` remembers the previous cursor and when it
   changed or the pane gained focus. Nothing is added to the wire and the server is not involved.
