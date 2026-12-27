@@ -2,7 +2,7 @@
 
 use std::cell::Cell;
 use std::collections::BTreeMap;
-use std::ffi::{CString, OsStr, OsString};
+use std::ffi::{CString, OsString};
 use std::io;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
@@ -103,18 +103,7 @@ impl Pty {
         // Build the complete child environment in the parent BEFORE `fork()` so the post-fork
         // child never allocates or acquires glibc env/malloc locks (which would deadlock when
         // background threads such as `iskra-editor-open` or `TestServer` exist).
-        let mut env_map: BTreeMap<OsString, OsString> = std::env::vars_os().collect();
-        env_map.insert(OsString::from("TERM"), OsString::from("xterm-256color"));
-        env_map.insert(OsString::from("COLORTERM"), OsString::from("truecolor"));
-        env_map.insert(OsString::from("TERM_PROGRAM"), OsString::from("iskra"));
-        env_map.insert(
-            OsString::from("TERM_PROGRAM_VERSION"),
-            OsString::from(env!("CARGO_PKG_VERSION")),
-        );
-        env_map.remove(OsStr::new("ZSH_TMUX_AUTOSTART"));
-        for (k, v) in cfg.extra_env {
-            env_map.insert(OsString::from(*k), OsString::from(v.as_str()));
-        }
+        let env_map = pane_env(std::env::vars_os(), cfg.extra_env);
         let mut env_c: Vec<CString> = Vec::with_capacity(env_map.len());
         for (k, v) in env_map {
             let mut entry = Vec::with_capacity(k.len() + 1 + v.len());
@@ -519,6 +508,76 @@ impl Drop for Pty {
 
 /// Enable `IUTF8`, `ECHOK`, and `IMAXBEL` on a newly opened PTY master so UTF-8 backspace and
 /// shells such as `fish` behave properly. Credited to `btmux` (<https://github.com/btmux-dev/btmux>).
+/// Variables that describe the terminal, multiplexer, editor or agent a program runs in. The
+/// daemon has those of wherever it was started from, which say nothing about its panes.
+const OF_THE_LAUNCHER: &[&str] = &[
+    "ALACRITTY_LOG",
+    "ALACRITTY_SOCKET",
+    "ALACRITTY_WINDOW_ID",
+    "CLAUDECODE",
+    "CLAUDE_CODE_ENTRYPOINT",
+    "CLAUDE_CODE_SSE_PORT",
+    "GHOSTTY_BIN_DIR",
+    "GHOSTTY_RESOURCES_DIR",
+    "GHOSTTY_SHELL_FEATURES",
+    "GNOME_TERMINAL_SCREEN",
+    "GNOME_TERMINAL_SERVICE",
+    "INSIDE_EMACS",
+    "ISKRA_PANE",
+    "ISKRA_RESUME",
+    "ISKRA_SESSION",
+    "ISKRA_SOURCE_PANE",
+    "ISKRA_TAB",
+    "KITTY_INSTALLATION_DIR",
+    "KITTY_LISTEN_ON",
+    "KITTY_PID",
+    "KITTY_PUBLIC_KEY",
+    "KITTY_WINDOW_ID",
+    "KONSOLE_DBUS_SERVICE",
+    "KONSOLE_DBUS_SESSION",
+    "KONSOLE_DBUS_WINDOW",
+    "KONSOLE_VERSION",
+    "NVIM",
+    "NVIM_LISTEN_ADDRESS",
+    "STY",
+    "TERMINAL_EMULATOR",
+    "TERM_SESSION_ID",
+    "TMUX",
+    "TMUX_PANE",
+    "VTE_VERSION",
+    "WEZTERM_PANE",
+    "WEZTERM_UNIX_SOCKET",
+    "WINDOWID",
+    "WT_SESSION",
+    "ZELLIJ",
+    "ZELLIJ_PANE_ID",
+    "ZELLIJ_SESSION_NAME",
+    "ZSH_TMUX_AUTOSTART",
+];
+
+/// The environment of a pane's program: the daemon's without [`OF_THE_LAUNCHER`], what iskra says
+/// about itself, then `added`.
+fn pane_env(
+    inherited: impl Iterator<Item = (OsString, OsString)>,
+    added: &[(&str, String)],
+) -> BTreeMap<OsString, OsString> {
+    let own = [
+        ("TERM", "xterm-256color"),
+        ("COLORTERM", "truecolor"),
+        ("TERM_PROGRAM", "iskra"),
+        ("TERM_PROGRAM_VERSION", env!("CARGO_PKG_VERSION")),
+    ];
+    let added = added.iter().map(|(k, v)| (*k, v.as_str()));
+    inherited
+        .filter(|(name, _)| !OF_THE_LAUNCHER.iter().any(|of| name == of))
+        .chain(
+            own.into_iter()
+                .chain(added)
+                .map(|(k, v)| (OsString::from(k), OsString::from(v))),
+        )
+        .collect()
+}
+
 /// A non-blocking, close-on-exec pipe as (read end, write end).
 fn exec_pipe() -> Option<(OwnedFd, OwnedFd)> {
     let mut fds: [libc::c_int; 2] = [-1; 2];
@@ -534,5 +593,34 @@ fn configure_termios(fd: libc::c_int) {
             attrs.c_lflag |= libc::ECHOK;
             libc::tcsetattr(fd, libc::TCSANOW, &attrs);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_pane_does_not_get_the_terminal_the_daemon_was_started_from() {
+        let vars = |list: &[(&str, &str)]| -> Vec<(OsString, OsString)> {
+            list.iter().map(|(k, v)| (k.into(), v.into())).collect()
+        };
+        let daemon = vars(&[
+            ("HOME", "/home/u"),
+            ("TERM", "tmux-256color"),
+            ("TMUX", "/tmp/tmux-1000/default,1,0"),
+            ("NVIM", "/run/nvim.1.0"),
+            ("ISKRA_TAB", "7"),
+        ]);
+        let env = pane_env(daemon.into_iter(), &[("ISKRA_PANE", "3".to_string())]);
+        let expected = vars(&[
+            ("COLORTERM", "truecolor"),
+            ("HOME", "/home/u"),
+            ("ISKRA_PANE", "3"),
+            ("TERM", "xterm-256color"),
+            ("TERM_PROGRAM", "iskra"),
+            ("TERM_PROGRAM_VERSION", env!("CARGO_PKG_VERSION")),
+        ]);
+        assert_eq!(env.into_iter().collect::<Vec<_>>(), expected);
     }
 }
