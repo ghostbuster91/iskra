@@ -215,47 +215,91 @@ pub fn build_brief(input: &BriefInput) -> String {
         b.push_str(git.trim_end());
         b.push('\n');
     }
+    // Where the work stands is what the receiver needs most: the oldest text goes first.
+    let room = input.max_bytes.saturating_sub(b.len());
     if !input.turns.is_empty() {
-        b.push_str("\n## Recent turns of the previous agent\n");
-        let start = input.turns.len().saturating_sub(input.max_turns);
-        for (n, t) in input.turns.iter().enumerate().skip(start) {
-            b.push_str(&format!("\n### Turn {}\n\n", n + 1));
-            b.push_str(&format!(
-                "**Prompt**: {}\n",
-                clip(&t.prompt, MAX_PROMPT_CHARS)
-            ));
-            if !t.tools.is_empty() {
-                let mut tools: Vec<&str> = t
-                    .tools
-                    .iter()
-                    .take(MAX_TOOLS_PER_TURN)
-                    .map(String::as_str)
-                    .collect();
-                let more = t.tools.len().saturating_sub(MAX_TOOLS_PER_TURN);
-                let more_s = format!("(+{more} more)");
-                if more > 0 {
-                    tools.push(&more_s);
-                }
-                b.push_str(&format!("\n**Actions**: {}\n", tools.join(" → ")));
-            }
-            let texts = &t.texts[t.texts.len().saturating_sub(MAX_TEXTS_PER_TURN)..];
-            if !texts.is_empty() {
-                b.push_str("\n**Outcome**:\n\n");
-                for tx in texts {
-                    b.push_str(&clip(tx, MAX_TEXT_CHARS));
-                    b.push_str("\n\n");
-                }
-            }
-        }
+        b.push_str(&recent_turns(input.turns, input.max_turns, room));
     } else if let Some(tail) = input.screen_tail.map(str::trim).filter(|t| !t.is_empty()) {
         let fence = backtick_fence(tail);
-        b.push_str(&format!(
-            "\n## Last screen of the previous agent\n\n{fence}text\n"
+        let head = format!("\n## Last screen of the previous agent\n\n{fence}text\n");
+        let foot = format!("\n{fence}\n");
+        b.push_str(&head);
+        b.push_str(last_lines(
+            tail,
+            room.saturating_sub(head.len() + foot.len()),
         ));
-        b.push_str(tail);
-        b.push_str(&format!("\n{fence}\n"));
+        b.push_str(&foot);
     }
     truncate_brief(b, input.max_bytes)
+}
+
+/// The last of `turns` that fit in `room` bytes, oldest first, and always the very last.
+fn recent_turns(turns: &[Turn], max_turns: usize, room: usize) -> String {
+    let head = "\n## Recent turns of the previous agent\n";
+    let left_out = |n: usize| format!("\n…[{n} earlier turns left out]\n");
+    let mut room = room.saturating_sub(head.len() + left_out(turns.len()).len());
+    let mut kept: Vec<String> = Vec::new();
+    for (n, turn) in turns.iter().enumerate().rev().take(max_turns) {
+        let text = turn_text(n + 1, turn);
+        if text.len() > room && !kept.is_empty() {
+            break;
+        }
+        room = room.saturating_sub(text.len());
+        kept.push(text);
+    }
+    let mut out = head.to_string();
+    let missing = turns.len().min(max_turns) - kept.len();
+    if missing > 0 {
+        out.push_str(&left_out(missing));
+    }
+    out.extend(kept.into_iter().rev());
+    out
+}
+
+fn turn_text(number: usize, t: &Turn) -> String {
+    let mut b = format!(
+        "\n### Turn {number}\n\n**Prompt**: {}\n",
+        clip(&t.prompt, MAX_PROMPT_CHARS)
+    );
+    if !t.tools.is_empty() {
+        let mut tools: Vec<&str> = t
+            .tools
+            .iter()
+            .take(MAX_TOOLS_PER_TURN)
+            .map(String::as_str)
+            .collect();
+        let more = t.tools.len().saturating_sub(MAX_TOOLS_PER_TURN);
+        let more_s = format!("(+{more} more)");
+        if more > 0 {
+            tools.push(&more_s);
+        }
+        b.push_str(&format!("\n**Actions**: {}\n", tools.join(" → ")));
+    }
+    let texts = &t.texts[t.texts.len().saturating_sub(MAX_TEXTS_PER_TURN)..];
+    if !texts.is_empty() {
+        b.push_str("\n**Outcome**:\n\n");
+        for tx in texts {
+            b.push_str(&clip(tx, MAX_TEXT_CHARS));
+            b.push_str("\n\n");
+        }
+    }
+    b
+}
+
+/// The end of `text` in at most `room` bytes, from the start of a line unless one line is longer.
+fn last_lines(text: &str, room: usize) -> &str {
+    if text.len() <= room {
+        return text;
+    }
+    let mut from = text.len() - room;
+    while !text.is_char_boundary(from) {
+        from += 1;
+    }
+    let starts_line = text[..from].ends_with('\n');
+    match text[from..].find('\n') {
+        Some(end) if !starts_line => &text[from + end + 1..],
+        _ => &text[from..],
+    }
 }
 
 /// Return a backtick fence strictly longer than any run of backticks in `text` (min 3),
@@ -887,6 +931,51 @@ mod tests {
         });
         assert!(b.len() <= 600);
         assert!(b.ends_with("[brief truncated]\n"));
+    }
+
+    #[test]
+    fn a_brief_that_is_too_long_loses_the_oldest_text() {
+        let turns: Vec<Turn> = (1..=6)
+            .map(|n| Turn {
+                prompt: format!("prompt {n}"),
+                texts: vec![format!("outcome {n} {}", "x".repeat(1400))],
+                ..Turn::default()
+            })
+            .collect();
+        let brief = |turns: &[Turn], screen_tail: Option<&str>, max_bytes: usize| {
+            let text = build_brief(&BriefInput {
+                source_pane: 1,
+                source_app: "codex",
+                cwd: None,
+                task: None,
+                git: None,
+                turns,
+                max_turns: 6,
+                screen_tail,
+                max_bytes,
+            });
+            assert!(text.len() <= max_bytes, "{}", text.len());
+            text
+        };
+        let b = brief(&turns, None, 4096);
+        let at = |text: &str| b.find(text);
+        assert!(
+            at("outcome 5 ").is_some() && at("outcome 5 ") < at("outcome 6 "),
+            "{b}"
+        );
+        assert!(
+            at("prompt 4").is_none() && b.contains("[4 earlier turns left out]"),
+            "{b}"
+        );
+        assert!(!b.contains("[brief truncated]"), "{b}");
+        // Of a turn too long by itself the start is kept.
+        assert!(brief(&turns, None, 600).contains("prompt 6"));
+        assert!(!brief(&turns, None, 60_000).contains("left out"));
+
+        let screen: String = (1..=200).map(|n| format!("żółć {n}\n")).collect();
+        let b = brief(&[], Some(&screen), 500);
+        assert!(b.ends_with("żółć 199\nżółć 200\n```\n"), "{b}");
+        assert!(!b.contains("żółć 1\n"), "{b}");
     }
 
     #[test]
