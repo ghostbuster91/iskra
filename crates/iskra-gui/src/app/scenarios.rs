@@ -1538,6 +1538,30 @@ fn a_reload_watches_the_config_files_anew() {
 }
 
 #[test]
+fn the_inbox_shows_the_screen_of_a_waiting_agent_as_it_changes() {
+    let mut h = Harness::start("the_inbox_shows_the_screen_of_a_waiting_agent_as_it_changes");
+    let agent = h.core().focused_pane.expect("a pane");
+    become_agent(&mut h, "blocked");
+    assert!(!h.core().sidebar.open);
+    h.key("ctrl+b");
+    h.key("i");
+    let shows = |core: &super::AppCore, text: &str| {
+        let preview = core.inbox.as_ref()?.preview.as_ref()?;
+        preview.1.iter().any(|l| l.contains(text)).then_some(())
+    };
+    h.wait_until("the agent's screen", |core, _| shows(core, "cat"));
+    let idle = h.core().next_idle_timeout().expect("the next look at it");
+    assert!(idle > Duration::from_millis(20), "{idle:?}");
+
+    let typed = ClientMsg::Paste {
+        pane: agent,
+        text: "something new\n".to_string(),
+    };
+    h.cli_send(&typed);
+    h.wait_until("what it says now", |core, _| shows(core, "something new"));
+}
+
+#[test]
 fn closing_a_tab_of_another_session_stays_asked_while_this_one_changes() {
     let mut h =
         Harness::start("closing_a_tab_of_another_session_stays_asked_while_this_one_changes");

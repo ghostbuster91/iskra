@@ -2818,11 +2818,7 @@ impl AppCore {
     /// Redraw while "time in state" labels are visible: every second while any is under a
     /// minute old, otherwise every 30 s. Also keeps the reply preview fresh.
     pub fn tick_agent_clock(&mut self) {
-        if self.sidebar.open {
-            self.refresh_reply_preview(false);
-        } else {
-            self.preview_captured = None;
-        }
+        self.refresh_reply_preview(false);
         if self.agent_clock_tick.elapsed() < Duration::from_secs(1) {
             return;
         }
