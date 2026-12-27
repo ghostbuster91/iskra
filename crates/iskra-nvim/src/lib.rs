@@ -41,15 +41,29 @@ const OPEN_REPLY_TIMEOUT: Duration = Duration::from_secs(2);
 /// (`line`/`col` are 1-based; `0` = keep).
 const OPEN_LUA: &str = r#"
 local path, line, col = ...
-if vim.api.nvim_win_get_config(0).relative ~= "" then
-  for _, win in ipairs(vim.api.nvim_tabpage_list_wins(0)) do
-    if vim.api.nvim_win_get_config(win).relative == "" then
-      vim.api.nvim_set_current_win(win)
-      break
-    end
+local function takes_a_file(win)
+  if vim.api.nvim_win_get_config(win).relative ~= "" then
+    return false
   end
+  return vim.fn.exists("+winfixbuf") == 0 or not vim.wo[win].winfixbuf
 end
-vim.cmd.edit(vim.fn.fnameescape(path))
+local function shows_a_file(win)
+  local bt = vim.bo[vim.api.nvim_win_get_buf(win)].buftype
+  return takes_a_file(win) and (bt == "" or bt == "acwrite")
+end
+local wins = vim.api.nvim_tabpage_list_wins(0)
+table.insert(wins, 1, vim.api.nvim_get_current_win())
+local win = vim.iter(wins):find(shows_a_file) or vim.iter(wins):find(takes_a_file)
+if not win then
+  error("no window takes a file", 0)
+end
+vim.api.nvim_set_current_win(win)
+local ok, err = pcall(vim.cmd.edit, vim.fn.fnameescape(path))
+-- An autocommand that failed is an error too, with the file open.
+local real = function(p) return (vim.uv or vim.loop).fs_realpath(p) or p end
+if not ok and real(vim.api.nvim_buf_get_name(0)) ~= real(path) then
+  error(err, 0)
+end
 if line > 0 then
   local last = vim.api.nvim_buf_line_count(0)
   pcall(vim.api.nvim_win_set_cursor, 0, { math.min(line, last), math.max(col - 1, 0) })
@@ -440,7 +454,9 @@ fn send(socket: &Path, allowed_pids: &[u32], msg: &[u8]) -> io::Result<UnixStrea
 ///
 /// This is a request, and waits up to [`OPEN_REPLY_TIMEOUT`] for the answer: Neovim drops what it
 /// has not run yet when a connection closes, so of several files opened in a row, or while it
-/// starts, only the first would show. Never call it on the daemon's event loop.
+/// starts, only the first would show. An error when Neovim says it did not open the file, or does
+/// not answer: at a prompt of its own it never runs the request. Never call it on the daemon's
+/// event loop.
 pub fn open_file(
     socket: &Path,
     allowed_pids: &[u32],
@@ -466,9 +482,13 @@ pub fn open_file(
     let mut stream = send(socket, allowed_pids, &msg)?;
     stream.set_nonblocking(false)?;
     stream.set_read_timeout(Some(OPEN_REPLY_TIMEOUT))?;
-    // Any answer means the request was run. Neovim has shown an error to the user itself.
-    let _ = stream.read(&mut [0; 16]);
-    Ok(())
+    // `[1, id, error, result]`, with nil for no error.
+    let mut answer = [0; 4];
+    stream.read_exact(&mut answer)?;
+    match answer {
+        [0x94, 1, 1, 0xc0] => Ok(()),
+        _ => Err(io::Error::other("neovim did not open the file")),
+    }
 }
 
 /// Ask the Neovim behind `socket` to checktime `path` and, if follow mode is active (or `force`),
@@ -801,9 +821,14 @@ mod tests {
             let open = conn.read_to_end(&mut rest).unwrap_err();
             assert_eq!(open.kind(), io::ErrorKind::WouldBlock, "still connected");
             conn.write_all(&[0x94, 1, 1, 0xc0, 0xc0]).unwrap();
+            let (mut conn, _) = listener.accept().unwrap();
+            conn.write_all(&[0x94, 1, 1, 0x92, 0, 0xa1, b'E', 0xc0])
+                .unwrap();
             listener
         });
         open_file(&real_sock, &found.allowed_pids, "/tmp/demo.rs", 10, 2).unwrap();
+        open_file(&real_sock, &found.allowed_pids, "/tmp/demo.rs", 10, 2)
+            .expect_err("Neovim answered with an error");
         let _listener = neovim.join().unwrap();
 
         // `reveal_file` sends a notification. Both verify SO_PEERCRED.
@@ -821,6 +846,71 @@ mod tests {
         let err = open_file(&real_sock, &[u32::MAX], "/tmp/demo.rs", 10, 2).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Ends the Neovim of a test with it.
+    struct Ended(std::process::Child);
+
+    impl Drop for Ended {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    #[test]
+    fn a_file_opens_in_a_window_that_takes_one_and_a_failed_open_is_an_error() {
+        let dir = std::env::temp_dir().join(format!("iskra-nvim-open-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let dir = dir.canonicalize().unwrap();
+        for file in ["one.txt", "two.txt", "three.txt"] {
+            std::fs::write(dir.join(file), "a\nb\nc\n").unwrap();
+        }
+        let at = |file: &str| dir.join(file).to_string_lossy().into_owned();
+        let sock = dir.join("nvim.sock");
+        let neovim = Ended(
+            std::process::Command::new("nvim")
+                .args(["--clean", "--headless", "--listen"])
+                .arg(&sock)
+                // A sidebar that keeps its buffer has the cursor.
+                .args(["-c", "vnew | setlocal buftype=nofile winfixbuf"])
+                .args(["-c", "autocmd BufReadPost two.txt throw 'a broken plugin'"])
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .expect("run nvim"),
+        );
+        let pids = [neovim.0.id()];
+        let ask = |expr: &str| {
+            let out = std::process::Command::new("nvim")
+                .args(["--clean", "--server"])
+                .arg(&sock)
+                .args(["--remote-expr", expr])
+                .output()
+                .unwrap();
+            // Newer versions print the answer on stdout, older ones on stderr.
+            let said = [out.stdout, out.stderr].concat();
+            String::from_utf8(said).unwrap().trim().to_string()
+        };
+        let started = std::time::Instant::now();
+        while ask("winnr('$')") != "2" {
+            assert!(started.elapsed() < Duration::from_secs(20), "no Neovim");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+
+        open_file(&sock, &pids, &at("one.txt"), 2, 1).unwrap();
+        assert_eq!(ask("expand('%:t') . line('.') . winnr('$')"), "one.txt22");
+        // It is open, whatever a plugin did about it.
+        open_file(&sock, &pids, &at("two.txt"), 3, 1).unwrap();
+        assert_eq!(ask("expand('%:t') . line('.')"), "two.txt3");
+        // Unsaved changes with 'nohidden': Neovim refuses to leave the file.
+        assert_eq!(ask("execute('set nohidden') . setline(1, 'changed')"), "0");
+        open_file(&sock, &pids, &at("three.txt"), 1, 1).expect_err("two.txt has changes");
+        assert_eq!(ask("expand('%:t')"), "two.txt");
+
+        drop(neovim);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
