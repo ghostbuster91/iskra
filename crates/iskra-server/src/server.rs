@@ -258,6 +258,9 @@ struct Pane {
     kitty: PaneKitty,
     /// Rows last published to clients, for scroll reuse (`row_copies`).
     row_shadow: RowShadow,
+    /// The keyboard and mouse modes and the title of the last frame of the live screen.
+    sent_modes: (u8, bool),
+    sent_title: String,
     pty_token: Option<RegistrationToken>,
     /// One-shot stall timer, armed while the pane is `working` and not yet stalled (7D.1).
     stall_timer: Option<RegistrationToken>,
@@ -300,11 +303,21 @@ impl Pane {
         self.commands.check_prompt(&mut self.terminal);
         let visible = self.commands.visible(&self.terminal);
         let command_times = self.commands.sent.update(visible, forced_full);
+        let modes = (
+            self.terminal.kitty_keyboard_flags(),
+            self.terminal.mouse_tracking_enabled(),
+        );
+        let modes_changed = self.sent_modes != modes || self.sent_title != self.title;
+        if modes_changed {
+            self.sent_modes = modes;
+            self.sent_title.clone_from(&self.title);
+        }
         let mut dirty = match dirty {
             Some(dirty) => dirty,
-            // Only placements (e.g. image retransmitted under an existing placement) or command
-            // times changed: ship a row-less header update instead of a full snapshot.
-            None if placements.is_some() || command_times.is_some() => {
+            // Only placements (e.g. image retransmitted under an existing placement), command
+            // times, the title or a mode changed: ship a row-less header update instead of a full
+            // snapshot.
+            None if placements.is_some() || command_times.is_some() || modes_changed => {
                 self.terminal.snapshot_header()
             }
             None => return None,
@@ -5531,6 +5544,8 @@ impl ServerState {
                 immediate_flush_requested: false,
                 kitty: PaneKitty::default(),
                 row_shadow: RowShadow::default(),
+                sent_modes: (0, false),
+                sent_title: String::new(),
                 pty_token: Some(token),
                 stall_timer: None,
                 last_status_report: None,

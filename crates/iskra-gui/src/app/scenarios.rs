@@ -10966,3 +10966,17 @@ fn a_long_token_pasted_into_a_prompt_comes_back_whole() {
     };
     assert_eq!(values, [token]);
 }
+
+#[test]
+fn a_title_and_a_mode_set_without_output_reach_the_window() {
+    let mut h = Harness::start("a_title_and_a_mode_set_without_output_reach_the_window");
+    h.type_text(
+        "stty -echo; echo ready; read x; printf '\\033]2;quiet\\007\\033[?1000h'; exec cat\n",
+    );
+    h.wait_line("ready");
+    h.type_in_program("\n");
+    h.wait_until("the title and the mouse mode", |core, _| {
+        let mouse = core.pane_mouse_tracking.get(&core.focused_pane?) == Some(&true);
+        (mouse && core.window_title.starts_with("quiet")).then_some(())
+    });
+}
