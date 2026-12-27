@@ -3,8 +3,8 @@
 //! Neovim (0.9+) listens on `$XDG_RUNTIME_DIR/nvim.<pid>.<n>` by default, where `<pid>` is the
 //! embedded server process: a child of the TUI process that owns the terminal's foreground
 //! process group. Connections and writes are non-blocking (`SOCK_NONBLOCK`) and verify the socket
-//! type and `SO_PEERCRED`, so a spoofed socket cannot hijack the caller. Follow mode sends a
-//! msgpack-rpc *notification*; opening a file sends a request and waits a bounded time for it.
+//! type and `SO_PEERCRED`, so a spoofed socket cannot hijack the caller. What Neovim
+//! is asked to do is a msgpack-rpc request, and the caller waits a bounded time for its answer.
 
 // A panic in the daemon ends every session at once, so code it links never unwraps or panics
 // (ADR-0017). Tests may; `clippy.toml` allows it there.
@@ -35,6 +35,9 @@ pub const MAX_LOCATION_BYTES: usize = 4096;
 /// How long [`open_file`] waits for Neovim to have opened the file. One that shows a prompt does
 /// not answer until the user does.
 const OPEN_REPLY_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// The same for [`reveal_file`], which an agent waits for after each edit.
+const REVEAL_REPLY_TIMEOUT: Duration = Duration::from_millis(500);
 
 /// Runs inside Neovim for explicit file open (hint `OPEN`). Leaves floating windows
 /// (pickers, popups) for a normal window, edits the file, then places the cursor
@@ -209,7 +212,7 @@ end)
 pcall(vim.cmd, "redraw")
 "#;
 
-/// A scalar argument encoded into an `nvim_exec_lua` msgpack-rpc notification.
+/// A scalar argument encoded into an `nvim_exec_lua` msgpack-rpc request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MsgpackArg<'a> {
     Str(&'a str),
@@ -410,21 +413,33 @@ fn validate_editor_path_arg(path: &str) -> io::Result<()> {
     Ok(())
 }
 
-/// Send one non-blocking msgpack-rpc `nvim_exec_lua` notification to `socket`.
-/// If connect or write would block, returns immediately with an error so callers never stall.
-pub fn exec_lua(
+/// Run `lua` in the Neovim behind `socket`, and wait up to `timeout` for it to have run: Neovim
+/// drops what it has not run yet when a connection closes, so one that was busy would do nothing.
+/// An error when it says that it failed, or does not answer: at a prompt of its own it never runs
+/// the request. Never call it on the daemon's event loop.
+fn exec_lua(
     socket: &Path,
     allowed_pids: &[u32],
     lua: &str,
     args: &[MsgpackArg<'_>],
+    timeout: Duration,
 ) -> io::Result<()> {
-    let msg = try_exec_lua_notification(lua, args).ok_or_else(|| {
+    let msg = exec_lua_request(lua, args).ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::InvalidInput,
             "msgpack payload exceeds u32 length limit",
         )
     })?;
-    send(socket, allowed_pids, &msg).map(drop)
+    let mut stream = send(socket, allowed_pids, &msg)?;
+    stream.set_nonblocking(false)?;
+    stream.set_read_timeout(Some(timeout))?;
+    // `[1, id, error, result]`, with nil for no error.
+    let mut answer = [0; 4];
+    stream.read_exact(&mut answer)?;
+    match answer {
+        [0x94, 1, 1, 0xc0] => Ok(()),
+        _ => Err(io::Error::other("neovim could not do it")),
+    }
 }
 
 /// Write `msg` to the Neovim behind `socket` without blocking, and return the connection.
@@ -449,11 +464,7 @@ fn send(socket: &Path, allowed_pids: &[u32], msg: &[u8]) -> io::Result<UnixStrea
 
 /// Ask the Neovim behind `socket` to open `path` at `line`/`col` (1-based, `0` = unset).
 ///
-/// This is a request, and waits up to [`OPEN_REPLY_TIMEOUT`] for the answer: Neovim drops what it
-/// has not run yet when a connection closes, so of several files opened in a row, or while it
-/// starts, only the first would show. An error when Neovim says it did not open the file, or does
-/// not answer: at a prompt of its own it never runs the request. Never call it on the daemon's
-/// event loop.
+/// Waits up to [`OPEN_REPLY_TIMEOUT`] for it to be open, see [`exec_lua`].
 pub fn open_file(
     socket: &Path,
     allowed_pids: &[u32],
@@ -462,30 +473,17 @@ pub fn open_file(
     col: u32,
 ) -> io::Result<()> {
     validate_editor_path_arg(path)?;
-    let msg = exec_lua_request(
+    exec_lua(
+        socket,
+        allowed_pids,
         OPEN_LUA,
         &[
             MsgpackArg::Str(path),
             MsgpackArg::Uint(line),
             MsgpackArg::Uint(col),
         ],
+        OPEN_REPLY_TIMEOUT,
     )
-    .ok_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "msgpack payload exceeds u32 length limit",
-        )
-    })?;
-    let mut stream = send(socket, allowed_pids, &msg)?;
-    stream.set_nonblocking(false)?;
-    stream.set_read_timeout(Some(OPEN_REPLY_TIMEOUT))?;
-    // `[1, id, error, result]`, with nil for no error.
-    let mut answer = [0; 4];
-    stream.read_exact(&mut answer)?;
-    match answer {
-        [0x94, 1, 1, 0xc0] => Ok(()),
-        _ => Err(io::Error::other("neovim did not open the file")),
-    }
 }
 
 /// Ask the Neovim behind `socket` to checktime `path` and, if follow mode is active (or `force`),
@@ -511,20 +509,12 @@ pub fn reveal_file(
             MsgpackArg::Bool(flash),
             MsgpackArg::Bool(force),
         ],
+        REVEAL_REPLY_TIMEOUT,
     )
 }
 
-/// msgpack-rpc notification `[2, "nvim_exec_lua", [lua, [args...]]]`, or `None` if any string
+/// msgpack-rpc request `[0, 1, "nvim_exec_lua", [lua, [args...]]]`, or `None` if any string
 /// or the argument slice exceeds msgpack's `u32` length limit.
-pub fn try_exec_lua_notification(lua: &str, args: &[MsgpackArg<'_>]) -> Option<Vec<u8>> {
-    let mut out = Vec::with_capacity(lua.len().saturating_add(64));
-    out.extend_from_slice(&[0x93, 2]);
-    put_exec_lua(&mut out, lua, args)?;
-    Some(out)
-}
-
-/// msgpack-rpc request `[0, 1, "nvim_exec_lua", [lua, [args...]]]`, or `None` as for
-/// [`try_exec_lua_notification`].
 fn exec_lua_request(lua: &str, args: &[MsgpackArg<'_>]) -> Option<Vec<u8>> {
     let mut out = Vec::with_capacity(lua.len().saturating_add(64));
     out.extend_from_slice(&[0x94, 0, 1]);
@@ -532,7 +522,7 @@ fn exec_lua_request(lua: &str, args: &[MsgpackArg<'_>]) -> Option<Vec<u8>> {
     Some(out)
 }
 
-/// The method and params that end a request or a notification.
+/// The method and params that end a request.
 fn put_exec_lua(out: &mut Vec<u8>, lua: &str, args: &[MsgpackArg<'_>]) -> Option<()> {
     put_str(out, "nvim_exec_lua")?;
     out.push(0x92);
@@ -546,12 +536,6 @@ fn put_exec_lua(out: &mut Vec<u8>, lua: &str, args: &[MsgpackArg<'_>]) -> Option
         }
     }
     Some(())
-}
-
-/// msgpack-rpc notification `[2, "nvim_exec_lua", [lua, [args...]]]`.
-/// Returns an empty `Vec` if any string or the argument slice exceeds msgpack's `u32` length limit.
-pub fn exec_lua_notification(lua: &str, args: &[MsgpackArg<'_>]) -> Vec<u8> {
-    try_exec_lua_notification(lua, args).unwrap_or_default()
 }
 
 fn put_array_len(out: &mut Vec<u8>, len: usize) -> Option<()> {
@@ -718,23 +702,24 @@ mod tests {
     }
 
     #[test]
-    fn encodes_open_and_reveal_msgpack_notifications() {
-        let msg = exec_lua_notification(
+    fn encodes_open_and_reveal_msgpack_requests() {
+        let msg = exec_lua_request(
             OPEN_LUA,
             &[
                 MsgpackArg::Str("x.rs"),
                 MsgpackArg::Uint(300),
                 MsgpackArg::Uint(2),
             ],
-        );
-        assert_eq!(&msg[..2], &[0x93, 0x02]);
-        assert_eq!(msg[2], 0xa0 | 13);
-        assert_eq!(&msg[3..16], b"nvim_exec_lua");
+        )
+        .unwrap();
+        assert_eq!(&msg[..3], &[0x94, 0, 1]);
+        assert_eq!(msg[3], 0xa0 | 13);
+        assert_eq!(&msg[4..17], b"nvim_exec_lua");
         // Tail: [ "x.rs", 300 (u32), 2 ]
         let tail = [0x93, 0xa4, b'x', b'.', b'r', b's', 0xce, 0, 0, 1, 44, 0x02];
         assert_eq!(&msg[msg.len() - tail.len()..], &tail);
 
-        let rev = exec_lua_notification(
+        let rev = exec_lua_request(
             REVEAL_LUA,
             &[
                 MsgpackArg::Str("a.rs"),
@@ -743,7 +728,8 @@ mod tests {
                 MsgpackArg::Bool(true),
                 MsgpackArg::Bool(false),
             ],
-        );
+        )
+        .unwrap();
         // Tail: [ "a.rs", 10, 15, true, false ]
         let rev_tail = [0x95, 0xa4, b'a', b'.', b'r', b's', 10, 15, 0xc3, 0xc2];
         assert_eq!(&rev[rev.len() - rev_tail.len()..], &rev_tail);
@@ -821,17 +807,20 @@ mod tests {
             let open = conn.read_to_end(&mut rest).unwrap_err();
             assert_eq!(open.kind(), io::ErrorKind::WouldBlock, "still connected");
             conn.write_all(&[0x94, 1, 1, 0xc0, 0xc0]).unwrap();
+            // One write, so one read takes all of it.
+            let mut request = [0; 1 << 16];
             let (mut conn, _) = listener.accept().unwrap();
+            assert!(conn.read(&mut request).unwrap() > 0);
             conn.write_all(&[0x94, 1, 1, 0x92, 0, 0xa1, b'E', 0xc0])
                 .unwrap();
+            let (mut conn, _) = listener.accept().unwrap();
+            assert!(conn.read(&mut request).unwrap() > 0);
+            conn.write_all(&[0x94, 1, 1, 0xc0, 0xc0]).unwrap();
             listener
         });
         open_file(&real_sock, &found.allowed_pids, "/tmp/demo.rs", 10, 2).unwrap();
         open_file(&real_sock, &found.allowed_pids, "/tmp/demo.rs", 10, 2)
             .expect_err("Neovim answered with an error");
-        let _listener = neovim.join().unwrap();
-
-        // `reveal_file` sends a notification. Both verify SO_PEERCRED.
         reveal_file(
             &real_sock,
             &found.allowed_pids,
@@ -842,6 +831,7 @@ mod tests {
             false,
         )
         .unwrap();
+        let _listener = neovim.join().unwrap();
         // Wrong PID allowlist is rejected by SO_PEERCRED.
         let err = open_file(&real_sock, &[u32::MAX], "/tmp/demo.rs", 10, 2).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);

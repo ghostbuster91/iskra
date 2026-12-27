@@ -287,7 +287,7 @@ fn reveal_via_pane_rpc(
     None
 }
 
-/// Dispatch a `reveal_file` notification to the first Neovim in `candidates` (trying panes other
+/// Reveal the target in the first Neovim in `candidates` that does it (trying panes other
 /// than `source_pane` before `source_pane` itself).
 fn reveal_in_candidates(
     source_pane: PaneId,
