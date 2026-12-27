@@ -8023,6 +8023,7 @@ case "$op" in
   forward) ln -s "${{fwd#*:}}" "${{fwd%%:*}}"; exit $? ;;
 esac
 if [ "$master" = 1 ]; then : > "$ctl"; exit 0; fi
+echo 'note: mind the gap' >&2
 echo 'socket={socket} protocol={protocol}'
 "#,
             log = dir.join("ssh.log").display(),
@@ -8043,6 +8044,7 @@ echo 'socket={socket} protocol={protocol}'
     h.type_text(&format!("PATH=$PATH:{}\n", dir.display()));
     h.wait_prompt();
     h.type_text("i connect-host box\n");
+    h.wait_line("box: note: mind the gap");
     h.wait_line("box connected");
     let id = h
         .core()

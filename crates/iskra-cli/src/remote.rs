@@ -21,7 +21,7 @@ use iskra_proto::remote::{
     self, ENV_REMOTE, ENV_REMOTE_CONTROL, ENV_REMOTE_HOST_BIN, ENV_SSH, EnsuredServer, RemoteTarget,
 };
 use iskra_proto::spawn::SpawnServer;
-use iskra_proto::{ClientMsg, PROTOCOL_VERSION, ServerMsg, WireHostOp, own_socket_path};
+use iskra_proto::{ClientMsg, PROTOCOL_VERSION, ServerMsg, WireHostOp, own_socket_path, visible};
 
 use crate::{connect_handshake, fail, fail_code, find_sibling_binary, rpc_with_timeout};
 
@@ -243,16 +243,32 @@ fn ensure_remote_server(t: &RemoteTarget) -> Result<EnsuredServer, TunnelOpenErr
     let out = ssh(t)
         .args(t.iskra_args(&["ensure-server"]))
         .stdin(Stdio::null())
-        .stderr(Stdio::inherit())
         .output()
         .map_err(|e| format!("cannot run {}: {e}", t.ssh))?;
+    let said = String::from_utf8_lossy(&out.stderr);
+    for line in said.lines() {
+        eprintln!("{}: {}", t.host, visible(line).collect::<String>());
+    }
     let stdout = String::from_utf8_lossy(&out.stdout);
     let ensured = EnsuredServer::parse(&stdout).ok_or_else(|| {
-        format!(
-            "`{} ensure-server` on {} failed ({}): install the same iskra version there, \
-             or point --remote-bin at it",
+        let failed = format!(
+            "`{} ensure-server` on {} failed ({})",
             t.remote_bin, t.host, out.status
-        )
+        );
+        let last = said.lines().map(str::trim).rfind(|l| !l.is_empty());
+        match last {
+            Some(why)
+                if !matches!(out.status.code(), Some(0 | 126 | 127))
+                    && !why.contains("unknown command") =>
+            {
+                let why = why.strip_prefix("error: ").unwrap_or(why);
+                format!("{failed}: {}", visible(why).collect::<String>())
+            }
+            // No iskra there, or one too old to know the command.
+            _ => format!(
+                "{failed}: install the same iskra version there, or point --remote-bin at it"
+            ),
+        }
     })?;
     if ensured.protocol != PROTOCOL_VERSION {
         return Err(TunnelOpenError::ProtocolMismatch(format!(
@@ -844,6 +860,25 @@ exec sh -c "$*"
             "{err:?}"
         );
         assert!(err.message().contains("iskra connect-host box"), "{err:?}");
+    }
+
+    #[test]
+    fn a_host_whose_server_does_not_start_says_why() {
+        let fx = Fixture::new("nostart", PROTOCOL_VERSION);
+        let failure = |remote_iskra: &str| {
+            write_script(&fx.dir.join("remote-iskra"), remote_iskra);
+            let opened = Tunnel::open(fx.target(), fx.local(), MasterMode::Batch);
+            opened.err().expect("must fail").message().to_string()
+        };
+        let full = failure("#!/bin/sh\necho 'error: no space left on device' >&2\nexit 1\n");
+        let old = failure("#!/bin/sh\necho 'error: unknown command `ensure-server`' >&2\nexit 1\n");
+        let missing = failure("#!/bin/sh\necho 'sh: iskra: not found' >&2\nexit 127\n");
+        close_master(&fx.target(), &fx.local());
+        assert!(full.contains("no space left on device"), "{full}");
+        assert!(!full.contains("install"), "{full}");
+        for told in [old, missing] {
+            assert!(told.contains("install the same iskra version"), "{told}");
+        }
     }
 
     #[test]
