@@ -1443,15 +1443,16 @@ iskra remote build-box --session agents        # another session
 iskra remote build-box -- iskra status         # one command against the remote server
 eval "$(iskra remote build-box --detach)"      # keep the connection; this shell's iskra now talks to build-box
 iskra attention
-iskra remote build-box --close                 # end a --detach connection
+iskra remote build-box --close                 # end the connection, for everything that uses it
 ```
 
 - **What it does:** opens one OpenSSH control master to the host (or reuses one), runs
   `iskra ensure-server` there to start the daemon if needed, and forwards a local socket in
   `$XDG_RUNTIME_DIR/iskra/remote/` to the remote daemon's socket. The GUI and every `iskra` call
   ride that single connection, each as its own SSH channel, with the same wire protocol as locally.
-  Closing the window closes the master it opened. The remote sessions keep running, so
-  `iskra remote` again reattaches.
+  Windows, `--detach` shells, uploads and downloads to one host share the master. It ends by itself
+  a minute after the last of them is done, and at once with `--close`; a `--detach` shell counts
+  until then. The remote sessions keep running, so `iskra remote` again reattaches.
 - **Requirements:** ssh access with your normal `~/.ssh/config` (keys, ports, `ProxyJump`; ssh asks
   for passwords and host keys in the terminal), and the **same iskra version** on both machines.
   `iskra` must be on the remote's non-interactive `$PATH`, or pass `--remote-bin /path/to/iskra`.
@@ -1474,9 +1475,8 @@ iskra remote build-box --close                 # end a --detach connection
   ([ADR-0028](adr/0028-compressed-image-chunks-for-remote-clients.md)); a local GUI gets them
   uncompressed.
 - `ISKRA_SSH` overrides the `ssh` program (the e2e smoke uses it with a test config).
-- **`--batch`:** ssh may not prompt (`BatchMode`, a 10 s connect timeout), and the master it
-  opens ends by itself a minute after its last connection closes. The GUI opens other hosts this
-  way (§6.1). A host that needs a password or has an unknown key fails with what to run instead.
+- **`--batch`:** ssh may not prompt (`BatchMode`, a 10 s connect timeout). The GUI opens other hosts
+  this way (§6.1). A host that needs a password or has an unknown key fails with what to run instead.
 - **Direct stdio bridge (`iskra stdio`):** `iskra stdio [--socket PATH] [--no-spawn]` bridges raw `stdin`/`stdout` bytes directly to the local `iskra-server` Unix socket (auto-spawning a detached daemon unless `--no-spawn` is passed), for tools or custom transports speaking `iskra-proto` directly over `ssh -T <host> iskra stdio`.
 
 ### 6.1 Several hosts in one window

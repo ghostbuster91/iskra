@@ -10,7 +10,7 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 
-use iskra_proto::remote::{self, RemoteTarget};
+use iskra_proto::remote::RemoteTarget;
 use iskra_transfer::{AskedFor, Clash, PackError, pack, sources, stage, unpack};
 use serde_json::json;
 
@@ -103,12 +103,12 @@ fn reach(opts: &Opts) -> Result<RemoteTarget, String> {
             remote_bin: remote_bin.unwrap_or_else(|| target.remote_bin.clone()),
             ..target
         },
-        None => target_for(&opts.host, remote_bin.unwrap_or_else(remote::remote_bin))?.0,
+        None => target_for(&opts.host, remote_bin)?.0,
     };
     let mode = if opts.batch {
         MasterMode::Batch
     } else {
-        MasterMode::Shared
+        MasterMode::Terminal
     };
     ensure_master(&target, mode).map_err(|e| e.message().to_string())?;
     Ok(target)

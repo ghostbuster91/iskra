@@ -75,6 +75,11 @@ Shared helpers (paths, shell quoting, the `ensure-server` line) live in `iskra_p
   `ConnectTimeout=10`) and ends by itself a minute after its last channel (`ControlPersist=60`);
   a window that shows other hosts too opens them that way, [ADR-0029](0029-one-window-several-servers.md).
   There, a lost host is retried and the window stays.)*
+  *(Amended 2026-12-27: every master has `ControlPersist=60` and no process closes one except with
+  `--close`. A window, a shell or an upload may be using a master another one opened, and
+  `ssh -O exit` cuts them all off. `iskra remote` holds one connection to the forward while its window
+  or command runs, and `--detach` leaves a process that holds one until the master ends: a listening
+  forward alone does not keep a master alive.)*
 - **Host-local GUI features stay local:** opening a hinted file path or `file://` URL, desktop
   notifications and the clipboard act on the machine with the window. That is right for the
   clipboard and notifications; opening remote file paths locally is a known limitation.

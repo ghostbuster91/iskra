@@ -563,12 +563,31 @@ fresh
 K 'type:echo through-the-tunnel-$((6*7))' key:enter
 check "typing reaches the remote shell through the tunnel" until_true on_screen through-the-tunnel-42
 shot 09-remote
+# A shell set up while the window's master is there goes on when the window is gone.
+detached="$(ISKRA_SSH="$RUN/bin/ssh-e2e" "$BIN/iskra" remote e2ehost --detach --remote-bin "$RUN/bin/remote-iskra" 2>/dev/null)"
+in_detached_shell() { (eval "$detached"; "$@" >/dev/null 2>&1); }
 swaymsg kill > /dev/null
 remote_status=0
 wait "$REMOTE_PID" || remote_status=$?
 REMOTE_PID=
 check "closing the remote window exits 0" test "$remote_status" -eq 0
-check "iskra remote closes the master it opened" bash -c "! ls '$RUN'/iskra/remote/*.ctl >/dev/null 2>&1"
+check "a --detach shell keeps its connection" in_detached_shell "$BIN/iskra" status
+check "iskra wt is refused there: the repository is on this machine" \
+  bash -c "! (eval '$detached'; '$BIN/iskra' wt list) 2>/dev/null"
+# ssh takes the first value it is given: idle masters end after a second here. The second one
+# is held by the --detach shell.
+printf '#!/bin/sh\nexec %s -o ControlPersist=1 "$@"\n' "$RUN/bin/ssh-e2e" > "$RUN/bin/ssh-hasty"
+chmod +x "$RUN/bin/ssh-hasty"
+hasty() { ISKRA_SSH="$RUN/bin/ssh-hasty" "$BIN/iskra" remote e2ehost --remote-bin "$RUN/bin/remote-iskra" "$@"; }
+ctl_gone() { ! ctl_open; }
+hasty --close
+hasty -- "$BIN/iskra" status > /dev/null
+check "a master nobody uses ends by itself" until_true ctl_gone
+detached="$(hasty --detach 2>/dev/null)"
+sleep 3
+check "one a --detach shell uses does not" in_detached_shell "$BIN/iskra" status
+hasty --close
+check "until it is closed" until_true ctl_gone
 
 log "several hosts"
 # The other host's iskra talks to a daemon of its own, which `iskra ensure-server` starts there.
