@@ -38,6 +38,7 @@ use std::hash::{Hash, Hasher};
 use std::marker::PhantomData;
 use std::ops::Deref;
 use std::ptr::{self, NonNull};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use osc7501::{Cut, CutAt};
 
@@ -780,8 +781,14 @@ pub struct Frame {
     /// Per-row fast-skip decoration bitmask (`ROW_DECOR_BG` / `ROW_DECOR_LINE`), allowing the
     /// renderer to skip rows with no decorations and skip line-decor checks on bg-only rows.
     pub row_decor_flags: Vec<u8>,
-    /// Monotonic counter bumped whenever the frame changes (enables per-pane instance caching).
+    /// A new number whenever the frame changes, which no other frame has had: what is cached for
+    /// one frame is never taken for another's.
     pub generation: u64,
+}
+
+fn next_generation() -> u64 {
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    LAST.fetch_add(1, Ordering::Relaxed) + 1
 }
 
 /// How many cells the terminal gives `c`: 0, 1 or 2.
@@ -857,8 +864,13 @@ impl Frame {
             cells,
             row_hashes: vec![blank_hash; rows as usize],
             row_decor_flags: vec![0; rows as usize],
-            generation: 0,
+            generation: next_generation(),
         }
+    }
+
+    /// The frame's content changed: see [`Self::generation`].
+    pub fn mark_changed(&mut self) {
+        self.generation = next_generation();
     }
 
     pub fn cell(&self, row: u16, col: u16) -> Option<&Cell> {
@@ -905,7 +917,7 @@ impl Frame {
             self.row_hashes[r] = hash;
             self.row_decor_flags[r] = decor;
         }
-        self.generation = self.generation.wrapping_add(1);
+        self.mark_changed();
     }
 
     /// Copy row `src` over row `dst` (cells plus cached hash/decor metadata, so the copied row
@@ -1024,7 +1036,7 @@ impl Frame {
                 }
             }
         }
-        self.generation = self.generation.wrapping_add(1);
+        self.mark_changed();
     }
 }
 

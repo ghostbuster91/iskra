@@ -1459,6 +1459,25 @@ fn copy_mode_yanks_a_line_from_the_keyboard() {
 }
 
 #[test]
+fn a_pane_shown_again_is_not_taken_for_what_was_drawn_before() {
+    let mut h = Harness::start("a_pane_shown_again_is_not_taken_for_what_was_drawn_before");
+    h.wait_prompt();
+    let pane = h.core().focused_pane.expect("a pane");
+    let drawn = |core: &super::AppCore| core.frames.get(&pane).map(|f| f.generation);
+    let mut seen = Vec::new();
+    for _ in 0..2 {
+        seen.push(drawn(h.core()).expect("its frame"));
+        h.key("ctrl+b");
+        h.key("c");
+        h.wait_until("another tab", |core, _| drawn(core).is_none().then_some(()));
+        h.key("ctrl+b");
+        h.key("1");
+        let shown = h.wait_until("the first tab", |core, _| drawn(core));
+        assert!(!seen.contains(&shown), "{shown} of {seen:?}");
+    }
+}
+
+#[test]
 fn a_reload_watches_the_config_files_anew() {
     let mut h = Harness::start("a_reload_watches_the_config_files_anew");
     // The files are the same, but the directory they are in can be a new one.

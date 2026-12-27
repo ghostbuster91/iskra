@@ -583,5 +583,5 @@ pub fn apply_wire_update(frame: &mut Frame, upd: WireFrameUpdate) {
             }
         }
     }
-    frame.generation = frame.generation.wrapping_add(1);
+    frame.mark_changed();
 }
