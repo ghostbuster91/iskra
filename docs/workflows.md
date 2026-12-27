@@ -1286,8 +1286,7 @@ claude --plugin-dir /path/to/iskra/contrib/claude-plugin
     "Interrupt": [{ "hooks": [{ "type": "command", "command": "AGENT_APP=claude-code /path/to/iskra/contrib/claude-plugin/hooks/agent-status.sh idle" }] }],
     "Stop": [{
       "hooks": [
-        { "type": "command", "command": "AGENT_APP=claude-code /path/to/iskra/contrib/claude-plugin/hooks/agent-status.sh done" },
-        { "type": "command", "command": "/path/to/iskra/contrib/claude-plugin/hooks/agent-turn.sh" }
+        { "type": "command", "command": "/path/to/iskra/contrib/claude-plugin/hooks/agent-turn.sh; AGENT_APP=claude-code /path/to/iskra/contrib/claude-plugin/hooks/agent-status.sh done" }
       ]
     }]
   }

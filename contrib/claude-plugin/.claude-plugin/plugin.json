@@ -81,8 +81,7 @@
     "Stop": [
       {
         "hooks": [
-          { "type": "command", "command": "AGENT_APP=claude-code \"${CLAUDE_PLUGIN_ROOT}/hooks/agent-status.sh\" done" },
-          { "type": "command", "command": "\"${CLAUDE_PLUGIN_ROOT}/hooks/agent-turn.sh\"" }
+          { "type": "command", "command": "\"${CLAUDE_PLUGIN_ROOT}/hooks/agent-turn.sh\"; AGENT_APP=claude-code \"${CLAUDE_PLUGIN_ROOT}/hooks/agent-status.sh\" done" }
         ]
       }
     ]

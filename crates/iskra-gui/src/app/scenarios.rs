@@ -10831,3 +10831,42 @@ fn a_directory_with_control_characters_does_not_reach_the_terminal_raw() {
         assert!(!shown.contains('\x1b'), "{shown:?}");
     }
 }
+
+#[test]
+fn claudes_reply_is_reported_before_it_is_done() {
+    let plugin =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../contrib/claude-plugin");
+    let manifest = std::fs::read(plugin.join(".claude-plugin/plugin.json")).expect("the plugin");
+    let manifest: serde_json::Value = serde_json::from_slice(&manifest).expect("JSON");
+    let home = TestHome::with(&[("log", "")]);
+    let log = home.path().join("log");
+    let iskra = home.path().join("iskra");
+    let slow = "[ \"$1\" != set-turn ] || { cat >/dev/null; sleep 0.3; }";
+    write_script(
+        &iskra,
+        &format!("#!/bin/sh\n{slow}\necho \"$1\" >> '{}'\n", log.display()),
+    );
+
+    // Claude Code starts all hooks of an event at once.
+    let hooks = manifest["hooks"]["Stop"][0]["hooks"]
+        .as_array()
+        .expect("hooks");
+    let started: Vec<_> = hooks
+        .iter()
+        .map(|hook| {
+            std::process::Command::new("sh")
+                .args(["-c", hook["command"].as_str().expect("a command")])
+                .env("CLAUDE_PLUGIN_ROOT", &plugin)
+                .env("ISKRA_BIN", &iskra)
+                .env("ISKRA_PANE", "1")
+                .stdin(std::process::Stdio::null())
+                .spawn()
+                .expect("run the hook")
+        })
+        .collect();
+    for mut hook in started {
+        assert!(hook.wait().expect("the hook").success());
+    }
+    let order = std::fs::read_to_string(&log).expect("the log");
+    assert_eq!(order, "set-turn\nset-status\n");
+}
