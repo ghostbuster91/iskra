@@ -20,10 +20,17 @@ local function run(command)
 	ya.emit("shell", { command, orphan = true })
 end
 
+-- yazi sends the same event several times over, and each publication is a process.
+local published
+
 local function publish()
 	local folder = cx.active.current
 	local hovered = folder.hovered and tostring(folder.hovered.url) or ""
-	run("iskra pane set-state cwd=" .. ya.quote(tostring(folder.cwd)) .. " hovered=" .. ya.quote(hovered))
+	local state = "cwd=" .. ya.quote(tostring(folder.cwd)) .. " hovered=" .. ya.quote(hovered)
+	if state ~= published then
+		published = state
+		run("iskra pane set-state " .. state)
+	end
 end
 
 local function setup()
@@ -32,6 +39,7 @@ local function setup()
 	end
 	ps.sub("cd", publish)
 	ps.sub("hover", publish)
+	ps.sub("tab", publish)
 	run(SERVE)
 end
 
