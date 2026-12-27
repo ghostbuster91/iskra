@@ -18,7 +18,7 @@ use serde_json::{Value, json};
 
 use crate::git::{
     branch_exists, current_branch, git_bytes, git_dir, git_ok, git_output, is_ignored,
-    local_branch, merge_target, record_merge_target, toplevel,
+    local_branch, merge_conflicts, merge_target, record_merge_target, toplevel,
 };
 use crate::{AgentLaunch, env_session, pane_option, rpc, spawn_layout_tab};
 
@@ -1438,6 +1438,56 @@ fn delete_branch(main_root: &Path, branch: &str, target: Option<&str>, force: bo
     }
 }
 
+/// What `iskra wt merge` did to a checkout before merging there, to take back if that fails.
+struct MergeUndo<'a> {
+    dir: &'a Path,
+    /// The branch or the commit it was on before it was switched to the target.
+    was_on: Option<String>,
+    /// The commit of the stash with what was uncommitted.
+    stash: Option<String>,
+}
+
+impl MergeUndo<'_> {
+    /// Put the checkout back; what cannot be is added to `error`.
+    fn undo(self, error: String) -> String {
+        let mut said = vec![error];
+        let mut run = |args: &[&str]| match git_output(self.dir, args) {
+            Ok(_) => true,
+            Err(e) => {
+                said.push(e);
+                false
+            }
+        };
+        // The checkout had no changes when the merge began, so these are the merge's.
+        run(&["reset", "-q", "--merge"]);
+        if let Some(was_on) = &self.was_on {
+            run(&["checkout", "-q", was_on]);
+        }
+        if let Some(stash) = &self.stash {
+            if run(&["stash", "apply", "-q", "--index", stash]) {
+                self.drop_stash(stash);
+            } else {
+                said.push(format!(
+                    "the uncommitted changes of {} are in the stash {stash}",
+                    self.dir.display()
+                ));
+            }
+        }
+        said.join("\n")
+    }
+
+    /// Other worktrees and programs use the same list, so it is found by its commit.
+    fn drop_stash(&self, stash: &str) {
+        let list = git_output(self.dir, &["stash", "list", "--format=%H"]).unwrap_or_default();
+        if let Some(at) = list.lines().position(|commit| commit == stash) {
+            let _ = git_output(
+                self.dir,
+                &["stash", "drop", "-q", &format!("stash@{{{at}}}")],
+            );
+        }
+    }
+}
+
 fn cmd_wt_merge(socket: &Path, cwd: &Path, args: &[String]) -> Result<(), String> {
     let mut target: Option<String> = None;
     let mut strategy_override: Option<MergeStrategy> = None;
@@ -1539,6 +1589,19 @@ fn cmd_wt_merge(socket: &Path, cwd: &Path, args: &[String]) -> Result<(), String
         ));
     }
 
+    // A rebase meets them in the worktree of the branch, where they are resolved.
+    if strategy != MergeStrategy::Rebase {
+        let conflicts = merge_conflicts(&main_root, &target_branch, &branch);
+        if !conflicts.is_empty() {
+            return Err(format!(
+                "merging `{branch}` into `{target_branch}` conflicts in {}. Merge \
+                 `{target_branch}` into `{branch}` in {} and resolve it there first.",
+                conflicts.join(", "),
+                wt.path.display()
+            ));
+        }
+    }
+
     let lost = ignored_files_lost_by_merge(&merge_dir, &target_branch, &branch)?;
     if !lost.is_empty() {
         let shown: Vec<&str> = lost.iter().take(10).map(String::as_str).collect();
@@ -1615,6 +1678,11 @@ fn cmd_wt_merge(socket: &Path, cwd: &Path, args: &[String]) -> Result<(), String
         git_output(&wt.path, &["rebase", &target_branch])?;
     }
 
+    let mut undo = MergeUndo {
+        dir: &merge_dir,
+        was_on: None,
+        stash: None,
+    };
     let mut stashed = 0;
     if checked_out_at.is_some() {
         let dirty = dirty_paths(&merge_dir)?;
@@ -1630,26 +1698,28 @@ fn cmd_wt_merge(socket: &Path, cwd: &Path, args: &[String]) -> Result<(), String
                     &format!("iskra: superseded by {branch}"),
                 ],
             )?;
+            undo.stash = git_output(&merge_dir, &["rev-parse", "refs/stash"]).ok();
             stashed = dirty.len();
         }
-    }
-
-    if checked_out_at.is_none() {
+    } else {
+        let was_on = current_branch(&merge_dir)
+            .map_or_else(|| git_output(&merge_dir, &["rev-parse", "HEAD"]), Ok)?;
         git_output(&merge_dir, &["checkout", &target_branch])?;
+        undo.was_on = Some(was_on);
     }
-    match strategy {
-        MergeStrategy::Rebase => {
-            git_output(&merge_dir, &["merge", "--ff-only", &branch])?;
-        }
-        MergeStrategy::Squash => {
-            git_output(&merge_dir, &["merge", "--squash", &branch])?;
-            git_output(
-                &merge_dir,
-                &["commit", "-m", &format!("Merge branch '{branch}'")],
-            )?;
-        }
-        MergeStrategy::Merge => {
-            git_output(&merge_dir, &["merge", "--no-ff", &branch])?;
+    // The options go against a `merge.ff` in the user's git config.
+    let message = format!("Merge branch '{branch}'");
+    let steps: &[&[&str]] = match strategy {
+        MergeStrategy::Rebase => &[&["merge", "--ff-only", &branch]],
+        MergeStrategy::Squash => &[
+            &["merge", "--squash", "--ff", &branch],
+            &["commit", "-m", &message],
+        ],
+        MergeStrategy::Merge => &[&["merge", "--no-ff", "--no-edit", &branch]],
+    };
+    for args in steps {
+        if let Err(e) = git_output(&merge_dir, args) {
+            return Err(undo.undo(e));
         }
     }
 

@@ -1187,6 +1187,8 @@ if unsure), and runs `iskra wt merge --rebase`, which:
   exactly what was carried (`refs/iskra/carried/<fork>`) or exactly what the fork now has is
   **stashed** (`iskra: superseded by <fork>`, never discarded). Any other uncommitted change there
   belongs to whoever works in that checkout, so the merge refuses and lists the files;
+- with `--squash` or `--merge`, refuses a merge that conflicts and names the files. When git refuses
+  later on (a hook, say), the target checkout gets its branch and its uncommitted changes back;
 - removes the worktree, branch, carried ref and tab (unless `--keep`), which ends the fork's session.
 
 Agent command lines come from adapters. Override a built-in or add an agent in `config.toml`:

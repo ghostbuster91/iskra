@@ -79,6 +79,31 @@ fn run(mut cmd: Command, args: &[&str], input: Option<&[u8]>) -> Result<Vec<u8>,
     ))
 }
 
+/// The files in which merging `branch` into `target` conflicts, without touching a checkout. None
+/// as well when git cannot say: before 2.38 it has no such command.
+pub(crate) fn merge_conflicts(repo: &Path, target: &str, branch: &str) -> Vec<String> {
+    let args = [
+        "merge-tree",
+        "--write-tree",
+        "--name-only",
+        "--no-messages",
+        "-z",
+        target,
+        branch,
+    ];
+    match command(repo, &args).output() {
+        // The first entry is the tree.
+        Ok(out) if out.status.code() == Some(1) => out
+            .stdout
+            .split(|b| *b == 0)
+            .skip(1)
+            .filter(|name| !name.is_empty())
+            .map(|name| String::from_utf8_lossy(name).into_owned())
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
 /// The branch checked out in `cwd`; `None` when `HEAD` is detached.
 pub(crate) fn current_branch(cwd: &Path) -> Option<String> {
     // Not `--short`, which writes `heads/x` when there is a tag `x` as well.

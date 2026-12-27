@@ -9338,6 +9338,31 @@ impl WtRepo {
 }
 
 #[test]
+fn wt_merge_brings_the_commits_over_and_leaves_no_worktree_or_branch() {
+    for strategy in ["--rebase", "--squash", "--merge"] {
+        let repo = WtRepo::new("");
+        // What git makes of `--squash` with it is an error.
+        std::fs::write(repo.at("gitconfig"), "[merge]\n\tff = false\n").expect("write gitconfig");
+        repo.ok("repo", &["add", "feat", "--headless"]);
+        repo.commit(&repo.wt("feat"), "new", "from feat\n");
+        repo.commit("repo", "other", "meanwhile\n");
+        // The same file, not committed, as a fork leaves it in the checkout it came from.
+        std::fs::write(repo.at("repo/new"), "from feat\n").expect("write new");
+        let out = repo.ok("repo", &["merge", "feat", strategy]);
+        assert!(out.contains("stashed 1 superseded"), "{out}");
+        assert_eq!(repo.read("repo/new").as_deref(), Some("from feat\n"));
+        assert_eq!(repo.read("repo/other").as_deref(), Some("meanwhile\n"));
+        assert_eq!(
+            repo.git("repo", &["status", "--porcelain"]),
+            "",
+            "{strategy}"
+        );
+        assert_eq!(repo.branches("repo"), ["main"], "{strategy}: {out}");
+        assert!(!repo.at(&repo.wt("feat")).exists());
+    }
+}
+
+#[test]
 fn wt_merge_into_the_branch_of_another_worktree_deletes_the_merged_one() {
     let repo = WtRepo::new("");
     repo.ok("repo", &["add", "dev", "--headless"]);
@@ -9365,6 +9390,53 @@ fn wt_merge_into_the_branch_of_another_worktree_deletes_the_merged_one() {
     let out = repo.ok("repo", &["remove", "lone", "--force"]);
     assert!(!out.contains("kept"), "{out}");
     assert_eq!(repo.branches("repo"), ["dev", "main"]);
+}
+
+#[test]
+fn a_wt_merge_that_fails_leaves_the_target_as_it_was() {
+    let repo = WtRepo::new("");
+    repo.ok("repo", &["add", "feat", "--headless"]);
+    let feat = repo.wt("feat");
+    repo.commit(&feat, "file", "feat's\n");
+    repo.commit(&feat, "new", "from feat\n");
+    repo.commit("repo", "file", "main's\n");
+    std::fs::write(repo.at("repo/new"), "from feat\n").expect("write new");
+    let state = || {
+        let status = repo.git("repo", &["status", "--porcelain", "--branch"]);
+        let stashes = repo.git("repo", &["stash", "list"]);
+        let texts = ["file", "new"].map(|f| repo.read(&format!("repo/{f}")));
+        (
+            repo.git("repo", &["rev-parse", "HEAD"]),
+            status,
+            stashes,
+            texts,
+        )
+    };
+    let before = state();
+    for strategy in ["--squash", "--merge"] {
+        let (ok, out) = repo.run("repo", &["merge", "feat", strategy]);
+        assert!(!ok && out.contains("conflicts in file"), "{out}");
+        assert_eq!(state(), before, "{strategy}");
+    }
+
+    // Refused by git later on: a hook of the repository.
+    repo.git(&feat, &["merge", "-q", "-s", "ours", "main"]);
+    let hook = repo.at("repo/.git/hooks/commit-msg");
+    std::fs::create_dir_all(hook.parent().expect("a parent")).expect("create hooks");
+    write_script(&hook, "#!/bin/sh\necho no such commits >&2\nexit 1\n");
+    for strategy in ["--squash", "--merge"] {
+        let (ok, out) = repo.run("repo", &["merge", "feat", strategy]);
+        assert!(!ok && out.contains("no such commits"), "{out}");
+        assert_eq!(state(), before, "{strategy}");
+    }
+
+    // The same with the target checked out nowhere: the main checkout goes back to its branch.
+    std::fs::remove_file(repo.at("repo/new")).expect("remove new");
+    repo.git("repo", &["checkout", "-q", "-b", "elsewhere"]);
+    let before = state();
+    let (ok, out) = repo.run("repo", &["merge", "feat", "--squash", "--into", "main"]);
+    assert!(!ok && out.contains("no such commits"), "{out}");
+    assert_eq!(state(), before);
 }
 
 #[test]
