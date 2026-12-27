@@ -1,8 +1,10 @@
-//! Zero-dependency TOML 1.0 configuration parser for `iskra`.
+//! Zero-dependency configuration parser for `iskra`, for a subset of TOML 1.0.
 //!
 //! Supports tables (`[section]`, `[a.b]`), arrays of tables (`[[open.rules]]`), quoted and bare
-//! keys, basic and literal strings, booleans, integers, floats, multiline arrays, inline tables,
-//! and `#` comments with 1-based line diagnostics.
+//! keys, basic and literal strings, also over several lines (`"""` and `'''`), booleans, integers,
+//! floats, multiline arrays, inline tables, and `#` comments with 1-based line diagnostics. A key
+//! or table defined twice is an error. Dates, octal and binary integers, `inf` and `nan` are not
+//! supported.
 
 use std::fmt;
 
@@ -28,6 +30,99 @@ pub fn parse(input: &str) -> Result<Table, ParseError> {
 }
 
 const MAX_NESTING_DEPTH: usize = 128;
+
+/// How a table came to be, which says what may still be added to it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Defined {
+    /// `[a.b]`: its keys follow the header, and nowhere else.
+    Header,
+    /// `b.c = 1` makes `b`: more dotted keys of the same table may follow.
+    Dotted,
+    /// `b = { .. }` or `b = [ .. ]`: complete as it is.
+    Value,
+}
+
+/// The tables and arrays of a document so far, by path.
+#[derive(Default)]
+struct Definitions(Vec<(Vec<String>, Defined)>);
+
+impl Definitions {
+    fn get(&self, path: &[String]) -> Option<Defined> {
+        self.0.iter().find(|(p, _)| p == path).map(|&(_, how)| how)
+    }
+
+    fn check_not_inside_value(&self, path: &[String], line: usize) -> Result<(), ParseError> {
+        for len in 1..path.len() {
+            if self.get(&path[..len]) == Some(Defined::Value) {
+                return Err(ParseError {
+                    line,
+                    message: format!(
+                        "cannot add to `{}`, a complete value",
+                        path[..len].join(".")
+                    ),
+                });
+            }
+        }
+        Ok(())
+    }
+
+    fn header(&mut self, path: &[String], line: usize) -> Result<(), ParseError> {
+        self.check_not_inside_value(path, line)?;
+        match self.get(path) {
+            Some(Defined::Header | Defined::Dotted) => Err(ParseError {
+                line,
+                message: format!("duplicate table `{}`", path.join(".")),
+            }),
+            // Not a table to begin with, or one that is complete: the caller says so.
+            Some(Defined::Value) => Err(ParseError {
+                line,
+                message: format!("`{}` is already defined", path.join(".")),
+            }),
+            None => {
+                self.0.push((path.to_vec(), Defined::Header));
+                Ok(())
+            }
+        }
+    }
+
+    /// `[[path]]` starts a new table: what the one before it held may be defined again.
+    fn array_table(&mut self, path: &[String], line: usize) -> Result<(), ParseError> {
+        self.check_not_inside_value(path, line)?;
+        self.0
+            .retain(|(p, _)| p.len() <= path.len() || !p.starts_with(path));
+        Ok(())
+    }
+
+    /// `path = value`, below the header `table`.
+    fn key(
+        &mut self,
+        table: &[String],
+        path: &[String],
+        value: &Value,
+        line: usize,
+    ) -> Result<(), ParseError> {
+        self.check_not_inside_value(path, line)?;
+        for len in table.len() + 1..path.len() {
+            match self.get(&path[..len]) {
+                Some(Defined::Header) => {
+                    return Err(ParseError {
+                        line,
+                        message: format!(
+                            "`{}` is already defined by its own header",
+                            path[..len].join(".")
+                        ),
+                    });
+                }
+                Some(_) => {}
+                None => self.0.push((path[..len].to_vec(), Defined::Dotted)),
+            }
+        }
+        if matches!(value, Value::Table(_) | Value::Array(_)) {
+            self.0.push((path.to_vec(), Defined::Value));
+        }
+        Ok(())
+    }
+}
 
 struct Parser<'a> {
     src: &'a str,
@@ -129,6 +224,7 @@ impl<'a> Parser<'a> {
         let mut current_path: Vec<String> = Vec::new();
         // Paths opened by `[[...]]`: only these may be appended to by another `[[...]]`.
         let mut array_tables: Vec<Vec<String>> = Vec::new();
+        let mut defined = Definitions::default();
 
         loop {
             self.skip_ws_and_comments();
@@ -146,7 +242,9 @@ impl<'a> Parser<'a> {
                 }
                 let stmt_line = self.line;
                 self.skip_rest_of_line()?;
+                defined.array_table(&path, stmt_line)?;
                 push_array_table(&mut root, &path, &array_tables, stmt_line)?;
+                array_tables.retain(|p| p.len() <= path.len() || !p.starts_with(&path));
                 if !array_tables.contains(&path) {
                     array_tables.push(path.clone());
                 }
@@ -161,6 +259,7 @@ impl<'a> Parser<'a> {
                 let stmt_line = self.line;
                 self.skip_rest_of_line()?;
                 ensure_table_path(&mut root, &path, &array_tables, stmt_line)?;
+                defined.header(&path, stmt_line)?;
                 current_path = path;
             } else {
                 let key_path = self.parse_key_path()?;
@@ -175,6 +274,7 @@ impl<'a> Parser<'a> {
 
                 let mut full_path = current_path.clone();
                 full_path.extend(key_path);
+                defined.key(&current_path, &full_path, &val, stmt_line)?;
                 insert_path(&mut root, &full_path, val, &array_tables, stmt_line)?;
             }
         }
@@ -202,6 +302,9 @@ impl<'a> Parser<'a> {
 
     fn parse_key_segment(&mut self) -> Result<String, ParseError> {
         match self.peek() {
+            Some(b'"' | b'\'') if self.at_multiline_quotes() => {
+                Err(self.err("a multi-line string cannot be a key"))
+            }
             Some(b'"') => self.parse_basic_string(),
             Some(b'\'') => self.parse_literal_string(),
             Some(_) => {
@@ -224,6 +327,9 @@ impl<'a> Parser<'a> {
 
     fn parse_value(&mut self) -> Result<Value, ParseError> {
         match self.peek() {
+            Some(quote @ (b'"' | b'\'')) if self.at_multiline_quotes() => {
+                Ok(Value::String(self.parse_multiline_string(quote)?))
+            }
             Some(b'"') => Ok(Value::String(self.parse_basic_string()?)),
             Some(b'\'') => Ok(Value::String(self.parse_literal_string()?)),
             Some(b'[') => self.parse_array(),
@@ -271,35 +377,111 @@ impl<'a> Parser<'a> {
                 }
                 b'\\' => {
                     self.bump();
-                    match self.bump() {
-                        Some(b'"') => out.push('"'),
-                        Some(b'\\') => out.push('\\'),
-                        Some(b'n') => out.push('\n'),
-                        Some(b'r') => out.push('\r'),
-                        Some(b't') => out.push('\t'),
-                        Some(b'b') => out.push('\u{0008}'),
-                        Some(b'f') => out.push('\u{000C}'),
-                        Some(b'u') => out.push(self.parse_unicode_escape(4)?),
-                        Some(b'U') => out.push(self.parse_unicode_escape(8)?),
-                        Some(other) => {
-                            return Err(
-                                self.err(format!("invalid escape sequence `\\{}`", other as char))
-                            );
-                        }
-                        None => return Err(self.err("unterminated escape sequence")),
-                    }
+                    out.push(self.parse_escape()?);
                 }
-                _ => {
-                    let ch = self.src[self.pos..]
-                        .chars()
-                        .next()
-                        .ok_or_else(|| self.err("invalid UTF-8 in string"))?;
-                    self.pos += ch.len_utf8();
-                    out.push(ch);
-                }
+                _ => out.push(self.parse_char()?),
             }
         }
         Err(self.err("unterminated string literal"))
+    }
+
+    fn parse_char(&mut self) -> Result<char, ParseError> {
+        let ch = self.src[self.pos..]
+            .chars()
+            .next()
+            .ok_or_else(|| self.err("invalid UTF-8 in string"))?;
+        self.pos += ch.len_utf8();
+        Ok(ch)
+    }
+
+    /// What follows a backslash in a basic string.
+    fn parse_escape(&mut self) -> Result<char, ParseError> {
+        match self.bump() {
+            Some(b'"') => Ok('"'),
+            Some(b'\\') => Ok('\\'),
+            Some(b'n') => Ok('\n'),
+            Some(b'r') => Ok('\r'),
+            Some(b't') => Ok('\t'),
+            Some(b'b') => Ok('\u{0008}'),
+            Some(b'f') => Ok('\u{000C}'),
+            Some(b'u') => self.parse_unicode_escape(4),
+            Some(b'U') => self.parse_unicode_escape(8),
+            Some(other) => Err(self.err(format!("invalid escape sequence `\\{}`", other as char))),
+            None => Err(self.err("unterminated escape sequence")),
+        }
+    }
+
+    fn at_multiline_quotes(&self) -> bool {
+        let rest = &self.bytes[self.pos..];
+        rest.starts_with(b"\"\"\"") || rest.starts_with(b"'''")
+    }
+
+    /// A string in `"""`, with escapes, or in `'''`, taken as it is. Line breaks stay in it, but
+    /// for one right after the opening quotes.
+    fn parse_multiline_string(&mut self, quote: u8) -> Result<String, ParseError> {
+        let opened = self.err("unterminated multi-line string");
+        self.pos += 3;
+        self.skip_newline();
+        let mut out = String::new();
+        while let Some(b) = self.peek() {
+            if b == quote {
+                let run = self.bytes[self.pos..]
+                    .iter()
+                    .take_while(|&&b| b == quote)
+                    .count();
+                self.pos += run;
+                // Up to two quotes may stand anywhere, also right before the closing three.
+                let (kept, closes) = if run < 3 {
+                    (run, false)
+                } else {
+                    (run - 3, true)
+                };
+                if kept > 2 {
+                    return Err(self.err("too many quotes at the end of a multi-line string"));
+                }
+                out.extend(std::iter::repeat_n(char::from(quote), kept));
+                if closes {
+                    return Ok(out);
+                }
+            } else if b == b'\\' && quote == b'"' {
+                self.bump();
+                if !self.skip_line_continuation() {
+                    out.push(self.parse_escape()?);
+                }
+            } else if b == b'\n' {
+                self.bump();
+                out.push('\n');
+            } else {
+                out.push(self.parse_char()?);
+            }
+        }
+        Err(opened)
+    }
+
+    fn skip_newline(&mut self) -> bool {
+        let rest = &self.bytes[self.pos..];
+        if rest.starts_with(b"\r\n") {
+            self.bump();
+        } else if !rest.starts_with(b"\n") {
+            return false;
+        }
+        self.bump();
+        true
+    }
+
+    /// After a backslash that ends its line: skip to the next text, over line breaks and
+    /// indentation. `false`, with nothing skipped, for any other backslash.
+    fn skip_line_continuation(&mut self) -> bool {
+        let start = self.pos;
+        self.skip_inline_ws();
+        if !self.skip_newline() {
+            self.pos = start;
+            return false;
+        }
+        while matches!(self.peek(), Some(b' ' | b'\t' | b'\r' | b'\n')) {
+            self.bump();
+        }
+        true
     }
 
     fn parse_unicode_escape(&mut self, digits: usize) -> Result<char, ParseError> {
@@ -561,6 +743,12 @@ fn insert_path(
             message: format!("cannot redefine `{last}` between table and value"),
         });
     }
+    if cur.contains_key(last) {
+        return Err(ParseError {
+            line,
+            message: format!("duplicate key `{}`", path.join(".")),
+        });
+    }
     cur.insert(last.clone(), val);
     Ok(())
 }
@@ -661,6 +849,82 @@ in = "popup"
             rules[0].as_table().unwrap()["rpc"].as_table().unwrap()["method"].as_str(),
             Some("open")
         );
+    }
+
+    #[test]
+    fn a_key_or_table_defined_twice_is_an_error_on_its_line() {
+        for (doc, line, message) in [
+            ("a = 1\na = 2\n", 2, "duplicate key `a`"),
+            (
+                "[font]\nsize = 1\n\nsize = 2\n",
+                4,
+                "duplicate key `font.size`",
+            ),
+            ("a.b = 1\na.b = 2\n", 2, "duplicate key `a.b`"),
+            ("t = { x = 1, x = 2 }\n", 1, "duplicate key `x`"),
+            (
+                "[font]\nsize = 1\n[theme]\n[font]\n",
+                4,
+                "duplicate table `font`",
+            ),
+            ("[a]\nb.c = 1\n[a.b]\n", 3, "duplicate table `a.b`"),
+            ("[a.b]\nx = 1\n[a]\nb.y = 2\n", 4, "its own header"),
+            ("t = { x = 1 }\n[t.y]\n", 2, "complete value"),
+            ("t = { x = 1 }\nt.y = 2\n", 2, "complete value"),
+            ("t = [{ x = 1 }]\n[t.y]\n", 2, "complete value"),
+        ] {
+            let err = parse(doc).expect_err(doc);
+            assert_eq!(err.line, line, "{doc}: {err}");
+            assert!(err.message.contains(message), "{doc}: {err}");
+        }
+        for doc in [
+            // A table named only on the way to another one is still to be defined.
+            "[a.b]\nx = 1\n[a]\ny = 2\n",
+            "[a]\nb.x = 1\nb.y = 2\n[a.b.c]\nz = 3\n",
+            // Each table of an array starts afresh, with what is below it.
+            "[[r]]\nx = 1\ne.f = 1\n[r.s]\ny = 1\n[[r]]\nx = 2\ne.f = 2\n[r.s]\ny = 2\n",
+            "[[r]]\n[[r.s]]\nx = 1\n[[r]]\n[[r.s]]\nx = 2\n",
+        ] {
+            assert!(parse(doc).is_ok(), "{doc}: {:?}", parse(doc));
+        }
+    }
+
+    #[test]
+    fn a_string_can_go_over_several_lines() {
+        let value = |doc: &str| {
+            let tbl = parse(doc).unwrap_or_else(|e| panic!("{doc}: {e}"));
+            // Lines are still counted right after it.
+            let after = parse(&format!("{doc}\n?")).expect_err("a stray `?`");
+            assert_eq!(after.line, doc.matches('\n').count() + 2, "{doc}");
+            tbl["s"].as_str().expect("a string").to_string()
+        };
+        for (doc, expected) in [
+            ("s = \"\"\"\none\n  two\"\"\"", "one\n  two"),
+            ("s = \"\"\"\r\none\"\"\"", "one"),
+            ("s = \"\"\"\"\"\"", ""),
+            ("s = \"\"\"a \\\n\n   b\\tc\\u0021\"\"\"", "a b\tc!"),
+            ("s = \"\"\"say \"\"hi\"\"\"\"\"", "say \"\"hi\"\""),
+            ("s = \"\"\"żółć\"\"\"", "żółć"),
+            ("s = '''\nC:\\dir\\\nit's'''", "C:\\dir\\\nit's"),
+            ("s = '''a''''", "a'"),
+        ] {
+            assert_eq!(value(doc), expected, "{doc}");
+        }
+        for (doc, line, message) in [
+            (
+                "x = 1\ns = \"\"\"one\ntwo\n",
+                2,
+                "unterminated multi-line string",
+            ),
+            ("s = '''one\n", 1, "unterminated multi-line string"),
+            ("s = \"\"\"a\"\"\"\"\"\"", 1, "too many quotes"),
+            ("s = \"\"\"\n\\q\"\"\"", 2, "invalid escape"),
+            ("\"\"\"s\"\"\" = 1", 1, "cannot be a key"),
+        ] {
+            let err = parse(doc).expect_err(doc);
+            assert_eq!(err.line, line, "{doc}: {err}");
+            assert!(err.message.contains(message), "{doc}: {err}");
+        }
     }
 
     #[test]
