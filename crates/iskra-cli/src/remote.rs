@@ -97,7 +97,6 @@ pub(crate) enum MasterMode {
 fn master_options(mode: MasterMode) -> Vec<&'static str> {
     let mut opts = vec![
         "StreamLocalBindUnlink=yes",
-        "ExitOnForwardFailure=yes",
         "ServerAliveInterval=15",
         "ServerAliveCountMax=3",
     ];
