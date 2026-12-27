@@ -457,16 +457,7 @@ impl AppCore {
             self.pending_switch = None;
         }
         self.agent_seen.retain(|(s, _), _| *s != server);
-        let notices: Vec<PaneId> = self
-            .pane_notice
-            .keys()
-            .filter(|(s, _)| *s == server)
-            .map(|(_, p)| *p)
-            .collect();
-        for pane in notices {
-            self.close_agent_notice(server, pane);
-        }
-        self.pending_notices.retain(|_, n| n.server != server);
+        self.close_agent_notices(|n| n.server == server);
         if self.project_list_pending == Some(server) {
             self.project_list_pending = None;
         }

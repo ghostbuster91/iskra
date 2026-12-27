@@ -1538,6 +1538,61 @@ fn a_reload_watches_the_config_files_anew() {
 }
 
 #[test]
+fn a_question_is_opened_from_its_notification_and_the_notification_goes_with_it() {
+    let mut h = Harness::start(
+        "a_question_is_opened_from_its_notification_and_the_notification_goes_with_it",
+    );
+    h.set_focus(false);
+    let ask = |h: &Harness, question: &str| {
+        h.cli_send(&ClientMsg::AskHuman {
+            pane: None,
+            app: None,
+            title: None,
+            question: question.to_string(),
+            options: Vec::new(),
+            allow_custom: true,
+        })
+    };
+    let notified = |h: &mut Harness, count: usize| {
+        h.wait_until("notifications for the questions", |core, effects| {
+            let tagged =
+                |e: &&PlatformEffect| matches!(e, PlatformEffect::Notify(n) if n.tag.is_some());
+            (effects.iter().filter(tagged).count() == count && core.inbox_badge_count == count)
+                .then_some(())
+        });
+    };
+    let first = ask(&h, "First?");
+    notified(&mut h, 1);
+    let _second = ask(&h, "Second?");
+    notified(&mut h, 2);
+
+    // The program that asked is gone, and its question.
+    drop(first);
+    h.wait_until("the first notification to be withdrawn", |_, effects| {
+        effects
+            .contains(&PlatformEffect::CloseNotification(1))
+            .then_some(())
+    });
+    assert!(!h.effects().contains(&PlatformEffect::CloseNotification(2)));
+
+    let _third = ask(&h, "Third?");
+    h.wait_until("the third question", |core, _| {
+        (core.inbox_badge_count == 2 && core.agent_notices.len() == 2).then_some(())
+    });
+    h.notification_action(3, "default");
+    assert!(
+        h.effects()
+            .iter()
+            .any(|e| matches!(e, PlatformEffect::Window(WindowOp::Raise { .. })))
+    );
+    let selected = h.core().inbox.as_ref().and_then(|i| i.selected_item());
+    assert!(
+        matches!(selected, Some(InboxItem::Question(q)) if q.question == "Third?"),
+        "{selected:?}"
+    );
+}
+
+#[test]
 fn the_inbox_shows_the_screen_of_a_waiting_agent_as_it_changes() {
     let mut h = Harness::start("the_inbox_shows_the_screen_of_a_waiting_agent_as_it_changes");
     let agent = h.core().focused_pane.expect("a pane");

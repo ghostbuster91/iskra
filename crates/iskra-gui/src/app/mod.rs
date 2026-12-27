@@ -23,12 +23,13 @@ use iskra_lua::{
     MAX_WAITING_ACTIONS, PaneInfo, Resume, Step, TaskId, ThemeScope, WindowCommand,
 };
 use iskra_proto::{
-    AttentionItem, ClientMsg, Direction, LayoutSnapshot, PROTOCOL_VERSION, PaneId, RequestId,
-    ServerMsg, SessionOverview, SplitAxis, TabId, TabOverview, WireAgentState, WireAgentStatus,
-    WireBlockSource, WireBlockedKind, WireCommandTime, WireEvent, WireEventKind, WireHostOp,
-    WireImageEncoding, WireJumpStop, WireKeyAction, WireKeyEvent, WireMailKind, WireMouseAction,
-    WireMouseButton, WireMouseEvent, WireNote, WirePassthrough, WirePlacement, WireProgressState,
-    WireReply, WireRequest, WireScrollbar, WireTurnMeta, WireUiPromptResult, WireViewport,
+    AttentionItem, ClientMsg, Direction, LayoutSnapshot, PROTOCOL_VERSION, PaneId, QuestionId,
+    RequestId, ServerMsg, SessionOverview, SplitAxis, TabId, TabOverview, WireAgentState,
+    WireAgentStatus, WireBlockSource, WireBlockedKind, WireCommandTime, WireEvent, WireEventKind,
+    WireHostOp, WireImageEncoding, WireJumpStop, WireKeyAction, WireKeyEvent, WireMailKind,
+    WireMouseAction, WireMouseButton, WireMouseEvent, WireNote, WirePassthrough, WirePlacement,
+    WireProgressState, WireReply, WireRequest, WireScrollbar, WireTurnMeta, WireUiPromptResult,
+    WireViewport,
 };
 use iskra_vt::{CELL_FLAG_HAS_EXPLICIT_BG, CursorStyle, Frame, Key, Rgb};
 
@@ -48,7 +49,7 @@ use crate::flash::{self, FlashMode, FlashTarget, FlashView, HintAction, HintKind
 use crate::focus_history::FocusHistory;
 use crate::history_search::{HistoryCommand, Question, SearchFrom};
 use crate::images::ImageAssembler;
-use crate::inbox::{InboxCommand, InboxEntry, InboxHitbox, InboxItem, InboxState};
+use crate::inbox::{InboxCommand, InboxEntry, InboxHitbox, InboxItem, InboxKey, InboxState};
 use crate::input::{InputMods, KeyInput, PointerButton, PointerInput, PointerKind, ScrollSteps};
 use crate::keys::{
     KeyDispatcher, KeyDisposition, LocalAction, WithSidebarFocus, config_action_to_local,
@@ -339,11 +340,20 @@ const SIDEBAR_RESIZE_STEP_COLS: i16 = 2;
 #[derive(Debug, Clone)]
 pub struct AgentNotice {
     pub server: ServerId,
-    pub pane: PaneId,
-    pub session_name: String,
-    pub state: WireAgentState,
-    pub since_ms: u64,
-    pub approve_key: Option<ApprovalKey>,
+    pub about: NoticeAbout,
+}
+
+#[derive(Debug, Clone)]
+pub enum NoticeAbout {
+    /// The state `pane`'s agent has been in since `since_ms`.
+    State {
+        pane: PaneId,
+        session_name: String,
+        since_ms: u64,
+        approve_key: Option<ApprovalKey>,
+    },
+    /// A question in the Inbox (`iskra ask-human`).
+    Question(QuestionId),
 }
 
 /// Notifications only fire for state changes this recent, so the first status event after
@@ -648,7 +658,6 @@ pub struct AppCore {
     pub agent_seen: HashMap<(ServerId, PaneId), (WireAgentState, u64)>,
     /// Shown agent notifications by notification id, and the one per pane of each server.
     pub agent_notices: HashMap<u32, AgentNotice>,
-    pub pane_notice: HashMap<(ServerId, PaneId), u32>,
     /// Notifications sent but not yet assigned an id, by local tag.
     pub pending_notices: HashMap<u64, AgentNotice>,
     pub next_notice_tag: u64,
@@ -943,7 +952,6 @@ impl AppCore {
             resync_requested: false,
             agent_seen: HashMap::new(),
             agent_notices: HashMap::new(),
-            pane_notice: HashMap::new(),
             pending_notices: HashMap::new(),
             next_notice_tag: 1,
             activation_tokens: HashMap::new(),
@@ -2293,10 +2301,13 @@ impl AppCore {
                 }
             }
             WireEventKind::HumanQuestionAdded {
-                title, question, ..
+                id,
+                title,
+                question,
+                ..
             } => {
                 self.refresh_inbox_on(from);
-                if !self.focused && self.config.notifications.agents {
+                if self.notifies_about_agents() {
                     let summary = title
                         .as_deref()
                         .filter(|t| !t.is_empty())
@@ -2306,17 +2317,28 @@ impl AppCore {
                         Some(host) => format!("{question}\non {host}"),
                         None => question.clone(),
                     };
-                    self.effects.push(PlatformEffect::Notify(Notification {
-                        summary,
-                        body,
-                        actions: vec![("default".to_string(), "Show".to_string())],
-                        urgency: Urgency::Critical,
-                        tag: None,
-                    }));
+                    self.notify_about_agent(
+                        Notification {
+                            summary,
+                            body,
+                            actions: vec![("default".to_string(), "Show".to_string())],
+                            urgency: Urgency::Critical,
+                            tag: None,
+                        },
+                        AgentNotice {
+                            server: from,
+                            about: NoticeAbout::Question(*id),
+                        },
+                    );
                 }
             }
-            WireEventKind::HumanQuestionResolved { .. }
-            | WireEventKind::MailSent { .. }
+            WireEventKind::HumanQuestionResolved { id, .. } => {
+                self.close_agent_notices(|n| {
+                    n.server == from && matches!(&n.about, NoticeAbout::Question(q) if q == id)
+                });
+                self.refresh_inbox_on(from);
+            }
+            WireEventKind::MailSent { .. }
             | WireEventKind::MailDelivered { .. }
             | WireEventKind::MailUpdated { .. } => {
                 self.refresh_inbox_on(from);
@@ -2385,14 +2407,37 @@ impl AppCore {
         }
     }
 
-    pub fn close_agent_notice(&mut self, server: ServerId, pane: PaneId) {
-        if let Some(id) = self.pane_notice.remove(&(server, pane)) {
-            self.agent_notices.remove(&id);
+    fn close_agent_notice(&mut self, server: ServerId, pane: PaneId) {
+        self.close_agent_notices(|n| {
+            n.server == server && matches!(n.about, NoticeAbout::State { pane: p, .. } if p == pane)
+        });
+    }
+
+    /// Withdraw the notifications for which `gone` holds, also those the notification service has
+    /// not answered for yet.
+    fn close_agent_notices(&mut self, gone: impl Fn(&AgentNotice) -> bool) {
+        for (id, _) in self.agent_notices.extract_if(|_, n| gone(n)) {
             self.activation_tokens.remove(&id);
             self.effects.push(PlatformEffect::CloseNotification(id));
         }
-        self.pending_notices
-            .retain(|_, n| !(n.server == server && n.pane == pane));
+        self.pending_notices.retain(|_, n| !gone(n));
+    }
+
+    /// Whether this window is to raise desktop notifications about agents now.
+    fn notifies_about_agents(&self) -> bool {
+        !self.focused && self.config.notifications.agents
+    }
+
+    /// Show `notification` and remember what it is about, for when it is clicked or stale.
+    fn notify_about_agent(&mut self, notification: Notification, notice: AgentNotice) {
+        let tag = self.next_notice_tag;
+        self.next_notice_tag += 1;
+        // If the notifier can't take it, a `NotifierEvent::Failed` retires the pending notice.
+        self.effects.push(PlatformEffect::Notify(Notification {
+            tag: Some(tag),
+            ..notification
+        }));
+        self.pending_notices.insert(tag, notice);
     }
 
     /// Track the effective agent state of each pane of each server; on entering a notifying
@@ -2421,10 +2466,8 @@ impl AppCore {
         let (Some(st), Some((state, since_ms))) = (effective, now) else {
             return;
         };
-        let cfg = &self.config.notifications;
-        if self.focused
-            || !cfg.agents
-            || !cfg.agent_states.contains(&state)
+        if !self.notifies_about_agents()
+            || !self.config.notifications.agent_states.contains(&state)
             || event_ms.saturating_sub(since_ms) > AGENT_NOTIFY_MAX_AGE_MS
         {
             return;
@@ -2442,29 +2485,26 @@ impl AppCore {
         if approve_key.is_some() {
             actions.push(("approve".to_string(), "Approve".to_string()));
         }
-        let tag = self.next_notice_tag;
-        self.next_notice_tag += 1;
-        // If the notifier can't take it, a `NotifierEvent::Failed` retires the pending notice.
-        self.effects.push(PlatformEffect::Notify(Notification {
-            summary,
-            body,
-            actions,
-            urgency: if state == WireAgentState::Waiting {
-                Urgency::Critical
-            } else {
-                Urgency::Normal
+        self.notify_about_agent(
+            Notification {
+                summary,
+                body,
+                actions,
+                urgency: if state == WireAgentState::Waiting {
+                    Urgency::Critical
+                } else {
+                    Urgency::Normal
+                },
+                tag: None,
             },
-            tag: Some(tag),
-        }));
-        self.pending_notices.insert(
-            tag,
             AgentNotice {
                 server,
-                pane,
-                session_name,
-                state,
-                since_ms,
-                approve_key,
+                about: NoticeAbout::State {
+                    pane,
+                    session_name,
+                    since_ms,
+                    approve_key,
+                },
             },
         );
     }
@@ -2604,15 +2644,6 @@ impl AppCore {
                     self.effects.push(PlatformEffect::CloseNotification(id));
                     return;
                 };
-                let key = (notice.server, notice.pane);
-                if self.agent_seen.get(&key) != Some(&(notice.state, notice.since_ms)) {
-                    self.effects.push(PlatformEffect::CloseNotification(id));
-                    return;
-                }
-                if let Some(old) = self.pane_notice.insert(key, id) {
-                    self.agent_notices.remove(&old);
-                    self.effects.push(PlatformEffect::CloseNotification(old));
-                }
                 self.agent_notices.insert(id, notice);
             }
             NotifierEvent::Failed { tag } => {
@@ -2628,29 +2659,47 @@ impl AppCore {
                 let Some(notice) = self.agent_notices.remove(&id) else {
                     return;
                 };
-                self.pane_notice.remove(&(notice.server, notice.pane));
-                if key == "approve" {
-                    if let Some(app_key) = notice.approve_key {
-                        self.send_to(
-                            notice.server,
-                            &ClientMsg::ReplyToWaiting {
-                                pane: notice.pane,
-                                event: approval_key_event(app_key),
-                                expected_state_since_ms: Some(notice.since_ms),
-                                expected_kind: Some(WireBlockedKind::Permission),
-                            },
-                        );
+                let server = notice.server;
+                match notice.about {
+                    NoticeAbout::State {
+                        pane,
+                        since_ms,
+                        approve_key,
+                        ..
+                    } if key == "approve" => {
+                        if let Some(app_key) = approve_key {
+                            self.send_to(
+                                server,
+                                &ClientMsg::ReplyToWaiting {
+                                    pane,
+                                    event: approval_key_event(app_key),
+                                    expected_state_since_ms: Some(since_ms),
+                                    expected_kind: Some(WireBlockedKind::Permission),
+                                },
+                            );
+                        }
                     }
-                } else {
-                    self.focus_pane_on(notice.server, &notice.session_name, notice.pane);
-                    self.raise_window(token);
+                    NoticeAbout::State {
+                        pane, session_name, ..
+                    } => {
+                        self.focus_pane_on(server, &session_name, pane);
+                        self.raise_window(token);
+                    }
+                    NoticeAbout::Question(question) => {
+                        if self.inbox.is_none() {
+                            self.open_inbox();
+                        }
+                        if let Some(inbox) = self.inbox.as_mut() {
+                            inbox.select(server, InboxKey::Question(question));
+                        }
+                        self.raise_window(token);
+                        self.request_redraw();
+                    }
                 }
             }
             NotifierEvent::Closed { id } => {
                 self.activation_tokens.remove(&id);
-                if let Some(notice) = self.agent_notices.remove(&id) {
-                    self.pane_notice.remove(&(notice.server, notice.pane));
-                }
+                self.agent_notices.remove(&id);
             }
         }
     }

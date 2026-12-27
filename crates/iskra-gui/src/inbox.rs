@@ -406,6 +406,14 @@ impl InboxState {
         }
     }
 
+    /// Select `key` of `server`, if it is there.
+    pub fn select(&mut self, server: ServerId, key: InboxKey) {
+        let at = |e: &InboxEntry| e.server == server && e.item.key() == key;
+        if let Some(idx) = self.items.iter().position(at) {
+            self.select_index(idx);
+        }
+    }
+
     pub fn select_index(&mut self, idx: usize) {
         if self.items.is_empty() {
             self.selected = 0;
