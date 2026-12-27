@@ -396,10 +396,21 @@ fn resolve_target_path(
     }
 
     // Exact match against an already-discovered project name (if no `/` separator).
-    if !trimmed.contains('/')
-        && let Some(found) = discovered.iter().find(|p| p.name == trimmed)
-    {
-        return Ok(PathBuf::from(&found.path));
+    if !trimmed.contains('/') {
+        let named: Vec<&DiscoveredProject> =
+            discovered.iter().filter(|p| p.name == trimmed).collect();
+        match named[..] {
+            [] => {}
+            [found] => return Ok(PathBuf::from(&found.path)),
+            _ => {
+                let paths: Vec<&str> = named.iter().map(|p| p.display_path.as_str()).collect();
+                return Err(format!(
+                    "{} projects are called `{trimmed}`; give the path of one: {}",
+                    named.len(),
+                    paths.join(", ")
+                ));
+            }
+        }
     }
 
     // Otherwise resolve under `default_dir` (or `dirs[0]`). Reject `.` / `..` / root components
@@ -717,6 +728,22 @@ mod tests {
         let (_, projects) = discover_projects(&cfg, &[]);
         let names: Vec<&str> = projects.iter().map(|p| p.name.as_str()).collect();
         assert_eq!(names, vec!["service", "top"]);
+    }
+
+    #[test]
+    fn a_name_that_several_projects_have_names_none_of_them() {
+        let project = |path: &str| DiscoveredProject {
+            name: path.rsplit('/').next().unwrap().to_string(),
+            path: path.to_string(),
+            display_path: path.to_string(),
+            session: None,
+        };
+        let all = ["/a/api", "/b/api", "/b/web"].map(project);
+        let resolve = |spec| resolve_target_path(&ProjectsConfig::default(), spec, &all);
+        assert_eq!(resolve("web").unwrap(), PathBuf::from("/b/web"));
+        assert_eq!(resolve("/b/api").unwrap(), PathBuf::from("/b/api"));
+        let refused = resolve("api").unwrap_err();
+        assert!(refused.contains("/a/api, /b/api"), "{refused}");
     }
 
     #[test]
