@@ -1344,13 +1344,17 @@ fn run_serve(socket: &Path, args: &[String]) {
     let stdin_thread = std::thread::spawn(move || {
         let stdin = std::io::stdin();
         let mut next_req_id = 2u64;
-        for line in stdin.lock().lines() {
-            if done_stdin.load(Ordering::Relaxed) {
-                break;
+        let mut stdin = stdin.lock();
+        let mut line = Vec::new();
+        loop {
+            line.clear();
+            match stdin.read_until(b'\n', &mut line) {
+                Ok(0) | Err(_) => break,
+                Ok(_) if done_stdin.load(Ordering::Relaxed) => break,
+                Ok(_) => {}
             }
-            let Ok(line) = line else {
-                break;
-            };
+            // A file name in another encoding must not end the bridge.
+            let line = String::from_utf8_lossy(&line);
             let trimmed = line.trim();
             if trimmed.is_empty() {
                 continue;
