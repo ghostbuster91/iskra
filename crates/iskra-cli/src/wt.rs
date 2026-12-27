@@ -664,7 +664,11 @@ pub(crate) const WT_USAGE: &str = "Usage: iskra wt <subcommand> [options]\n\n\
 
 pub fn run_wt(socket: &Path, args: &[String]) -> Result<(), crate::agent::CliError> {
     let cwd = std::env::current_dir().map_err(|e| format!("cannot read cwd: {e}"))?;
-    match args.first().map(String::as_str) {
+    let verb = args.first().map(String::as_str);
+    if !matches!(verb, None | Some("-h" | "--help" | "help")) {
+        crate::remote::refuse_in_a_remote_shell("`iskra wt`")?;
+    }
+    match verb {
         Some("add") => cmd_wt_add(socket, &cwd, &args[1..]),
         Some("list") | Some("ls") => Ok(cmd_wt_list(socket, &cwd, &args[1..])?),
         Some("open") => Ok(cmd_wt_open(socket, &cwd, &args[1..])?),

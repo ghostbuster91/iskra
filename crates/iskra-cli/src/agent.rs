@@ -1035,6 +1035,7 @@ pub(crate) fn branch_worktree(
     layout: Option<&str>,
     lineage: Option<&SourceAgent>,
 ) -> Result<BranchedWorktree, CliError> {
+    crate::remote::refuse_in_a_remote_shell("a new worktree")?;
     let src_root = source_root(src_pane, src_cwd, session_cwd)?;
     let base = git_output(&src_root, &["rev-parse", "HEAD"])?;
     let src_branch = current_branch(&src_root);

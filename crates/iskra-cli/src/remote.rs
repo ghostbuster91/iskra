@@ -343,6 +343,18 @@ fn ensure_server(socket: &Path, server_bin: &Path) -> Result<EnsuredServer, Stri
     Ok(ensured)
 }
 
+/// The error for a command that works on this machine's files when this shell's iskra talks to
+/// another one (`iskra remote --detach`, `iskra remote <host> -- …`).
+pub(crate) fn refuse_in_a_remote_shell(what: &str) -> Result<(), String> {
+    match std::env::var(ENV_REMOTE) {
+        Ok(host) if !host.is_empty() => Err(format!(
+            "this shell's iskra talks to {host}, and {what} works on the files of the machine it \
+             runs on; run it on {host}, for example in one of its panes"
+        )),
+        _ => Ok(()),
+    }
+}
+
 struct Opts {
     host: String,
     session: String,

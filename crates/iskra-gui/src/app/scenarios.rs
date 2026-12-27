@@ -8369,7 +8369,7 @@ fn a_new_worktree_is_reported_as_json_whatever_its_hooks_print() {
     git(&["commit", "-q", "--allow-empty", "-m", "first"]);
     let config = "[worktree]\npost_create = [\"echo installing\"]\n";
     std::fs::write(server.config_path(), config).expect("write the config");
-    let add = |branch: &str| {
+    let add = |branch: &str, remote: Option<&str>| {
         let mut cmd = std::process::Command::new(workspace_cli());
         cmd.args(["wt", "add", branch, "--headless", "--json"])
             .current_dir(&repo)
@@ -8378,14 +8378,34 @@ fn a_new_worktree_is_reported_as_json_whatever_its_hooks_print() {
         for var in ["ISKRA_SESSION", "ISKRA_TAB", "ISKRA_PANE", "ISKRA_REMOTE"] {
             cmd.env_remove(var);
         }
+        cmd.envs(remote.map(|host| ("ISKRA_REMOTE", host)));
         cmd.output().expect("run the iskra CLI")
     };
 
-    let out = add("feat");
+    let out = add("feat", None);
     let printed = String::from_utf8_lossy(&out.stdout);
     let json: Result<serde_json::Value, _> = serde_json::from_str(&printed);
     assert!(json.is_ok(), "{printed:?} {out:?}");
     assert!(String::from_utf8_lossy(&out.stderr).contains("installing"));
+
+    // In a shell whose iskra talks to another machine it would be made on the wrong one.
+    let out = add("other", Some("box"));
+    assert!(!out.status.success(), "{out:?}");
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("box"),
+        "{out:?}"
+    );
+    let branches = std::process::Command::new("git")
+        .args([
+            "-C",
+            repo.to_str().expect("a UTF-8 path"),
+            "branch",
+            "--list",
+            "other",
+        ])
+        .output()
+        .expect("run git");
+    assert!(branches.stdout.is_empty(), "{branches:?}");
 }
 
 #[test]

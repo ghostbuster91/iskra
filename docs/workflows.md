@@ -1462,6 +1462,8 @@ iskra remote build-box --close                 # end a --detach connection
   through the master. Send-to-agent pastes stay inline instead of going to a local context file.
   The clipboard and desktop notifications are on your machine. Opening a hinted file path or
   `file://` link opens it locally, which is a known gap.
+  A new worktree (`iskra wt`, `fork --wt`, `handoff --wt`) is made on the machine the command runs
+  on, so a shell whose `iskra` talks to another host refuses these: run them on the host.
 - **Window title:** `iskra [build-box:main]`.
 - **Network:** a dropped connection closes the window; the work continues on the remote. The
   master sends keepalives, so a link that died (a laptop suspend, a network change) ends within a
