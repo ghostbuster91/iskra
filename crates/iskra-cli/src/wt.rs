@@ -542,6 +542,8 @@ fn run_post_create_hooks(wt_root: &Path, cfg: &Config) -> Result<(), String> {
         let status = Command::new("/bin/sh")
             .args(["-c", cmd_str])
             .current_dir(wt_root)
+            // Stdout is for the command's own answer (`--json`).
+            .stdout(std::io::stderr())
             .status()
             .map_err(|e| format!("failed to execute post_create hook `{cmd_str}`: {e}"))?;
         if !status.success() {

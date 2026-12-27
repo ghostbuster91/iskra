@@ -8352,6 +8352,43 @@ fn run_cli_in(
 }
 
 #[test]
+fn a_new_worktree_is_reported_as_json_whatever_its_hooks_print() {
+    let server = TestServer::start();
+    let repo = server.dir().join("repo");
+    let git = |args: &[&str]| {
+        let done = std::process::Command::new("git")
+            .args(["-c", "user.name=t", "-c", "user.email=t@example.org"])
+            .args(["-C", repo.to_str().expect("a UTF-8 path")])
+            .args(args)
+            .output()
+            .expect("run git");
+        assert!(done.status.success(), "{done:?}");
+    };
+    std::fs::create_dir(&repo).expect("create the repository");
+    git(&["init", "-q", "-b", "main"]);
+    git(&["commit", "-q", "--allow-empty", "-m", "first"]);
+    let config = "[worktree]\npost_create = [\"echo installing\"]\n";
+    std::fs::write(server.config_path(), config).expect("write the config");
+    let add = |branch: &str| {
+        let mut cmd = std::process::Command::new(workspace_cli());
+        cmd.args(["wt", "add", branch, "--headless", "--json"])
+            .current_dir(&repo)
+            .env("ISKRA_SOCKET", server.socket())
+            .env("ISKRA_CONFIG", server.config_path());
+        for var in ["ISKRA_SESSION", "ISKRA_TAB", "ISKRA_PANE", "ISKRA_REMOTE"] {
+            cmd.env_remove(var);
+        }
+        cmd.output().expect("run the iskra CLI")
+    };
+
+    let out = add("feat");
+    let printed = String::from_utf8_lossy(&out.stdout);
+    let json: Result<serde_json::Value, _> = serde_json::from_str(&printed);
+    assert!(json.is_ok(), "{printed:?} {out:?}");
+    assert!(String::from_utf8_lossy(&out.stderr).contains("installing"));
+}
+
+#[test]
 fn focused_target_is_the_pane_in_front_of_the_user() {
     let mut h = Harness::start("focused_target_is_the_pane_in_front_of_the_user");
     let server = Rc::clone(h.home_server());
