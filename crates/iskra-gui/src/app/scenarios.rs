@@ -10509,3 +10509,13 @@ fn a_command_does_nothing_when_it_does_not_know_an_argument() {
         "{reply:?}"
     );
 }
+
+#[test]
+fn help_that_was_asked_for_goes_to_stdout() {
+    let out = std::process::Command::new(workspace_cli())
+        .arg("--help")
+        .output()
+        .expect("run the iskra CLI");
+    assert!(out.status.success() && out.stderr.is_empty(), "{out:?}");
+    assert!(String::from_utf8_lossy(&out.stdout).contains("iskra split"));
+}

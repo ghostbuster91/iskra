@@ -585,7 +585,7 @@ fn last_output_payload(
 }
 
 fn usage() {
-    eprintln!("iskra (proto v{PROTOCOL_VERSION})\n\n{USAGE}");
+    println!("iskra (proto v{PROTOCOL_VERSION})\n\n{USAGE}");
 }
 
 /// Top-level usage. `skill::tests` checks every `iskra` command in the agent skill against it.
