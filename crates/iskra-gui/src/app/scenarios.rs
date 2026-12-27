@@ -9251,6 +9251,97 @@ fn several_files_open_in_the_one_neovim_they_start() {
     });
 }
 
+/// A git repository beside `server`'s files, on `main` with one commit of `file`, and what the
+/// tests of `iskra wt` do with it.
+struct WtRepo {
+    server: TestServer,
+    root: std::path::PathBuf,
+}
+
+impl WtRepo {
+    fn new(config: &str) -> Self {
+        let server = TestServer::start();
+        std::fs::write(server.config_path(), config).expect("write the config");
+        let root = server.dir().canonicalize().expect("a real path");
+        let repo = Self { server, root };
+        std::fs::create_dir(repo.at("repo")).expect("create the repository");
+        repo.git("repo", &["init", "-q", "-b", "main"]);
+        repo.commit("repo", "file", "one\n");
+        repo
+    }
+
+    fn at(&self, path: &str) -> std::path::PathBuf {
+        self.root.join(path)
+    }
+
+    /// Where `iskra wt` puts the worktree `handle`.
+    fn wt(&self, handle: &str) -> String {
+        format!("repo__worktrees/{handle}")
+    }
+
+    fn env(&self) -> Vec<(&'static str, String)> {
+        let global = self.at("gitconfig").display().to_string();
+        [
+            ("GIT_CONFIG_GLOBAL", global.as_str()),
+            ("GIT_CONFIG_NOSYSTEM", "1"),
+            ("GIT_AUTHOR_NAME", "t"),
+            ("GIT_AUTHOR_EMAIL", "t@example.org"),
+            ("GIT_COMMITTER_NAME", "t"),
+            ("GIT_COMMITTER_EMAIL", "t@example.org"),
+        ]
+        .map(|(k, v)| (k, v.to_string()))
+        .to_vec()
+    }
+
+    /// What `git` printed in `dir`.
+    fn git(&self, dir: &str, args: &[&str]) -> String {
+        let done = std::process::Command::new("git")
+            .args(args)
+            .current_dir(self.at(dir))
+            .envs(self.env())
+            .output()
+            .expect("run git");
+        assert!(done.status.success(), "{args:?}: {done:?}");
+        String::from_utf8_lossy(&done.stdout).trim_end().to_string()
+    }
+
+    fn commit(&self, dir: &str, file: &str, text: &str) {
+        std::fs::write(self.at(dir).join(file), text).expect("write a file");
+        self.git(dir, &["add", "-A"]);
+        self.git(dir, &["commit", "-qm", &format!("change {file}")]);
+    }
+
+
+
+    /// `iskra wt <args>` in `dir`: whether it succeeded, and what it printed.
+    fn run(&self, dir: &str, args: &[&str]) -> (bool, String) {
+        let args: Vec<&str> = ["wt"].iter().chain(args).copied().collect();
+        let (code, out) = run_cli_in(&self.server, &self.at(dir), &self.env(), &args);
+        (code == Some(0), out)
+    }
+
+    fn ok(&self, dir: &str, args: &[&str]) -> String {
+        let (ok, out) = self.run(dir, args);
+        assert!(ok, "{args:?}: {out}");
+        out
+    }
+}
+
+#[test]
+fn a_link_that_was_carried_or_is_tracked_does_not_stop_the_setup_of_a_worktree() {
+    let repo = WtRepo::new("[worktree]\nsymlink_files = [\"deps\"]\ncopy_files = [\"link\"]\n");
+    std::os::unix::fs::symlink("file", repo.at("repo/link")).expect("make a link");
+    std::fs::create_dir(repo.at("repo/deps")).expect("create deps");
+    std::fs::write(repo.at("repo/deps/data"), "x\n").expect("write data");
+    std::os::unix::fs::symlink("nowhere", repo.at("repo/deps/dangling")).expect("make a link");
+    repo.git("repo", &["add", "-A"]);
+    repo.git("repo", &["commit", "-qm", "a tracked link"]);
+    repo.ok("repo", &["add", "feat", "--headless"]);
+    let wt = repo.at(&repo.wt("feat"));
+    let link = std::fs::read_link(wt.join("link")).expect("still a link");
+    assert_eq!(link, std::path::Path::new("file"));
+}
+
 #[test]
 fn neovim_follow_shim_exposes_structured_state_and_rpc_capabilities() {
     let mut h = Harness::start("neovim_follow_shim_exposes_structured_state_and_rpc_capabilities");

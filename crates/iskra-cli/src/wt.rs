@@ -319,8 +319,8 @@ fn copy_path_recursive(src: &Path, dst: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Verify that no existing component along `wt_root/<clean>` is a symlink and that any existing
-/// ancestor resolves inside `wt_canon`. Prevents a tracked symlink in the worktree from directing
+/// Verify that no existing directory on the way to `wt_root/<clean>` is a symlink and that any
+/// existing one resolves inside `wt_canon`. Prevents a tracked symlink in the worktree from directing
 /// `copy_files`/`symlink_files` outside `wt_root`.
 fn ensure_safe_worktree_dst(
     wt_root: &Path,
@@ -330,7 +330,7 @@ fn ensure_safe_worktree_dst(
     key: &str,
 ) -> Result<(), String> {
     let mut cur = wt_root.to_path_buf();
-    for comp in clean.components() {
+    for comp in clean.parent().into_iter().flat_map(Path::components) {
         let Component::Normal(seg) = comp else {
             return Err(format!("invalid relative path `{rel}` in {key}"));
         };
@@ -376,73 +376,51 @@ fn apply_file_ops(main_root: &Path, wt_root: &Path, cfg: &Config) -> Result<(), 
         .map_err(|e| format!("failed to canonicalize {}: {e}", main_root.display()))?;
     let wt_canon = std::fs::canonicalize(wt_root)
         .map_err(|e| format!("failed to canonicalize {}: {e}", wt_root.display()))?;
-    for rel in &cfg.worktree.copy_files {
-        let clean = validate_relative_subpath(rel, "worktree.copy_files")?;
+    let place = |rel: &str,
+                 key: &str,
+                 verb: &str,
+                 put: &dyn Fn(&Path, &Path) -> std::io::Result<()>| {
+        let clean = validate_relative_subpath(rel, &format!("worktree.{key}"))?;
         let src = main_root.join(&clean);
         let dst = wt_root.join(&clean);
-        ensure_safe_worktree_dst(wt_root, &wt_canon, &clean, rel, "worktree.copy_files")?;
-        if src.symlink_metadata().is_ok() && dst.symlink_metadata().is_err() {
-            match std::fs::canonicalize(&src) {
-                Ok(src_canon) if src_canon.starts_with(&main_canon) => {}
-                Ok(_) => {
-                    return Err(format!(
-                        "refusing to copy `{rel}`: resolves outside repository root"
-                    ));
-                }
-                Err(_) => {
-                    return Err(format!(
-                        "refusing to copy `{rel}`: target cannot be resolved inside repository root"
-                    ));
-                }
-            }
-            if let Some(parent) = dst.parent() {
-                std::fs::create_dir_all(parent)
-                    .map_err(|e| format!("failed to create parent for copy `{rel}`: {e}"))?;
-                let parent_canon = std::fs::canonicalize(parent)
-                    .map_err(|e| format!("failed to canonicalize parent for copy `{rel}`: {e}"))?;
-                if !parent_canon.starts_with(&wt_canon) {
-                    return Err(format!(
-                        "refusing to copy `{rel}`: destination resolves outside worktree root"
-                    ));
-                }
-            }
-            copy_path_recursive(&src, &dst)
-                .map_err(|e| format!("failed to copy `{rel}` into worktree: {e}"))?;
+        ensure_safe_worktree_dst(wt_root, &wt_canon, &clean, rel, &format!("worktree.{key}"))?;
+        // What is there already stays, whatever it is: a tracked file, or a link that was carried.
+        if src.symlink_metadata().is_err() || dst.symlink_metadata().is_ok() {
+            return Ok(None);
         }
+        match std::fs::canonicalize(&src) {
+            Ok(src_canon) if src_canon.starts_with(&main_canon) => {}
+            Ok(_) => {
+                return Err(format!(
+                    "refusing to {verb} `{rel}`: resolves outside repository root"
+                ));
+            }
+            Err(_) => {
+                return Err(format!(
+                    "refusing to {verb} `{rel}`: target cannot be resolved inside repository root"
+                ));
+            }
+        }
+        if let Some(parent) = dst.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("failed to create parent for {verb} `{rel}`: {e}"))?;
+            let parent_canon = std::fs::canonicalize(parent)
+                .map_err(|e| format!("failed to canonicalize parent for {verb} `{rel}`: {e}"))?;
+            if !parent_canon.starts_with(&wt_canon) {
+                return Err(format!(
+                    "refusing to {verb} `{rel}`: destination resolves outside worktree root"
+                ));
+            }
+        }
+        put(&src, &dst).map_err(|e| format!("failed to {verb} `{rel}` into worktree: {e}"))?;
+        Ok(Some(clean))
+    };
+    for rel in &cfg.worktree.copy_files {
+        place(rel, "copy_files", "copy", &copy_path_recursive)?;
     }
     for rel in &cfg.worktree.symlink_files {
-        let clean = validate_relative_subpath(rel, "worktree.symlink_files")?;
-        let src = main_root.join(&clean);
-        let dst = wt_root.join(&clean);
-        ensure_safe_worktree_dst(wt_root, &wt_canon, &clean, rel, "worktree.symlink_files")?;
-        if src.symlink_metadata().is_ok() && dst.symlink_metadata().is_err() {
-            match std::fs::canonicalize(&src) {
-                Ok(src_canon) if src_canon.starts_with(&main_canon) => {}
-                Ok(_) => {
-                    return Err(format!(
-                        "refusing to symlink `{rel}`: resolves outside repository root"
-                    ));
-                }
-                Err(_) => {
-                    return Err(format!(
-                        "refusing to symlink `{rel}`: target cannot be resolved inside repository root"
-                    ));
-                }
-            }
-            if let Some(parent) = dst.parent() {
-                std::fs::create_dir_all(parent)
-                    .map_err(|e| format!("failed to create parent for symlink `{rel}`: {e}"))?;
-                let parent_canon = std::fs::canonicalize(parent).map_err(|e| {
-                    format!("failed to canonicalize parent for symlink `{rel}`: {e}")
-                })?;
-                if !parent_canon.starts_with(&wt_canon) {
-                    return Err(format!(
-                        "refusing to symlink `{rel}`: destination resolves outside worktree root"
-                    ));
-                }
-            }
-            std::os::unix::fs::symlink(&src, &dst)
-                .map_err(|e| format!("failed to symlink `{rel}` into worktree: {e}"))?;
+        let link = |src: &Path, dst: &Path| std::os::unix::fs::symlink(src, dst);
+        if let Some(clean) = place(rel, "symlink_files", "symlink", &link)? {
             exclude_symlink(main_root, wt_root, &clean)?;
         }
     }
