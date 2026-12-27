@@ -5,8 +5,8 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use iskra_proto::{
-    ClientMsg, Direction, PaneId, ServerMsg, TabId, WireAgentState, WireHostOp, WireTurnOp,
-    WireUiPromptKind, WireUiPromptResult,
+    ClientMsg, Direction, PaneId, ServerMsg, SessionOverview, TabId, WireAgentState, WireHostOp,
+    WireTurnOp, WireUiPromptKind, WireUiPromptResult,
 };
 use iskra_server::testing::write_script;
 
@@ -7625,6 +7625,7 @@ iskra.action("later", function(ctx)
   local text = iskra.ui.input({ prompt = "Send" })
   if text then
     ctx.pane:send("echo " .. text .. "\n")
+    iskra.new_tab({ name = "opened-by-lua" })
   end
 end)
 return { remote = { hosts = { "box" } }, keys = { leader_bindings = { y = "lua:later" } } }
@@ -7639,6 +7640,16 @@ return { remote = { hosts = { "box" } }, keys = { leader_bindings = { y = "lua:l
     let box_id = wait_host_up(&mut h, "box");
     let remote = h.host_server("box");
     let work = new_session_on(&remote, "work");
+    // The window's session is not the one a server falls back to.
+    let home = Rc::clone(h.home_server());
+    new_session_on(&home, "mine");
+    let shown = h.core().servers.shown;
+    h.core_mut()
+        .show_session_on(shown, "mine".to_string(), false, None, None);
+    let home_pane = h.wait_until("the other session at home", |core, _| {
+        (core.session_name == "mine" && core.focused_pane != Some(home_pane))
+            .then_some(core.focused_pane?)
+    });
     h.wait_prompt();
     h.key("ctrl+b");
     h.key("y");
@@ -7689,11 +7700,21 @@ return { remote = { hosts = { "box" } }, keys = { leader_bindings = { y = "lua:l
     h.set_focus(true);
     h.type_text("LUA_$((2*3))");
     h.key("enter");
-    let home = Rc::clone(h.home_server());
     h.wait_until("the action's command in the home pane", |_, _| {
         capture_on(&home, home_pane).contains("LUA_6").then_some(())
     });
     assert!(!capture_on(&remote, work).contains("LUA_"));
+    // Its tab is in the session it started in, though the window is in none there now.
+    let with_tab = h.wait_until("the action's tab at home", |_, _| {
+        let mut ctl = home.connect();
+        write_frame_blocking(&mut ctl, &ClientMsg::GetOverview).expect("ask for the overview");
+        let Ok(Some(ServerMsg::OverviewUpdate(sessions))) = read_frame_blocking(&mut ctl) else {
+            return None;
+        };
+        let has_tab = |s: &&SessionOverview| s.tabs.iter().any(|t| t.name == "opened-by-lua");
+        sessions.iter().find(has_tab).map(|s| s.name.clone())
+    });
+    assert_eq!(with_tab, "mine");
 }
 
 /// The daemon's answer to `iskra connect-host` / `disconnect-host` for `host`, asked directly.

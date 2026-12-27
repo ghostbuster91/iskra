@@ -748,6 +748,17 @@ fn server_config_msg(
     })
 }
 
+/// Have a request that names no session act on `session`, not on the one the window is attached to.
+fn use_session(request: &mut WireRequest, session: iskra_proto::SessionId) {
+    if let WireRequest::NewTab { session: unset, .. }
+    | WireRequest::OpenPopup { session: unset, .. }
+    | WireRequest::ClosePopup { session: unset }
+    | WireRequest::SetSessionCwd { session: unset, .. } = request
+    {
+        unset.get_or_insert_with(|| session.0.to_string());
+    }
+}
+
 /// Server event filters the GUI subscribes to on a server: its own baseline (`status.changed`,
 /// `status.stalled`, `pane.exited`, `inbox`, `mail`), plus, on the shown server only, any extra
 /// filters registered by `iskra.on(...)` in `config.lua` (ADR-0029, point 15).
@@ -7539,11 +7550,18 @@ impl AppCore {
                 let server = task_server;
                 self.lua_open(task, server, req);
             }
-            Step::Waiting(HostRequest::Server(request)) => {
+            Step::Waiting(HostRequest::Server(mut request)) => {
                 // A run asks the server that was shown when it started, also after the window
                 // moved on, and ends once that server is lost: every run gets one when it starts,
                 // and it is taken away only then (ADR-0029, point 15).
                 let server = self.lua_task_server.get(&task).copied();
+                // That server knows no session of a window that moved on: the one it had there.
+                if let Some(left) = server
+                    .filter(|&server| server != self.servers.shown)
+                    .and_then(|server| self.servers.get(server)?.last_session_id)
+                {
+                    use_session(&mut request, left);
+                }
                 let id = self.new_request_id(server.unwrap_or(self.servers.shown));
                 let client = server.and_then(|server| self.servers.client_mut(server));
                 let sent = match client {
