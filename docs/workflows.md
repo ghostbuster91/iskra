@@ -373,7 +373,8 @@ iskra mail list --unread --json
 iskra mail read 4
 iskra mail dismiss 4
 
-# Zero-polling event-driven wait (exits 0 on match, 124 on timeout, 7 if pane exits)
+# Zero-polling event-driven wait (exits 0 on match, 124 on timeout, 7 if a pane exits; with
+# several targets and no --any, the ones that did match are still printed)
 iskra wait feat-auth api-tests --any --timeout 1800
 iskra wait feat-auth --status working --timeout 60
 iskra wait feat-auth --stalled --timeout 3600     # done / waiting / error, or stalled (§1.1)

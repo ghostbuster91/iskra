@@ -1876,7 +1876,8 @@ fn main() {
                             println!("pane={}\t{}\t{}", pid.0, st.display_state(), st.message);
                         }
                     }
-                    if !gone.is_empty() && matched.is_empty() {
+                    // Without `--any` the wait was for all of them.
+                    if !gone.is_empty() && (matched.is_empty() || !any) {
                         let ids: Vec<String> = gone.iter().map(|p| p.0.to_string()).collect();
                         fail_code(7, format!("agent_gone: pane(s) exited: {}", ids.join(",")));
                     }
