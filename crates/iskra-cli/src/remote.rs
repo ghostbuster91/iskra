@@ -130,11 +130,46 @@ impl From<String> for TunnelOpenError {
     }
 }
 
+/// How long a window waits for another program that is connecting to the same host.
+const LOCK_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// One program at a time looks for a master and opens it: of two masters ssh keeps the second as a
+/// plain connection that nothing would close. Held until the file is dropped.
+fn lock_host(target: &RemoteTarget, mode: MasterMode) -> Result<std::fs::File, String> {
+    let host = &target.host;
+    let path = target.control.with_extension("lock");
+    let failed = |e: std::io::Error| format!("{}: {e}", path.display());
+    let file = std::fs::File::create(&path).map_err(failed)?;
+    let patience = match mode {
+        MasterMode::Batch => LOCK_TIMEOUT,
+        MasterMode::Terminal => Duration::from_secs(1),
+    };
+    if !wait_until(patience, || file.try_lock().is_ok()) {
+        if mode == MasterMode::Batch {
+            return Err(format!(
+                "another iskra is still connecting to {host}; it may be waiting for a password"
+            ));
+        }
+        eprintln!("waiting for another iskra that is connecting to {host}");
+        file.lock().map_err(failed)?;
+    }
+    Ok(file)
+}
+
 /// Open the master to `target` if none is running.
 pub(crate) fn ensure_master(
     target: &RemoteTarget,
     mode: MasterMode,
 ) -> Result<(), TunnelOpenError> {
+    if master_alive(target) {
+        return Ok(());
+    }
+    let _lock = lock_host(target, mode)?;
+    open_master(target, mode)
+}
+
+/// [`ensure_master`] for a caller that holds the host's lock.
+fn open_master(target: &RemoteTarget, mode: MasterMode) -> Result<(), TunnelOpenError> {
     if master_alive(target) {
         return Ok(());
     }
@@ -279,7 +314,8 @@ impl Tunnel {
         local: PathBuf,
         mode: MasterMode,
     ) -> Result<Self, TunnelOpenError> {
-        ensure_master(&target, mode)?;
+        let _lock = lock_host(&target, mode)?;
+        open_master(&target, mode)?;
         let ensured = ensure_remote_server(&target)?;
         let held = forward(&target, &local, &ensured.socket)?;
         Ok(Self {
@@ -752,6 +788,22 @@ exec sh -c "$*"
         close_master(&fx.target(), &fx.local());
         assert!(!master_alive(&fx.target()));
         assert!(!fx.local().exists());
+    }
+
+    #[test]
+    fn programs_that_connect_at_once_share_one_master() {
+        let fx = Fixture::new("race", PROTOCOL_VERSION);
+        // Logging in takes a while.
+        let slow = FAKE_SSH.replace("  nohup sleep", "  sleep 0.5; nohup sleep");
+        write_script(&fx.dir.join("ssh"), &slow);
+        let opened = std::thread::scope(|s| {
+            let open = || Tunnel::open(fx.target(), fx.local(), MasterMode::Batch).map(drop);
+            [s.spawn(open), s.spawn(open)].map(|t| t.join().unwrap())
+        });
+        close_master(&fx.target(), &fx.local());
+        assert!(opened.iter().all(Result::is_ok), "{opened:?}");
+        let log = std::fs::read_to_string(fx.dir.join("ssh.log")).unwrap();
+        assert_eq!(log.matches("-N -M").count(), 1, "{log}");
     }
 
     #[test]
