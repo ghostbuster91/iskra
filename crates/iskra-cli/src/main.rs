@@ -2931,7 +2931,15 @@ fn main() {
             }
             Some("validate") => {
                 let [path] = Args::after(&args, 2).words();
+                let named = path.is_some();
                 let path = path.map(PathBuf::from).unwrap_or_else(default_config_path);
+                if !path.exists() {
+                    if named {
+                        fail(format!("{} does not exist", path.display()));
+                    }
+                    println!("ok: no {}, so the defaults are used", path.display());
+                    return;
+                }
                 match iskra_lua::load_config_file(&path) {
                     Ok(iskra_lua::LoadedConfig {
                         config: cfg,

@@ -10628,3 +10628,16 @@ fn the_status_of_a_target_that_does_not_exist_is_an_error() {
         assert!(!out.contains("[]"), "{args:?}: {out}");
     }
 }
+
+#[test]
+fn a_config_file_that_does_not_exist_is_not_valid() {
+    let server = TestServer::start();
+    let (code, out) = run_cli(&server, None, &["config", "validate", "/no/config.toml"]);
+    assert_eq!(code, Some(1), "{out}");
+    assert!(out.contains("/no/config.toml does not exist"), "{out}");
+    // The default one may be missing.
+    let env = [("ISKRA_CONFIG", "/no/config.toml".to_string())];
+    let (code, out) = run_cli_in(&server, server.dir(), &env, &["config", "validate"]);
+    assert_eq!(code, Some(0), "{out}");
+    assert!(out.contains("the defaults are used"), "{out}");
+}
