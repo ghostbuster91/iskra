@@ -396,6 +396,10 @@ function startPaneBridge(
   child.on("exit", () => {
     closed = true;
   });
+  // A write to a bridge that is gone fails here, not where it is made.
+  child.stdin?.on("error", () => {
+    closed = true;
+  });
 
   return () => {
     if (closed) {

@@ -509,6 +509,24 @@
               sleep 1
               grep -q '"closing":true' passed-on
 
+              # With one that ends before the person answers.
+              cat > gone <<'EOF'
+              #!${pkgs.runtimeShell}
+              exec <&-
+              sleep 0.5
+              echo '{"op":"replace","path":"/state/branch","value":"later"}' >> live
+              sleep 1
+              printf '\r' > keys
+              sleep 0.5
+              EOF
+              chmod +x gone
+              touch live
+              ISKRA_PANE=1 ISKRA_BIN=./gone ${tui.nodejs}/bin/node \
+                ${tui}/share/iskra/tui-plugin/app.ts show ${./contrib/tui/examples/approve.json} \
+                answered.json --feed live <&9 > /dev/null
+              grep -q '"result":"merge"' answered.json
+              grep -q '"branch":"later"' answered.json
+
               # The progress template draws with no data, and `preview --feed` draws the state a
               # feed leaves. The skill's short reference names every component the helper has.
               examples=${tui}/share/iskra/tui-plugin/examples
