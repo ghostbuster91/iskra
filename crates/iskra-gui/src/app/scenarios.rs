@@ -10752,3 +10752,24 @@ fn iskra_daemons_in_a_pane_of_an_older_daemon_lists_its_sessions() {
     assert!(text.contains("left-behind"), "{out:?}");
     assert!(!text.contains("current"), "{out:?}");
 }
+
+#[test]
+fn a_file_at_the_path_of_the_socket_is_left_alone() {
+    let home = TestHome::with(&[("private/notes", "mine\n")]);
+    let notes = home.path().join("private/notes");
+    let only_the_owner = std::os::unix::fs::PermissionsExt::from_mode(0o700);
+    std::fs::set_permissions(home.path().join("private"), only_the_owner).expect("chmod");
+    // It would stop at once.
+    let stop = std::sync::Arc::new(true.into());
+    let started = iskra_server::server::run_server(&notes, stop, None);
+    let refused = started.expect_err("no socket there").to_string();
+    assert!(refused.contains("is not a socket"), "{refused}");
+    let out = std::process::Command::new(workspace_cli())
+        .args(["daemons", "prune"])
+        .env("XDG_RUNTIME_DIR", home.path())
+        .env("ISKRA_SOCKET", &notes)
+        .output()
+        .expect("run the iskra CLI");
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(std::fs::read_to_string(&notes).expect("the file"), "mine\n");
+}

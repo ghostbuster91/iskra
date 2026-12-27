@@ -2,6 +2,7 @@
 //! behind on an older protocol's socket, and stopping them once the user agrees (ADR-0016).
 
 use std::io::{BufRead, IsTerminal, Write};
+use std::os::unix::fs::FileTypeExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
@@ -123,7 +124,8 @@ pub fn run(args: &[String], current: &Path) {
 fn all(current: &Path) -> Vec<DaemonProbe> {
     let mut probes = probe_dir(&default_socket_dir(), PROBE_TIMEOUT);
     // `ISKRA_SOCKET` may point outside the default directory.
-    if !probes.iter().any(|p| p.socket == current) && current.exists() {
+    let is_socket = |path| std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_socket());
+    if !probes.iter().any(|p| p.socket == current) && is_socket(current) {
         probes.insert(
             0,
             DaemonProbe {

@@ -6,7 +6,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io;
 use std::os::fd::AsRawFd;
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -9468,7 +9468,13 @@ pub fn run_server_with_options(
         f
     };
 
-    if std::fs::symlink_metadata(socket_path).is_ok() {
+    if let Ok(meta) = std::fs::symlink_metadata(socket_path) {
+        if !meta.file_type().is_socket() {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                format!("{} is not a socket", socket_path.display()),
+            ));
+        }
         if UnixStream::connect(socket_path).is_ok() {
             return Err(io::Error::new(
                 io::ErrorKind::AddrInUse,
