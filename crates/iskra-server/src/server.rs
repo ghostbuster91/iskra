@@ -752,6 +752,11 @@ struct ClientConn {
     write_failed: Option<String>,
     /// Panes some of whose images are still to be sent, once this client has read the ones it was.
     images_pending: Vec<PaneId>,
+    /// Panes whose scrolled view this client may not have as it is now: they changed while it was
+    /// busy, and their followers were not made to wait for it.
+    views_due: Vec<PaneId>,
+    /// The last frame this client was sent was one of `views_due`, so other panes go first.
+    due_view_sent: bool,
     next_frame_seq: u64,
     /// Kitty images already delivered to this client.
     images: ClientImages,
@@ -766,6 +771,14 @@ impl ClientConn {
     #[inline]
     fn views(&self, pane: PaneId, session: SessionId, shown: bool) -> bool {
         (shown && self.attached_session == Some(session)) || self.watched.contains(&pane)
+    }
+
+    /// Whether this client has not read, or not acknowledged, the last frame it was sent.
+    fn busy(&self, now: Instant) -> bool {
+        !self.writer.is_empty()
+            || self
+                .in_flight_frame
+                .is_some_and(|(_, sent_at)| now.duration_since(sent_at) < FRAME_WATCHDOG)
     }
 
     /// Whether `pane`'s other viewers should go on without this client: it has not read what it
@@ -1091,6 +1104,8 @@ impl ServerState {
                 missed: Vec::new(),
                 write_failed: None,
                 images_pending: Vec::new(),
+                views_due: Vec::new(),
+                due_view_sent: false,
                 next_frame_seq: 1,
                 images: ClientImages::default(),
                 frame_interval: None,
@@ -4863,7 +4878,8 @@ impl ServerState {
     /// Send the clients in `targets` that scrolled `pane_id` what their views need, and take
     /// them out of `targets`: what is left are the pane's followers. Returns whether a view
     /// frame was sent, and whether one of the followers was scrolled until now and so needs a
-    /// full frame.
+    /// full frame. A client that is still busy with its last frame is sent this one later
+    /// ([`ClientConn::views_due`]).
     fn send_view_frames(
         &mut self,
         pane_id: PaneId,
@@ -4871,14 +4887,22 @@ impl ServerState {
         refresh: ViewRefresh,
     ) -> (bool, bool) {
         let (mut sent, mut unscrolled) = (false, false);
+        let now = Instant::now();
         let mut i = 0;
         while let Some(&cid) = targets.get(i) {
             let scrolled = self
                 .clients
-                .get(&cid)
-                .is_some_and(|c| c.scrolled.contains_key(&pane_id));
-            if !scrolled {
+                .get_mut(&cid)
+                .filter(|c| c.scrolled.contains_key(&pane_id));
+            let Some(client) = scrolled else {
                 i += 1;
+                continue;
+            };
+            if refresh == ViewRefresh::PaneChanged && client.busy(now) {
+                if !client.views_due.contains(&pane_id) {
+                    client.views_due.push(pane_id);
+                }
+                targets.swap_remove(i);
                 continue;
             }
             match self.send_view_frame(cid, pane_id, refresh) {
@@ -4896,6 +4920,48 @@ impl ServerState {
             }
         }
         (sent, unscrolled)
+    }
+
+    /// Send the clients that are ready for a frame one of the views they are due. With `in_turn`,
+    /// not those whose last frame was one: a pane that keeps changing must not hold back the
+    /// panes they follow.
+    fn send_due_views(&mut self, now: Instant, in_turn: bool) {
+        if self.scrolled_views == 0 {
+            return;
+        }
+        let due: Vec<(ClientId, PaneId)> = self
+            .clients
+            .iter_mut()
+            .filter(|(_, c)| !c.views_due.is_empty() && !c.busy(now))
+            .filter(|(_, c)| !(in_turn && c.due_view_sent))
+            .map(|(&cid, c)| (cid, c.views_due.remove(0)))
+            .collect();
+        for (cid, pane_id) in due {
+            self.refresh_client_view(cid, pane_id);
+            if let Some(c) = self.clients.get_mut(&cid) {
+                c.due_view_sent = true;
+            }
+        }
+    }
+
+    /// Bring what `client_id` was sent for its scrolled view of `pane_id` up to date, if it has one
+    /// and is shown it.
+    fn refresh_client_view(&mut self, client_id: ClientId, pane_id: PaneId) {
+        let Some(sid) = self.panes.get(&pane_id).map(|p| p.session_id) else {
+            return;
+        };
+        let shown = self.is_pane_visible(sid, pane_id);
+        let has_view = self.clients.get(&client_id).is_some_and(|c| {
+            c.views(pane_id, sid, shown)
+                && c.scrolled.contains_key(&pane_id)
+                && !c.missed.contains(&pane_id)
+        });
+        if has_view
+            && self.send_view_frame(client_id, pane_id, ViewRefresh::PaneChanged)
+                == ViewOutcome::Follows
+        {
+            self.send_full_frame_to_viewers(pane_id);
+        }
     }
 
     /// Forget every client's scrolled view of a pane that is gone.
@@ -7980,6 +8046,7 @@ impl ServerState {
             let s = c.next_frame_seq;
             c.next_frame_seq = c.next_frame_seq.wrapping_add(1).max(1);
             c.in_flight_frame = Some((s, Instant::now()));
+            c.due_view_sent = false;
             s
         }) else {
             return 0;
@@ -8075,9 +8142,7 @@ impl ServerState {
                 continue;
             }
             let interval = c.frame_interval.unwrap_or(BURST_FRAME_MIN_INTERVAL);
-            let busy = !c.writer.is_empty()
-                || c.in_flight_frame
-                    .is_some_and(|(_, sent_at)| now.duration_since(sent_at) < FRAME_WATCHDOG);
+            let busy = c.busy(now);
             let merge = |prev: Option<ViewerPacing>| match prev {
                 Some(p) => ViewerPacing {
                     interval: p.interval.min(interval),
@@ -9158,7 +9223,9 @@ pub fn run_server_with_options(
         state.flush_all_ptys_and_reap(now);
         state.flush_all_clients();
         state.update_lagging_clients(now);
+        state.send_due_views(now, true);
         state.broadcast_dirty_panes(now);
+        state.send_due_views(now, false);
         state.send_pending_images();
         state.drop_unwritable_clients();
         state.expire_agent_sessions(now);
@@ -13420,6 +13487,52 @@ mod tests {
         );
         type_line(&mut ctl, pane, "");
         watcher.pump_until("the finished update", |w| w.shows("HALF WHOLE"));
+    }
+
+    #[test]
+    fn a_scrolled_view_has_one_frame_in_flight_beside_a_follower() {
+        let srv = TestServer::start();
+        let mut ctl = srv.connect();
+        // Repaints the top row of the screen, which a view 3 rows up reaches.
+        let stop = srv.dir().join("stop");
+        let script = format!(
+            "seq 1 30; printf READY; read _; i=0; \
+             until [ -e '{}' ]; do i=$((i+1)); printf '\\033[H%s' $i; sleep 0.002; done; \
+             printf '\\033[HLAST'; read _",
+            stop.display()
+        );
+        let mut follower = watched_script(&srv, &mut ctl, &script);
+        let pane = follower.pane;
+        let mut scrolled = PaneMirror::new(srv.connect(), pane);
+        scrolled.send(&ClientMsg::WatchPane {
+            pane,
+            enabled: true,
+        });
+        assert_eq!(scrolled.reply("watch reply"), ServerMsg::Ok);
+        scrolled.send(&ClientMsg::Scroll { pane, delta: -3 });
+        scrolled.pump_until("the scrolled view", |w| {
+            w.total > 0 && w.top + 3 == w.total - 10
+        });
+
+        type_line(&mut ctl, pane, "");
+        scrolled.unacked = Some(None);
+        let (since, first) = (Instant::now(), scrolled.frames);
+        while since.elapsed() < Duration::from_millis(400) {
+            follower.step("the follower's frames");
+        }
+        // The answer comes after every frame sent before it.
+        scrolled.send(&ClientMsg::ListSessions);
+        while !matches!(scrolled.step("sessions"), Some(ServerMsg::Sessions(_))) {}
+        let most = since.elapsed().as_millis() / FRAME_WATCHDOG.as_millis() + 2;
+        let sent = (scrolled.frames - first) as u128;
+        assert!(sent > 0 && sent <= most, "{sent} frames, at most {most}");
+
+        // It is sent what it missed once it answers, with nothing new in the pane.
+        std::fs::write(&stop, "").expect("write");
+        follower.pump_until("the last output", |w| w.shows("LAST"));
+        let seq = scrolled.unacked.take().flatten().expect("a frame");
+        scrolled.send(&ClientMsg::FrameAck { seq });
+        scrolled.pump_until("the last output", |w| w.shows("LAST"));
     }
 
     #[test]
