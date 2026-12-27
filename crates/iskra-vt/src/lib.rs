@@ -113,6 +113,14 @@ impl MatchesAround {
     }
 }
 
+/// A row as a search reads it, with the first and the last column of what each byte is in.
+#[derive(Default)]
+struct RowText {
+    text: String,
+    start_cols: Vec<u16>,
+    end_cols: Vec<u16>,
+}
+
 /// Range selection geometry for `Terminal::extract_screen_range`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExtractMode {
@@ -3150,21 +3158,29 @@ impl Terminal {
         max_matches: usize,
     ) -> (Vec<SearchMatch>, bool) {
         let mut found = MatchesAround::new(around, max_matches);
+        let cols = usize::from(self.callbacks_ref().cols);
+        // How many columns the text of a row can lack at its end with a match going on below it:
+        // `formatted` has no spaces there, and a wide character may not have fit.
+        let lacking = needle.matches(' ').count() + usize::from(!needle.is_ascii());
+        // Where the search goes on after a match that ended in a later row.
+        let mut resume = (0u64, 0u16);
+        let mut lines = formatted.split('\n');
+        let mut next_row = 0u64;
 
-        for (row_idx, raw_line) in formatted.split('\n').enumerate() {
-            if raw_line.is_empty() {
+        while let Some(line) = lines.next() {
+            let row = next_row;
+            next_row += 1;
+            if row < resume.0 {
                 continue;
             }
-            let row = row_idx as u64;
+            // The first column after the last match.
+            let mut free = if row == resume.0 { resume.1 } else { 0 };
 
-            if raw_line.is_ascii() && needle.is_ascii() {
+            if line.is_ascii() && needle.is_ascii() {
                 // Fast ASCII path: byte offset == 0-based grid column.
-                let hay = raw_line.as_bytes();
+                let hay = line.as_bytes();
                 let ndl = needle.as_bytes();
-                if hay.len() < ndl.len() {
-                    continue;
-                }
-                let mut pos = 0usize;
+                let mut pos = usize::from(free);
                 while pos + ndl.len() <= hay.len() {
                     let matched = if sensitive {
                         &hay[pos..pos + ndl.len()] == ndl
@@ -3176,15 +3192,15 @@ impl Terminal {
                     };
                     if matched {
                         let start_col = pos as u16;
-                        let end_col = (pos + ndl.len() - 1) as u16;
+                        pos += ndl.len();
+                        free = pos as u16;
                         if !found.push(SearchMatch {
                             row,
                             start_col,
-                            end_col,
+                            end_col: free - 1,
                         }) {
                             return found.finish();
                         }
-                        pos += ndl.len().max(1);
                     } else {
                         pos += 1;
                     }
@@ -3192,69 +3208,157 @@ impl Terminal {
             } else {
                 // Quick pre-check before touching grid_ref for non-ASCII rows.
                 let row_hay = if sensitive {
-                    std::borrow::Cow::Borrowed(raw_line)
+                    std::borrow::Cow::Borrowed(line)
                 } else {
-                    std::borrow::Cow::Owned(raw_line.to_lowercase())
+                    std::borrow::Cow::Owned(line.to_lowercase())
                 };
-                if !row_hay.contains(needle) {
-                    continue;
-                }
-                let Some(cells) = self.read_screen_row_cells(row) else {
-                    continue;
-                };
-                // Build a searchable row string alongside per-byte -> cell column map.
-                let mut row_text = String::with_capacity(cells.len() * 2);
-                let mut byte_to_col: Vec<u16> = Vec::with_capacity(cells.len() * 2);
-                let mut byte_to_end_col: Vec<u16> = Vec::with_capacity(cells.len() * 2);
-                for (c, (cell_text, width)) in cells.iter().enumerate() {
-                    if matches!(width, CellWidth::SpacerTail | CellWidth::SpacerHead) {
-                        continue;
-                    }
-                    let c_u16 = c as u16;
-                    let end_u16 = if *width == CellWidth::Wide {
-                        c_u16.saturating_add(1)
-                    } else {
-                        c_u16
-                    };
-                    let piece = if cell_text.is_empty() {
-                        " "
-                    } else {
-                        cell_text.as_str()
-                    };
-                    let mapped: std::borrow::Cow<'_, str> = if sensitive {
-                        std::borrow::Cow::Borrowed(piece)
-                    } else {
-                        std::borrow::Cow::Owned(piece.to_lowercase())
-                    };
-                    row_text.push_str(&mapped);
-                    for _ in 0..mapped.len() {
-                        byte_to_col.push(c_u16);
-                        byte_to_end_col.push(end_u16);
+                if row_hay.contains(needle)
+                    && let Some(text) = self.row_text(row, sensitive)
+                {
+                    let mut from = text.start_cols.partition_point(|col| *col < free);
+                    while let Some(rel) = text.text[from..].find(needle) {
+                        let start = from + rel;
+                        from = start + needle.len();
+                        let end_col = text.end_cols[from - 1];
+                        free = end_col.saturating_add(1);
+                        if !found.push(SearchMatch {
+                            row,
+                            start_col: text.start_cols[start],
+                            end_col,
+                        }) {
+                            return found.finish();
+                        }
                     }
                 }
+            }
 
-                let mut start_byte = 0usize;
-                while start_byte < row_text.len() {
-                    let Some(rel) = row_text[start_byte..].find(needle) else {
-                        break;
-                    };
-                    let b0 = start_byte + rel;
-                    let b1 = b0 + needle.len();
-                    let start_col = byte_to_col[b0];
-                    let end_col = byte_to_end_col[b1.saturating_sub(1)];
-                    if !found.push(SearchMatch {
-                        row,
-                        start_col,
-                        end_col,
-                    }) {
-                        return found.finish();
-                    }
-                    start_byte = b1.max(b0 + 1);
+            if line.is_ascii() && line.len() + lacking < cols {
+                continue;
+            }
+            if let Some(next) = lines.clone().next()
+                && let Some((m, end)) =
+                    self.match_over_wrap((row, line), next, free, needle, sensitive)
+            {
+                if !found.push(m) {
+                    return found.finish();
                 }
+                resume = end;
             }
         }
 
         found.finish()
+    }
+
+    /// The match that starts in `row` at `free` or after it and ends in a row the text wrapped to,
+    /// `next` being the one below: its part in `row`, and the position after its end.
+    fn match_over_wrap(
+        &self,
+        (row, line): (u64, &str),
+        next: &str,
+        free: u16,
+        needle: &str,
+        sensitive: bool,
+    ) -> Option<(SearchMatch, (u64, u16))> {
+        let lower = |c: char| {
+            let folded = (!sensitive).then(|| c.to_lowercase());
+            let as_is = sensitive.then_some(c);
+            folded.into_iter().flatten().chain(as_is)
+        };
+        let ascii = line.is_ascii() && needle.is_ascii();
+        let mut start: Option<RowText> = None;
+        for at in (1..needle.len())
+            .rev()
+            .filter(|at| needle.is_char_boundary(*at))
+        {
+            let (head, tail) = needle.split_at(at);
+            // The rows as formatted say no to nearly everything.
+            let shown = head.trim_end();
+            let ends = if ascii {
+                let from = line.len().checked_sub(shown.len());
+                from.is_some_and(|from| line[from..].eq_ignore_ascii_case(shown))
+            } else {
+                let mut line = line.chars().flat_map(lower).rev();
+                shown.chars().rev().all(|c| line.next() == Some(c))
+            };
+            let begins = || {
+                let next = next.chars().flat_map(lower);
+                next.zip(tail.chars()).all(|(a, b)| a == b)
+            };
+            if !ends || !begins() {
+                continue;
+            }
+            if start.is_none() {
+                start = Some(self.row_text(row, sensitive)?);
+            }
+            let first = start.as_ref()?;
+            if !first.text.ends_with(head) {
+                continue;
+            }
+            let start_col = first.start_cols[first.text.len() - head.len()];
+            if start_col < free {
+                continue;
+            }
+            if let Some(end) = self.wrapped_text_goes_on(row, tail, sensitive) {
+                let end_col = first.end_cols.last().copied()?;
+                let m = SearchMatch {
+                    row,
+                    start_col,
+                    end_col,
+                };
+                return Some((m, end));
+            }
+        }
+        None
+    }
+
+    /// Where `rest` ends, if the text of `row` wraps and goes on with it below.
+    fn wrapped_text_goes_on(
+        &self,
+        mut row: u64,
+        mut rest: &str,
+        sensitive: bool,
+    ) -> Option<(u64, u16)> {
+        loop {
+            if !self.row_soft_wraps(row) {
+                return None;
+            }
+            row += 1;
+            let below = self.row_text(row, sensitive)?;
+            if below.text.starts_with(rest) {
+                let end_col = below.end_cols[rest.len() - 1];
+                return Some((row, end_col.saturating_add(1)));
+            }
+            if below.text.is_empty() {
+                return None;
+            }
+            rest = rest.strip_prefix(below.text.as_str())?;
+        }
+    }
+
+    /// The text of `row` for a search, blank cells as spaces.
+    fn row_text(&self, row: u64, sensitive: bool) -> Option<RowText> {
+        let cells = self.read_screen_row_cells(row)?;
+        let mut out = RowText::default();
+        for (c, (cell_text, width)) in cells.iter().enumerate() {
+            if matches!(width, CellWidth::SpacerTail | CellWidth::SpacerHead) {
+                continue;
+            }
+            let col = c as u16;
+            let end_col = col.saturating_add(u16::from(*width == CellWidth::Wide));
+            let piece = if cell_text.is_empty() {
+                " "
+            } else {
+                cell_text.as_str()
+            };
+            if sensitive {
+                out.text.push_str(piece);
+            } else {
+                out.text.push_str(&piece.to_lowercase());
+            }
+            out.start_cols.resize(out.text.len(), col);
+            out.end_cols.resize(out.text.len(), end_col);
+        }
+        Some(out)
     }
 
     /// Extract plain UTF-8 text from an arbitrary absolute screen-coordinate range
@@ -5066,6 +5170,41 @@ mod tests {
         assert_eq!(term.jump_target(0, 1, &[]), Some(bottom));
         assert_eq!(term.jump_target(bottom, 1, &[]), None);
         assert!(term.viewport_active());
+    }
+
+    #[test]
+    fn a_search_finds_text_that_wraps() {
+        let mut term = Terminal::new(10, 4, 10, 20).expect("terminal init");
+        let mut found = |text: &str, query: &str| -> Vec<(u64, u16, u16)> {
+            term.vt_write(format!("\x1b[H\x1b[2J\x1b[3J{text}").as_bytes());
+            let (found, _) = term.search_scrollback(query, None, (0, 0), 100);
+            found
+                .iter()
+                .map(|m| (m.row, m.start_col, m.end_col))
+                .collect()
+        };
+        assert_eq!(found("see src/Main.rs", "src/main"), [(0, 4, 9)]);
+        assert_eq!(found("see src/Main.rs", "src/Main.rs"), [(0, 4, 9)]);
+        assert_eq!(found("see src/Main.rs", "src/MAIN"), []);
+        // Not when the lines only follow each other.
+        assert_eq!(found("see src/Ma\r\nin.rs", "src/main"), []);
+        // Over a whole row, and from the last column.
+        assert_eq!(
+            found("012345678abcdefghijklmn", "abcdefghijklmn"),
+            [(0, 9, 9)]
+        );
+        // The search goes on after the end of a match: "aaaa" is there three times.
+        assert_eq!(
+            found("aaaaaaaaaaaaaa", "aaaa"),
+            [(0, 0, 3), (0, 4, 7), (0, 8, 9)]
+        );
+        // A space at the end of a row is one, and a wide character that did not fit leaves none.
+        assert_eq!(found("long lines wrap", "s w"), [(0, 9, 9)]);
+        assert_eq!(found("the lines w rap", "s w r"), [(0, 8, 9)]);
+        assert_eq!(found("the word 中文", "d 中文"), [(0, 7, 8)]);
+        assert_eq!(found("the words中文", "S中"), []);
+        assert_eq!(found("the words中文", "s中"), [(0, 8, 8)]);
+        assert_eq!(found("żółty wąż ŻÓŁĆ", "ż żółć"), [(0, 8, 9)]);
     }
 
     #[test]
