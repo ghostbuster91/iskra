@@ -44,7 +44,7 @@ use iskra_proto::{
     ClientMsg, Direction, PROTOCOL_VERSION, PaneId, ServerMsg, SessionOverview, SplitAxis, TabId,
     WireAgentState, WireAgentStatus, WireBlockSource, WireBlockedKind, WireEvent, WireEventKind,
     WireHostOp, WirePickOption, WireSessionCwd, WireTheme, WireTurnMeta, WireUiPromptKind,
-    WireUiPromptResult, default_socket_path, own_socket_path,
+    WireUiPromptResult, default_socket_path, own_socket_path, visible,
 };
 
 use args::Args;
@@ -687,7 +687,12 @@ pub(crate) const USAGE: &str = "Usage:\n  \
            @focused is the focused pane of this pane's session, or outside iskra of the window used last;\n\
            session:@focused is that session's. It also works wherever a pane id does (--pane, focus, swap, close-pane).";
 
+/// One line, without the control characters a program can put in its titles and directory.
 fn format_event_human(ev: &WireEvent) -> String {
+    visible(&event_line(ev)).collect()
+}
+
+fn event_line(ev: &WireEvent) -> String {
     let sess = ev.session_name.as_deref().unwrap_or("-");
     let detail = match &ev.kind {
         WireEventKind::SessionCreated { cwd } => cwd
@@ -1573,10 +1578,11 @@ fn main() {
                             .and_then(|a| a.app.as_deref())
                             .or(p.process.as_deref())
                             .unwrap_or("-");
-                        println!(
+                        let row = format!(
                             "{:<14} {:<18} {:<6} {:<18} {:<12} {:<6} {}",
                             sess_name, tab_label, p.id.0, st_str, proc_str, age, msg
                         );
+                        println!("{}", visible(&row).collect::<String>());
                         if p.statuses.len() > 1 {
                             for sub in &p.statuses {
                                 let mut sst = sub.state.as_str().to_string();

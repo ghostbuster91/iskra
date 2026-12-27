@@ -10802,3 +10802,32 @@ fn a_host_tells_of_sessions_on_its_older_daemon() {
         "{out:?}"
     );
 }
+
+#[test]
+fn a_directory_with_control_characters_does_not_reach_the_terminal_raw() {
+    let server = TestServer::start();
+    let events = std::process::Command::new(workspace_cli())
+        .args(["events", "--count", "1", "--filter", "pane.pwd_changed"])
+        .env("ISKRA_SOCKET", server.socket())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .expect("run the iskra CLI");
+    let report = "sleep 0.5; printf '\\033]7;file:///tmp/%%1b[31mred\\033\\\\'; exec sleep 600";
+    let (code, out) = run_cli(
+        &server,
+        None,
+        &["new-session", "work", "--", "sh", "-c", report],
+    );
+    assert_eq!(code, Some(0), "{out}");
+    iskra_server::testing::wait_until("the directory to be reported", || {
+        let (_, out) = run_cli(&server, None, &["status", "--json"]);
+        out.contains("\\u001b[31mred").then_some(())
+    });
+    let (_, listed) = run_cli(&server, None, &["status"]);
+    let events = events.wait_with_output().expect("the event");
+    let event = String::from_utf8_lossy(&events.stdout).into_owned();
+    for shown in [listed, event] {
+        assert!(shown.contains("/tmp/\\u{1b}[31mred"), "{shown:?}");
+        assert!(!shown.contains('\x1b'), "{shown:?}");
+    }
+}
