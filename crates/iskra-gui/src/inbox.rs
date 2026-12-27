@@ -4,6 +4,7 @@
 //!
 //! Pure state machine with zero I/O or Wayland dependencies.
 
+use std::ops::Range;
 use std::time::{Duration, Instant};
 
 use iskra_config::{ApprovalKey, Config};
@@ -218,6 +219,64 @@ pub struct InboxHitbox {
     pub y1: f32,
 }
 
+/// How much of the selected item's text the modal has room for.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DetailRoom {
+    /// Lines of text on screen.
+    pub lines: usize,
+    /// The furthest the text scrolls, in lines.
+    pub max_scroll: usize,
+}
+
+/// Which lines of an item's text and which rows of its options fit in the modal.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DetailLayout {
+    pub text: Range<usize>,
+    pub options: Range<usize>,
+    pub max_scroll: usize,
+}
+
+/// Share `rows` between `lines` of text, scrolled by `scroll`, and `option_rows` below them, of
+/// which the one with the selected option is always there.
+pub fn lay_out_detail(
+    rows: usize,
+    lines: usize,
+    option_rows: usize,
+    selected_row: usize,
+    scroll: usize,
+) -> DetailLayout {
+    // Options get what the text leaves, and half of the rows at least.
+    let for_options = option_rows.min(rows.saturating_sub(lines).max(rows.div_ceil(2)));
+    let for_text = lines.min(rows - for_options);
+    let max_scroll = lines - for_text;
+    let first = scroll.min(max_scroll);
+    let first_option = (selected_row + 1).saturating_sub(for_options);
+    DetailLayout {
+        text: first..first + for_text,
+        options: first_option..first_option + for_options,
+        max_scroll,
+    }
+}
+
+/// Put labels of these widths next to each other, one cell apart, in rows of `cells`: the row and
+/// the first cell of each.
+pub fn flow_in_rows(widths: impl IntoIterator<Item = usize>, cells: usize) -> Vec<(usize, usize)> {
+    let mut row = 0;
+    let mut next = 0;
+    widths
+        .into_iter()
+        .map(|width| {
+            if next > 0 && next + width > cells {
+                row += 1;
+                next = 0;
+            }
+            let at = next;
+            next += width + 1;
+            (row, at)
+        })
+        .collect()
+}
+
 #[derive(Debug, Clone)]
 pub struct InboxState {
     pub items: Vec<InboxEntry>,
@@ -229,6 +288,10 @@ pub struct InboxState {
     pub preview: Option<((ServerId, PaneId), Vec<String>)>,
     /// True before the first `WireInboxSnapshot` arrives from a server.
     pub loading: bool,
+    /// The first line shown of the selected item's text.
+    pub scroll: usize,
+    /// What the last frame had room for.
+    pub detail_room: DetailRoom,
     /// Text input ended by itself: keys that act on an item are ignored until this time, and
     /// each one typed moves it.
     settle_until: Option<Instant>,
@@ -248,6 +311,8 @@ impl InboxState {
             selected_option: 0,
             mode: InboxInputMode::Browse,
             preview: None,
+            scroll: 0,
+            detail_room: DetailRoom::default(),
             settle_until: None,
             loading: true,
         }
@@ -331,6 +396,9 @@ impl InboxState {
         } else {
             self.selected = self.selected.min(self.items.len() - 1);
         }
+        if self.selected_entry().map(InboxEntry::key) != prev_key {
+            self.scroll = 0;
+        }
         self.clamp_selected_option();
 
         // Drop stale preview if highlighted waiting pane changed.
@@ -389,7 +457,13 @@ impl InboxState {
         !matches!(self.mode, InboxInputMode::Browse)
             || matches!(
                 key,
-                Key::ArrowDown | Key::ArrowUp | Key::ArrowLeft | Key::ArrowRight | Key::Tab
+                Key::ArrowDown
+                    | Key::ArrowUp
+                    | Key::ArrowLeft
+                    | Key::ArrowRight
+                    | Key::Tab
+                    | Key::PageDown
+                    | Key::PageUp
             )
             || (mods.ctrl && matches!(key, Key::KeyN | Key::KeyP))
             || (!mods.ctrl && !mods.alt && !mods.logo && matches!(utf8, Some("j" | "k")))
@@ -423,6 +497,7 @@ impl InboxState {
         if next != self.selected {
             self.selected = next;
             self.selected_option = 0;
+            self.scroll = 0;
             self.mode = InboxInputMode::Browse;
             let want_preview = self.selected_waiting();
             if self.preview.as_ref().map(|(p, _)| *p) != want_preview {
@@ -467,6 +542,19 @@ impl InboxState {
                 pane,
                 state_since_ms,
             };
+        }
+
+        // The rest of a long text, also while answering it.
+        if matches!(key, Key::PageDown | Key::PageUp) {
+            let DetailRoom { lines, max_scroll } = self.detail_room;
+            let page = lines.saturating_sub(1).max(1);
+            let from = self.scroll.min(max_scroll);
+            self.scroll = if key == Key::PageDown {
+                (from + page).min(max_scroll)
+            } else {
+                from.saturating_sub(page)
+            };
+            return InboxCommand::Redraw;
         }
 
         // 2. Inline text input modes (`AnswerText` or `ReplyMail`).
@@ -959,6 +1047,51 @@ mod tests {
                 option_index: Some(1),
             }
         );
+    }
+
+    #[test]
+    fn a_long_question_scrolls_and_the_selected_option_stays_in_sight() {
+        // Everything fits.
+        let all = lay_out_detail(8, 3, 2, 0, 5);
+        assert_eq!((all.text, all.options, all.max_scroll), (0..3, 0..2, 0));
+        // 20 lines and 6 rows of options in 8 rows.
+        let some = lay_out_detail(8, 20, 6, 5, 99);
+        assert_eq!(
+            (some.text, some.options, some.max_scroll),
+            (16..20, 2..6, 16)
+        );
+        // One row in all goes to the options.
+        let one = lay_out_detail(1, 20, 6, 3, 0);
+        assert_eq!((one.text, one.options), (0..0, 3..4));
+        let no_options = lay_out_detail(8, 20, 0, 0, 2);
+        assert_eq!((no_options.text, no_options.max_scroll), (2..10, 12));
+        assert_eq!(
+            flow_in_rows([4, 5, 3, 12, 2], 10),
+            [(0, 0), (0, 5), (1, 0), (2, 0), (3, 0)]
+        );
+
+        let mut inbox = InboxState::new();
+        inbox.detail_room = DetailRoom {
+            lines: 4,
+            max_scroll: 5,
+        };
+        let press = |inbox: &mut InboxState, key| {
+            let mods = InputMods::default();
+            assert!(inbox.repeats(key, None, &mods));
+            inbox.handle_key(key, None, &mods, &Config::default());
+            inbox.scroll
+        };
+        assert_eq!(press(&mut inbox, Key::PageDown), 3);
+        assert_eq!(press(&mut inbox, Key::PageDown), 5);
+        assert_eq!(press(&mut inbox, Key::PageUp), 2);
+        // Also while the answer is typed, which stays as it is.
+        inbox.mode = InboxInputMode::AnswerText {
+            server: ServerId::HOME,
+            question_id: QuestionId(1),
+            field: TextField::default(),
+        };
+        assert_eq!(press(&mut inbox, Key::PageUp), 0);
+        assert!(matches!(inbox.mode, InboxInputMode::AnswerText { .. }));
     }
 
     /// Pane 2 waits on two machines: each item keeps its server, the selection stays on the one

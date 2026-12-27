@@ -716,6 +716,40 @@ pub fn cut_chars_to_cells(text: impl Iterator<Item = char>, cells: usize) -> Str
     cut
 }
 
+/// `text` in lines of at most `cells`, broken at blanks, and inside a word that is longer.
+pub fn wrap_to_cells(text: &str, cells: usize) -> Vec<String> {
+    let mut lines = Vec::new();
+    for line in text.lines() {
+        let mut rest = line.trim_end();
+        loop {
+            let mut taken = 0;
+            let over = rest.char_indices().find(|(_, c)| {
+                taken += cell_width(*c);
+                taken > cells
+            });
+            let Some((over, _)) = over else {
+                lines.push(rest.to_string());
+                break;
+            };
+            // The blank may be the one that is over.
+            let blank = rest
+                .char_indices()
+                .take_while(|(at, _)| *at <= over)
+                .filter(|(at, c)| c.is_whitespace() && !rest[..*at].trim().is_empty())
+                .last();
+            // One character at least, however wide.
+            let first = rest.chars().next().map_or(0, char::len_utf8);
+            let end = blank.map_or(over.max(first), |(at, _)| at);
+            lines.push(rest[..end].trim_end().to_string());
+            rest = rest[end..].trim_start();
+            if rest.is_empty() {
+                break;
+            }
+        }
+    }
+    lines
+}
+
 /// The last name of a path.
 fn last_name(path: Option<&str>) -> &str {
     let path = path.unwrap_or_default();
@@ -728,6 +762,22 @@ fn last_name(path: Option<&str>) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_text_is_wrapped_at_blanks_and_a_long_word_inside_it() {
+        assert_eq!(
+            wrap_to_cells("Deploy to prod now?\n\n  - yes, all", 10),
+            ["Deploy to", "prod now?", "", "  - yes,", "all"]
+        );
+        assert_eq!(
+            wrap_to_cells("one abcdefghijkl z", 5),
+            ["one", "abcde", "fghij", "kl z"]
+        );
+        assert_eq!(wrap_to_cells("12345 7890", 5), ["12345", "7890"]);
+        assert_eq!(wrap_to_cells("日本語 日", 5), ["日本", "語 日"]);
+        assert_eq!(wrap_to_cells("日本", 1), ["日", "本"]);
+        assert!(wrap_to_cells("", 5).is_empty());
+    }
 
     const HOME: ServerId = ServerId::HOME;
 

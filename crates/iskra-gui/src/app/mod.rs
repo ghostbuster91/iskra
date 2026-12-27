@@ -3178,6 +3178,7 @@ impl AppCore {
                 modal_bounds,
                 inbox_rows,
                 inbox_bounds,
+                inbox_detail,
                 presented: did_present,
             } = renderer.render_scene(
                 self.layout.as_ref(),
@@ -3191,6 +3192,9 @@ impl AppCore {
             self.modal_rows = modal_rows;
             self.modal_bounds = modal_bounds;
             self.inbox_rows = inbox_rows;
+            if let Some(inbox) = self.inbox.as_mut() {
+                inbox.detail_room = inbox_detail;
+            }
             self.inbox_bounds = inbox_bounds;
             presented = did_present;
             // The shader did not run, so there is no animation to draw frames for.

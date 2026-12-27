@@ -228,6 +228,29 @@ K key:escape
 check "the Inbox is on top again once it is answered" until_true bright $inbox_edge
 K key:escape
 until_true dark $inbox_edge
+# A question longer than its box, with more options than fit in a row.
+long=$(for i in $(seq 1 30); do echo "Line $i of a question that goes on for longer than one line of the box it is shown in, so that it is wrapped."; done)
+"$BIN/iskra" ask-human "$long" --title "A long one" --allow-custom \
+  --option "Deploy to staging and wait for the smoke tests" --option "Deploy to production right away" \
+  --option "Roll back to the last release" --option "Ask again tomorrow" --option "Do nothing at all" \
+  > "$OUT/answer.txt" 2>&1 &
+asked=$!
+K key:ctrl+b key:i
+until_true bright $inbox_edge
+until_true bash -c "'$BIN/iskra' inbox | grep -qF 'A long one'"
+sleep 1
+shot 00c-inbox-long-question
+K key:pagedown key:pagedown key:left sleep:300
+shot 00d-inbox-scrolled-last-option
+K type:r 'type:a reply that is much longer than the field it is typed in, so its start goes out of sight on the left while the end, where the caret is, stays visible to whoever is typing it and then some more' sleep:300
+shot 00e-inbox-typing
+K key:home key:shift+x sleep:300
+shot 00f-inbox-typing-at-the-start
+K key:enter
+wait "$asked"
+check "a long reply is sent whole" grep -qF "Xa reply that is much longer than the field it is typed in, so its start" "$OUT/answer.txt"
+K key:escape
+until_true dark $inbox_edge
 
 log "title"
 K "type:printf '\\033]2;e2e-title\\007'" key:enter

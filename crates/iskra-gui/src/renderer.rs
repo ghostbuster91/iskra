@@ -15,7 +15,8 @@ use bytemuck::{Pod, Zeroable};
 use iskra_config::{ChromeColors, ClickModifier, Config, ThemePalette};
 use iskra_proto::{
     LayoutSnapshot, PaneId, PanePlacement, TabId, WireAgentState, WireBlockedKind, WireCommandTime,
-    WireImageLayer, WireMailDelivery, WirePlacement, WireProgressState, WireScrollbar,
+    WireImageLayer, WireMailDelivery, WirePickOption, WirePlacement, WireProgressState,
+    WireScrollbar,
 };
 use iskra_vt::{CellWidth, CursorStyle, Frame, ROW_DECOR_BG, ROW_DECOR_LINE, Rgb, UnderlineStyle};
 use raw_window_handle::{
@@ -26,9 +27,14 @@ use wgpu::util::DeviceExt;
 use crate::copymode::CopyMode;
 use crate::custom_shader::{Globals, ShaderTarget};
 use crate::flash::FlashMode;
-use crate::history_search::{HistorySearch, cells_of, cut_chars_to_cells, cut_to_cells};
+use crate::history_search::{
+    HistorySearch, cells_of, cut_chars_to_cells, cut_to_cells, wrap_to_cells,
+};
 use crate::images::{ImageKey, ImageOp, QuadRect, clip_image_quad, draw_segments};
-use crate::inbox::{InboxHitbox, InboxInputMode, InboxItem, InboxState, mail_badge};
+use crate::inbox::{
+    DetailRoom, InboxHitbox, InboxInputMode, InboxItem, InboxState, flow_in_rows, lay_out_detail,
+    mail_badge,
+};
 use crate::palette::{ModalBounds, ModalHitbox, ModalKind, TextField, UiModal};
 use crate::pane_geom::{Area, PaneGeom};
 use crate::pane_pick::PanePick;
@@ -96,6 +102,7 @@ pub struct SceneHitboxes {
     pub modal_bounds: ModalBounds,
     pub inbox_rows: Vec<InboxHitbox>,
     pub inbox_bounds: ModalBounds,
+    pub inbox_detail: DetailRoom,
     /// `false` if surface acquisition failed (`Lost`/`Outdated`/`Timeout`) and the frame was not
     /// presented, so the caller should keep `needs_redraw` armed.
     pub presented: bool,
@@ -2224,26 +2231,48 @@ impl GpuRenderer {
         );
         let query_x = box_x + 8.0 + prefix_w;
         let query_cols = ((box_w - 16.0 - prefix_w) / m.width).floor().max(4.0) as usize;
-        if field.value.is_empty() {
+        let shown = (field.value.as_str(), field.cursor);
+        let at = (query_x, y + 1.0, box_x + box_w - 6.0);
+        Self::emit_field_text(
+            instances,
+            text,
+            colors,
+            at,
+            query_cols,
+            shown,
+            placeholder,
+            glyphs,
+        );
+    }
+
+    /// The text of a field with its caret, `(x, y, right edge)` being where: as much of it as fits
+    /// in `cols` around the caret.
+    #[allow(clippy::too_many_arguments)]
+    fn emit_field_text(
+        instances: &mut Vec<Instance>,
+        text: &mut TextEngine,
+        colors: &ChromeColors,
+        (x, y, right): (f32, f32, f32),
+        cols: usize,
+        (value, cursor): (&str, usize),
+        placeholder: Option<&str>,
+        glyphs: &mut Vec<PositionedGlyph>,
+    ) {
+        let m = text.metrics();
+        if value.is_empty() {
             if let Some(ph) = placeholder {
                 text.shape_label(
-                    &cut_to_cells(ph, query_cols),
-                    (query_x, y + 1.0),
+                    &cut_to_cells(ph, cols),
+                    (x, y),
                     false,
                     colors.overlay_muted_fg,
                     glyphs,
                 );
             }
-            instances.push(Instance::solid(
-                query_x,
-                y + 1.0,
-                2.0,
-                m.height,
-                colors.active_border,
-            ));
+            instances.push(Instance::solid(x, y, 2.0, m.height, colors.active_border));
         } else {
-            let chars: Vec<char> = field.value.chars().collect();
-            let cursor = field.cursor.min(chars.len());
+            let chars: Vec<char> = value.chars().collect();
+            let cursor = cursor.min(chars.len());
             // As much as fits before the cursor, and then behind it.
             let fits = |cells: usize| {
                 let mut taken = 0;
@@ -2253,23 +2282,15 @@ impl GpuRenderer {
                 }
             };
             let before = chars[..cursor].iter().rev();
-            let before = before
-                .take_while(fits(query_cols.saturating_sub(1)))
-                .count();
+            let before = before.take_while(fits(cols.saturating_sub(1))).count();
             let shown = &chars[cursor - before..];
             let before: String = shown[..before].iter().collect();
-            let visible: String = shown.iter().take_while(fits(query_cols)).collect();
-            let cursor_x = query_x + text.measure_label(&before, false);
-            text.shape_label(
-                &visible,
-                (query_x, y + 1.0),
-                false,
-                colors.overlay_body_fg,
-                glyphs,
-            );
+            let visible: String = shown.iter().take_while(fits(cols)).collect();
+            let cursor_x = x + text.measure_label(&before, false);
+            text.shape_label(&visible, (x, y), false, colors.overlay_body_fg, glyphs);
             instances.push(Instance::solid(
-                cursor_x.min(box_x + box_w - 6.0),
-                y + 1.0,
+                cursor_x.min(right),
+                y,
                 2.0,
                 m.height,
                 colors.active_border,
@@ -4422,11 +4443,41 @@ impl GpuRenderer {
                     colors.tab_bar_border,
                 );
                 let detail_cols = ((box_w - 20.0) / m.width).floor().max(10.0) as usize;
+                let detail_x = box_x + 10.0;
                 let mut dy = detail_y + 8.0;
-                let dy_limit = detail_y + box_h - m.height - 4.0;
+                let mut detail_bottom = detail_y + box_h - 4.0;
+
+                // Inline text input bar when typing a custom answer or mail reply.
+                let typing = match &inbox.mode {
+                    InboxInputMode::AnswerText { field, .. }
+                    | InboxInputMode::ReplyMail { field, .. } => Some(field),
+                    _ => None,
+                };
+                if let Some(field) = typing {
+                    let input_y = (detail_y + box_h - m.height - 10.0).max(detail_y + 4.0);
+                    Self::emit_filter_box(
+                        &mut self.instances,
+                        text,
+                        colors,
+                        (box_x + 6.0, input_y, (box_w - 12.0).max(0.0)),
+                        (field, None),
+                        &mut inbox_glyphs,
+                    );
+                    Self::emit_border(
+                        &mut self.instances,
+                        box_x + 6.0,
+                        input_y - 2.0,
+                        (box_w - 12.0).max(0.0),
+                        m.height + 6.0,
+                        1.0,
+                        colors.leader_bg,
+                    );
+                    detail_bottom = input_y - 4.0;
+                }
 
                 if let Some(entry) = inbox.selected_entry() {
-                    match &entry.item {
+                    // What it is, its text, and the options to pick from.
+                    let (header, header_color, lines, options) = match &entry.item {
                         InboxItem::Attention(it) => {
                             let session_label =
                                 SidebarRow::session_label(entry.host.as_deref(), &it.session_name);
@@ -4437,109 +4488,31 @@ impl GpuRenderer {
                                 it.tab_name,
                                 it.status.display_state()
                             );
-                            text.shape_label(
-                                &cut_to_cells(&header, detail_cols),
-                                (box_x + 10.0, dy),
-                                true,
-                                Self::agent_color(Some(&it.status), colors),
-                                &mut inbox_glyphs,
-                            );
-                            dy += m.height + 4.0;
-                            if it.status.state == WireAgentState::Waiting {
-                                if let Some(((s, p), ref lines)) = inbox.preview
-                                    && s == entry.server
-                                    && p == it.pane
-                                {
-                                    for line in lines {
-                                        if dy > dy_limit {
-                                            break;
-                                        }
-                                        text.shape_label(
-                                            &cut_to_cells(line, detail_cols),
-                                            (box_x + 10.0, dy),
-                                            false,
-                                            colors.overlay_body_fg,
-                                            &mut inbox_glyphs,
-                                        );
-                                        dy += m.height;
-                                    }
-                                } else {
-                                    text.shape_label(
-                                        "Loading live pane preview…",
-                                        (box_x + 10.0, dy),
-                                        false,
-                                        colors.overlay_muted_fg,
-                                        &mut inbox_glyphs,
-                                    );
-                                }
-                            } else if !it.status.message.is_empty() {
-                                text.shape_label(
-                                    &cut_to_cells(&it.status.message, detail_cols),
-                                    (box_x + 10.0, dy),
-                                    false,
-                                    colors.overlay_body_fg,
-                                    &mut inbox_glyphs,
-                                );
-                            }
+                            let lines = if it.status.state != WireAgentState::Waiting {
+                                wrap_to_cells(&it.status.message, detail_cols)
+                            } else if let Some(((s, p), ref lines)) = inbox.preview
+                                && s == entry.server
+                                && p == it.pane
+                            {
+                                let cut = |line: &String| cut_to_cells(line, detail_cols);
+                                lines.iter().map(cut).collect()
+                            } else {
+                                vec!["Loading live pane preview…".to_string()]
+                            };
+                            let color = Self::agent_color(Some(&it.status), colors);
+                            (header, color, lines, Vec::new())
                         }
                         InboxItem::Question(q) => {
-                            let title = q.title.as_deref().unwrap_or("Question");
-                            text.shape_label(
-                                &cut_to_cells(title, detail_cols),
-                                (box_x + 10.0, dy),
-                                true,
-                                colors.leader_bg,
-                                &mut inbox_glyphs,
-                            );
-                            dy += m.height + 4.0;
-                            for line in q.question.lines().take(3) {
-                                if dy > dy_limit {
-                                    break;
-                                }
-                                text.shape_label(
-                                    &cut_to_cells(line, detail_cols),
-                                    (box_x + 10.0, dy),
-                                    false,
-                                    colors.overlay_body_fg,
-                                    &mut inbox_glyphs,
-                                );
-                                dy += m.height;
-                            }
-                            dy += 4.0;
-                            if !q.options.is_empty() && dy <= dy_limit {
-                                let mut ox = box_x + 10.0;
-                                for (oi, opt) in q.options.iter().enumerate() {
-                                    let pill = format!(" [{}] {} ", oi + 1, opt.label);
-                                    let pw = text.measure_label(&pill, oi == inbox.selected_option);
-                                    if ox + pw > box_x + box_w - 10.0 {
-                                        break;
-                                    }
-                                    let is_sel = oi == inbox.selected_option;
-                                    self.instances.push(Instance::solid(
-                                        ox,
-                                        dy - 1.0,
-                                        pw,
-                                        m.height + 4.0,
-                                        if is_sel {
-                                            colors.leader_bg
-                                        } else {
-                                            colors.sidebar_item_active_bg
-                                        },
-                                    ));
-                                    text.shape_label(
-                                        &pill,
-                                        (ox, dy + 1.0),
-                                        is_sel,
-                                        if is_sel {
-                                            colors.leader_fg
-                                        } else {
-                                            colors.overlay_body_fg
-                                        },
-                                        &mut inbox_glyphs,
-                                    );
-                                    ox += pw + 8.0;
-                                }
-                            }
+                            let title = q.title.as_deref().unwrap_or("Question").to_string();
+                            let pill = |(i, opt): (usize, &WirePickOption)| {
+                                cut_to_cells(&format!(" [{}] {} ", i + 1, opt.label), detail_cols)
+                            };
+                            let pills = match typing {
+                                Some(_) => Vec::new(),
+                                None => q.options.iter().enumerate().map(pill).collect(),
+                            };
+                            let lines = wrap_to_cells(&q.question, detail_cols);
+                            (title, colors.leader_bg, lines, pills)
                         }
                         InboxItem::Mail(mail) => {
                             let verified = if mail.from_human { " · verified" } else { "" };
@@ -4556,63 +4529,88 @@ impl GpuRenderer {
                                 }
                             };
                             let header = format!("From: {}{verified}{delivery}", mail.from_label);
-                            text.shape_label(
-                                &cut_to_cells(&header, detail_cols),
-                                (box_x + 10.0, dy),
-                                true,
-                                colors.active_border,
-                                &mut inbox_glyphs,
-                            );
-                            dy += m.height + 4.0;
-                            if let Some(ref subj) = mail.subject
-                                && dy <= dy_limit
-                            {
-                                text.shape_label(
-                                    &cut_to_cells(&format!("Subject: {subj}"), detail_cols),
-                                    (box_x + 10.0, dy),
-                                    true,
-                                    colors.overlay_body_fg,
-                                    &mut inbox_glyphs,
-                                );
-                                dy += m.height + 2.0;
-                            }
-                            for line in mail.body.lines() {
-                                if dy > dy_limit {
-                                    break;
+                            let mut lines = match &mail.subject {
+                                Some(subj) => {
+                                    wrap_to_cells(&format!("Subject: {subj}"), detail_cols)
                                 }
-                                text.shape_label(
-                                    &cut_to_cells(line, detail_cols),
-                                    (box_x + 10.0, dy),
-                                    false,
-                                    colors.overlay_body_fg,
-                                    &mut inbox_glyphs,
-                                );
-                                dy += m.height;
-                            }
+                                None => Vec::new(),
+                            };
+                            lines.extend(wrap_to_cells(&mail.body, detail_cols));
+                            (header, colors.active_border, lines, Vec::new())
                         }
-                    }
-                }
+                    };
 
-                // Inline text input bar when typing a custom answer or mail reply.
-                if let InboxInputMode::AnswerText { field, .. }
-                | InboxInputMode::ReplyMail { field, .. } = &inbox.mode
-                {
-                    let input_y = (detail_y + box_h - m.height - 10.0).max(detail_y + 4.0);
-                    self.instances.push(Instance::solid(
-                        box_x + 6.0,
-                        input_y - 2.0,
-                        (box_w - 12.0).max(0.0),
-                        m.height + 6.0,
-                        colors.sidebar_item_selected_bg,
-                    ));
-                    let prompt_str = format!("> {}_", field.value);
+                    let option_h = m.height + 5.0;
+                    let below_header = dy + m.height + 4.0;
+                    let room = (detail_bottom - below_header).max(m.height);
+                    let places = flow_in_rows(options.iter().map(|o| cells_of(o)), detail_cols);
+                    let option_rows = places.last().map_or(0, |(row, _)| row + 1);
+                    let selected_row = places.get(inbox.selected_option).map_or(0, |p| p.0);
+                    // Rows of options are a little higher than those of text.
+                    let row_h = if options.is_empty() {
+                        m.height
+                    } else {
+                        option_h
+                    };
+                    let rows = (room / row_h).floor().max(1.0) as usize;
+                    let layout =
+                        lay_out_detail(rows, lines.len(), option_rows, selected_row, inbox.scroll);
+                    hitboxes.inbox_detail = DetailRoom {
+                        lines: layout.text.len(),
+                        max_scroll: layout.max_scroll,
+                    };
+
+                    let more = if layout.max_scroll > 0 {
+                        let (first, last) = (layout.text.start + 1, layout.text.end);
+                        format!("{first}-{last}/{} · PgUp/PgDn", lines.len())
+                    } else {
+                        String::new()
+                    };
+                    let header_cols = detail_cols.saturating_sub(cells_of(&more) + 1).max(1);
                     text.shape_label(
-                        &cut_to_cells(&prompt_str, detail_cols),
-                        (box_x + 10.0, input_y + 1.0),
-                        false,
-                        colors.overlay_body_fg,
+                        &cut_to_cells(&header, header_cols),
+                        (detail_x, dy),
+                        true,
+                        header_color,
                         &mut inbox_glyphs,
                     );
+                    let more_w = text.measure_label(&more, false);
+                    text.shape_label(
+                        &more,
+                        (box_x + box_w - 10.0 - more_w, dy),
+                        false,
+                        colors.overlay_muted_fg,
+                        &mut inbox_glyphs,
+                    );
+                    dy = below_header;
+                    for line in &lines[layout.text.clone()] {
+                        text.shape_label(
+                            line,
+                            (detail_x, dy),
+                            false,
+                            colors.overlay_body_fg,
+                            &mut inbox_glyphs,
+                        );
+                        dy += m.height;
+                    }
+                    dy += 4.0;
+                    for (oi, (pill, &(row, col))) in options.iter().zip(&places).enumerate() {
+                        if !layout.options.contains(&row) {
+                            continue;
+                        }
+                        let is_sel = oi == inbox.selected_option;
+                        let ox = detail_x + col as f32 * m.width;
+                        let oy = dy + (row - layout.options.start) as f32 * option_h;
+                        let (bg, fg) = if is_sel {
+                            (colors.leader_bg, colors.leader_fg)
+                        } else {
+                            (colors.sidebar_item_active_bg, colors.overlay_body_fg)
+                        };
+                        let pw = cells_of(pill) as f32 * m.width;
+                        self.instances
+                            .push(Instance::solid(ox, oy - 1.0, pw, m.height + 4.0, bg));
+                        text.shape_label(pill, (ox, oy + 1.0), is_sel, fg, &mut inbox_glyphs);
+                    }
                 }
 
                 // Footer hint.
@@ -4720,50 +4718,16 @@ impl GpuRenderer {
                         let input_cols = ((box_w - 16.0) / m.width).floor().max(4.0) as usize;
                         let text_x = box_x + 8.0;
                         let text_y = y + 2.0;
-                        if st.field.value.is_empty() {
-                            if let Some(ref ph) = st.placeholder {
-                                text.shape_label(
-                                    &cut_to_cells(ph, input_cols),
-                                    (text_x, text_y),
-                                    false,
-                                    colors.overlay_muted_fg,
-                                    &mut modal_glyphs,
-                                );
-                            }
-                            self.instances.push(Instance::solid(
-                                text_x,
-                                text_y,
-                                2.0,
-                                m.height,
-                                colors.active_border,
-                            ));
-                        } else {
-                            let shown = st.field.display_value(st.password);
-                            let chars: Vec<char> = shown.chars().collect();
-                            let win_start =
-                                st.field.cursor.saturating_sub(input_cols.saturating_sub(1));
-                            let visible: String =
-                                chars.iter().skip(win_start).take(input_cols).collect();
-                            let cursor_col =
-                                st.field.cursor.saturating_sub(win_start).min(input_cols);
-                            let prefix: String =
-                                chars.iter().skip(win_start).take(cursor_col).collect();
-                            let cursor_x = text_x + text.measure_label(&prefix, false);
-                            text.shape_label(
-                                &visible,
-                                (text_x, text_y),
-                                false,
-                                colors.overlay_body_fg,
-                                &mut modal_glyphs,
-                            );
-                            self.instances.push(Instance::solid(
-                                cursor_x.min(box_x + box_w - 6.0),
-                                text_y,
-                                2.0,
-                                m.height,
-                                colors.active_border,
-                            ));
-                        }
+                        Self::emit_field_text(
+                            &mut self.instances,
+                            text,
+                            colors,
+                            (text_x, text_y, box_x + box_w - 6.0),
+                            input_cols,
+                            (&st.field.display_value(st.password), st.field.cursor),
+                            st.placeholder.as_deref(),
+                            &mut modal_glyphs,
+                        );
 
                         text.shape_label(
                             &cut_to_cells(&st.footer(), max_cols),

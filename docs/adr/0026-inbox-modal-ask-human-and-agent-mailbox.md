@@ -29,7 +29,7 @@ When supervising several agents in parallel, users need one place to triage ever
 
 3. **Dedicated GPU Inbox modal (`Ctrl+b i`, action `open_inbox`):**
    - Pure state machine (`iskra-gui/src/inbox.rs`) over `WireRequest::QueryInbox`, sorting items `waiting > question > error > mail > stalled > done` (oldest first within each group).
-   - Shows a live preview for highlighted `Waiting` panes (refreshed every 1s), fixed-option pills (`1`–`9` or `←`/`→` + `Enter`) and inline free-text reply for queued `ask-human` questions, and inline verified replies (`r`) / dismiss (`d`) / pane jump (`Enter`/`g`) for mail.
+   - Shows a live preview for highlighted `Waiting` panes (refreshed every 1s), fixed-option pills (`1`–`9` or `←`/`→` + `Enter`) and inline free-text reply for queued `ask-human` questions, and inline verified replies (`r`) / dismiss (`d`) / pane jump (`Enter`/`g`) for mail. Text wraps and scrolls (`PgUp`/`PgDn`); options take as many rows as they need, half of the box at least, with the selected one always shown.
    - Bottom tab bar displays a compact `INBOX <N>` badge whenever queued questions or unread/pending mail exist.
 
 4. **CLI verbs (`iskra-cli/src/inbox.rs`):**
