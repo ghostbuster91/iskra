@@ -380,7 +380,7 @@ pub fn event(ev: &WireEvent) -> String {
         WireEventKind::AgentSessionChanged { tab, pane, session } => json!({
             "tab": tab.map(|t| t.0),
             "pane": pane.0,
-            "session": agent_session_val(session.as_deref()),
+            "agent_session": agent_session_val(session.as_deref()),
         }),
         WireEventKind::AgentTurnFinished { tab, pane, turn } => json!({
             "tab": tab.map(|t| t.0),
@@ -455,7 +455,10 @@ pub fn event(ev: &WireEvent) -> String {
         }),
     };
     if let Value::Object(fields) = extra {
-        obj.extend(fields);
+        for (name, value) in fields {
+            let common = obj.insert(name, value);
+            debug_assert!(common.is_none(), "{}: a field twice", ev.kind.event_name());
+        }
     }
     Value::Object(obj).to_string()
 }
@@ -575,6 +578,25 @@ pub fn ui_prompt_result(result: &WireUiPromptResult, is_input: bool) -> String {
 mod tests {
     use super::*;
     use iskra_proto::{PaneId, SessionId, TabId};
+
+    #[test]
+    fn a_changed_conversation_leaves_the_session_id_of_the_event() {
+        let ev = WireEvent {
+            seq: 1,
+            timestamp_ms: 2,
+            session: Some(SessionId(3)),
+            session_name: Some("main".to_string()),
+            session_hidden: false,
+            kind: WireEventKind::AgentSessionChanged {
+                tab: None,
+                pane: PaneId(5),
+                session: None,
+            },
+        };
+        let json: Value = serde_json::from_str(&event(&ev)).unwrap();
+        assert_eq!(json["session"], 3);
+        assert_eq!(json.get("agent_session"), Some(&Value::Null));
+    }
 
     #[test]
     fn formats_event_ndjson_cleanly() {
