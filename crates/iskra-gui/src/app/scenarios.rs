@@ -9302,6 +9302,38 @@ fn neovim_follow_shim_exposes_structured_state_and_rpc_capabilities() {
     // Cleanly close Neovim so its `iskra pane serve` job shuts down.
     let (code, out) = run_cli(&server, None, &["close-pane", &nvim_pane_str]);
     assert_eq!(code, Some(0), "{out}");
+
+    // Neovim started in a shell leaves nothing on the pane when it ends. A file name that is not
+    // UTF-8 does not end its bridge.
+    h.wait_until("focus on the shell pane", |core, _| {
+        (core.focused_pane == Some(shell_pane)).then_some(())
+    });
+    h.wait_prompt();
+    let start = dir.join("start-nvim.sh");
+    let argv: Vec<String> = clean_nvim(&h)
+        .iter()
+        .chain(&["-S".to_string(), init_lua.display().to_string()])
+        .map(|arg| iskra_proto::remote::shell_quote(arg).to_string())
+        .collect();
+    write_script(
+        &start,
+        &format!(
+            "#!/bin/sh\nexec {} \"$(printf '{}/caf\\351.txt')\"\n",
+            argv.join(" "),
+            dir.display()
+        ),
+    );
+    h.type_text(&format!("{}\n", start.display()));
+    let shell_pane_str = shell_pane.0.to_string();
+    h.wait_until("the state of the Neovim in the shell", |_, _| {
+        let (_, out) = run_cli(&server, None, &["pane", "state", &shell_pane_str, "--json"]);
+        (out.contains(r#""editor":"nvim""#) && out.contains("caf")).then_some(())
+    });
+    h.type_in_program(":q\n");
+    h.wait_until("nothing left of it", |_, _| {
+        let (_, out) = run_cli(&server, None, &["pane", "caps", &shell_pane_str, "--json"]);
+        (out.contains(r#""methods":[]"#) && out.contains(r#""state":{}"#)).then_some(())
+    });
 }
 
 #[test]

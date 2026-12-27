@@ -1320,6 +1320,7 @@ fn run_serve(socket: &Path, args: &[String]) {
 
     if let Some(process) = watched {
         let socket = socket.to_path_buf();
+        let state_keys = state_keys.clone();
         std::thread::spawn(move || {
             process.wait();
             clear_keys(&socket, pane, &state_keys);
@@ -1422,6 +1423,8 @@ fn run_serve(socket: &Path, args: &[String]) {
     }
     done.store(true, Ordering::Relaxed);
     let _ = stream.shutdown(Shutdown::Both);
+    // The program closed its end, on its way out or because it needs no bridge any more.
+    clear_keys(socket, pane, &state_keys);
     // Avoid blocking forever if parent left stdin open after PaneRpcEnded.
     drop(stdin_thread);
 }

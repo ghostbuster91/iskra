@@ -41,6 +41,9 @@ local bridge = {
   last_state_json = nil,
 }
 
+-- What `current_state` publishes, cleared when Neovim or the bridge ends.
+local STATE_KEYS = { "editor", "file", "cursor", "follow", "modified", "filetype", "diagnostics" }
+
 local SEVERITY_NAMES = {
   [vim.diagnostic.severity.ERROR] = "error",
   [vim.diagnostic.severity.WARN] = "warn",
@@ -523,7 +526,12 @@ local function stop_bridge()
     bridge.timer = nil
   end
   if bridge.job_id and bridge.job_id > 0 then
-    pcall(vim.fn.jobstop, bridge.job_id)
+    -- At the end of its input the bridge clears what it published. Neovim must not kill it before.
+    pcall(vim.fn.chanclose, bridge.job_id, "stdin")
+    local ok, ended = pcall(vim.fn.jobwait, { bridge.job_id }, 500)
+    if not ok or ended[1] == -1 then
+      pcall(vim.fn.jobstop, bridge.job_id)
+    end
   end
   bridge.job_id = nil
   bridge.buf = ""
@@ -561,6 +569,10 @@ local function start_bridge(group)
     "--schema",
     'diagnostics={"type":"object","properties":{"all":{"type":"boolean"}}}',
   }
+  vim.list_extend(cmd, { "--while-pid", tostring(vim.fn.getpid()) })
+  for _, key in ipairs(STATE_KEYS) do
+    vim.list_extend(cmd, { "--state", key })
+  end
   bridge.buf = ""
   local job_id = vim.fn.jobstart(cmd, {
     stdout_buffered = false,
