@@ -50,6 +50,11 @@ Three things constrain where it may run:
    - `iskra reload-config` evaluates a `config.lua` itself and sends it with `announce: true`: the
      daemon then tells the windows showing panes `ConfigReloaded` and emits `config.reloaded`, as
      for `ReloadConfig`. A `config.toml` is still reloaded by the daemon.
+   - A window does not send a `config.toml`. When one opens (`IdentifyWindow`), the daemon reads its
+     file again if the text is not the one it last took settings from, or a client last sent
+     settings over: the file may have changed while no window was open. An unchanged file is left
+     alone, so `iskra theme <name>` lasts. A daemon started with a `config.lua` that is gone uses
+     the `config.toml` beside it.
    - `iskra ensure-server` and `iskra stdio` send it to a daemon they just started.
 4. **The sandbox.** Each evaluation gets a fresh Lua state with `base`, `table`, `string`, `math`,
    `utf8` and an `os` cut down to `getenv`, `date`, `time`, `clock` and `difftime`: no `io`, no

@@ -18,7 +18,7 @@ use calloop::channel as loop_channel;
 use calloop::generic::Generic;
 use calloop::timer::{TimeoutAction, Timer};
 use calloop::{EventLoop, Interest, LoopHandle, Mode, PostAction, RegistrationToken};
-use iskra_config::{Config, ConfigFormat, HistoryConfig, NewTabCwd, ServerSettings};
+use iskra_config::{Config, HistoryConfig, NewTabCwd, ServerSettings};
 use iskra_proto::debug::IpcDebug;
 use iskra_proto::framing::{FrameReader, FrameWriter, ReadStatus};
 use iskra_proto::log_line;
@@ -40,6 +40,7 @@ use iskra_vt::{
 };
 
 use crate::commands::{PaneCommands, SentTimes};
+use crate::config_file::{ConfigFile, is_lua};
 use crate::conversation::{Conversation, Owner};
 use crate::convert::{
     blocked_kind_to_wire, dirty_frame_to_wire, program_status_state_to_wire,
@@ -840,7 +841,7 @@ struct ViewerPacing {
 struct ServerState {
     loop_handle: LoopHandle<'static, ServerState>,
     socket_path: PathBuf,
-    config_path: Option<PathBuf>,
+    config_file: ConfigFile,
     /// Whether the settings are those of the config. If not, it is a `config.lua` or has an error,
     /// and they are defaults until a client sends or reloads them.
     config_read: bool,
@@ -949,8 +950,9 @@ impl ServerState {
         let debug_osc = std::env::var("ISKRA_DEBUG_OSC")
             .map(|v| !v.is_empty() && v != "0")
             .unwrap_or(false);
-        let is_lua = |path: &PathBuf| ConfigFormat::of(path) == ConfigFormat::Lua;
-        let read = match &config_path {
+        let mut config_file = ConfigFile::new(config_path);
+        config_file.mark_seen();
+        let read = match &config_file.path() {
             // The daemon never runs Lua (ADR-0022): the client that evaluates it sends its
             // settings with `ApplyServerConfig`.
             Some(path) if is_lua(path) => {
@@ -998,7 +1000,7 @@ impl ServerState {
         Self {
             loop_handle,
             socket_path,
-            config_path,
+            config_file,
             config_read,
             runtime_dir,
             home,
@@ -2066,6 +2068,13 @@ impl ServerState {
                     client.is_window = true;
                 }
                 self.pick_window_for_agent_notices();
+                // The windows open while the config changed handed over what it says; there may
+                // have been none.
+                match self.config_file.read_if_changed() {
+                    Some(Ok((cfg, _))) => self.apply_server_settings(cfg.server_settings()),
+                    Some(Err(e)) => log_line!("iskra-server config error: {e}"),
+                    None => {}
+                }
             }
             ClientMsg::ResizeViewport { viewport } => {
                 if let Some(sid) = self
@@ -3380,8 +3389,8 @@ impl ServerState {
             }
             ClientMsg::ReloadConfig => {
                 let path = self
-                    .config_path
-                    .clone()
+                    .config_file
+                    .path()
                     .unwrap_or_else(iskra_config::default_config_path);
                 match Config::load_from_path(&path) {
                     Ok((cfg, warnings)) => {
@@ -5088,6 +5097,7 @@ impl ServerState {
 
     /// Take a config's daemon settings, from the daemon's own file or from a client.
     fn apply_server_settings(&mut self, settings: ServerSettings) {
+        self.config_file.mark_seen();
         let ServerSettings {
             theme,
             scrollback_lines,
@@ -11068,6 +11078,66 @@ mod tests {
         assert_eq!(raw.encoding, iskra_proto::WireImageEncoding::Raw);
         assert_eq!(raw.bytes, vec![0u8; 16384]);
         assert_eq!((raw.total_len, raw.offset), (zstd.total_len, zstd.offset));
+    }
+
+    #[test]
+    fn a_window_finds_the_settings_of_a_config_that_changed_while_none_was_open() {
+        let srv = TestServer::start_with_config("[theme]\nname = \"tokyo-night\"\n");
+        let background = |identify: bool| {
+            let mut gui = srv.connect();
+            if identify {
+                write_frame_blocking(&mut gui, &ClientMsg::IdentifyWindow).unwrap();
+            }
+            let attach = ClientMsg::Attach {
+                session: Some("cfg".to_string()),
+                viewport: WireViewport::for_grid(60, 16, 10, 20),
+            };
+            write_frame_blocking(&mut gui, &attach).unwrap();
+            loop {
+                match read_frame_blocking(&mut gui).unwrap() {
+                    Some(ServerMsg::FrameUpdate(upd)) => return upd.default_bg,
+                    Some(_) => {}
+                    None => panic!("server disconnected unexpectedly"),
+                }
+            }
+        };
+        let nord = iskra_config::ThemePalette::nord().background;
+        assert_ne!(background(true), nord);
+        std::fs::write(srv.config_path(), "[theme]\nname = \"nord\"\n").unwrap();
+        assert_eq!(background(true), nord);
+
+        // `iskra theme <name>` lasts: the file says nothing new.
+        let mut ctl = srv.connect();
+        let gruvbox = iskra_config::ThemePalette::gruvbox_dark();
+        let set = ClientMsg::SetTheme {
+            session: None,
+            theme: Some(gruvbox.to_wire()),
+        };
+        write_frame_blocking(&mut ctl, &set).unwrap();
+        assert_eq!(read_frame_blocking(&mut ctl).unwrap(), Some(ServerMsg::Ok));
+        assert_eq!(background(true), gruvbox.background);
+        // So do the settings when the file is broken, or gone.
+        std::fs::write(srv.config_path(), "[theme\n").unwrap();
+        assert_eq!(background(true), gruvbox.background);
+        std::fs::remove_file(srv.config_path()).unwrap();
+        assert_eq!(background(true), gruvbox.background);
+    }
+
+    #[test]
+    fn a_config_toml_that_replaced_a_config_lua_is_reloaded() {
+        let srv = TestServer::start_with_lua_config("return {}\n");
+        let reload = || {
+            let mut ctl = srv.connect();
+            write_frame_blocking(&mut ctl, &ClientMsg::ReloadConfig).unwrap();
+            read_frame_blocking::<_, ServerMsg>(&mut ctl).unwrap()
+        };
+        std::fs::write(srv.config_path(), "").unwrap();
+        assert!(
+            matches!(reload(), Some(ServerMsg::Error { .. })),
+            "Lua is in use"
+        );
+        std::fs::remove_file(srv.lua_config_path()).unwrap();
+        assert_eq!(reload(), Some(ServerMsg::Ok));
     }
 
     #[test]

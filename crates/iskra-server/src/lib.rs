@@ -13,6 +13,7 @@
 )]
 
 mod commands;
+mod config_file;
 mod conversation;
 pub mod convert;
 mod history;
