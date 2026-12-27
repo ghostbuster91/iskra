@@ -32,7 +32,7 @@ use serde::{Deserialize, Serialize};
 
 /// Wire protocol version. Bump on any change to the encoding of `ClientMsg`/`ServerMsg` (outside
 /// the frozen prefix described on [`ClientMsg`]); the socket filename embeds it.
-pub const PROTOCOL_VERSION: u32 = 76;
+pub const PROTOCOL_VERSION: u32 = 77;
 
 /// Reason a program is in the `Waiting`/`blocked` state (OSC 7501 `kind=` parameter).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -2779,6 +2779,8 @@ pub enum ServerMsg {
     /// client and the pane's watchers.
     DesktopNotification {
         pane: PaneId,
+        /// `None` for a popup.
+        tab: Option<TabId>,
         title: String,
         body: String,
     },
@@ -2793,6 +2795,8 @@ pub enum ServerMsg {
     /// pane's watchers.
     Bell {
         pane: PaneId,
+        /// `None` for a popup.
+        tab: Option<TabId>,
     },
     /// Response to `ClientMsg::QueryHyperlink`.
     HyperlinkUri {

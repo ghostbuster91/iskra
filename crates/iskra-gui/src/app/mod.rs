@@ -3419,12 +3419,15 @@ impl AppCore {
         }
     }
 
-    pub fn mark_background_pane_attention(&mut self, pane: PaneId) {
-        if let Some(layout) = self.layout.as_ref()
-            && !layout.panes.iter().any(|p| p.pane == pane)
-            && let Some(tab) = layout.tabs.iter().find(|t| t.active_pane == pane)
+    /// Mark `tab`, where something happened, unless it is the one on screen.
+    fn mark_background_tab(&mut self, tab: Option<TabId>) {
+        if let Some(tab) = tab
+            && self
+                .layout
+                .as_ref()
+                .is_some_and(|l| tab != l.active_tab && l.tabs.iter().any(|t| t.id == tab))
         {
-            self.attention_tabs.insert(tab.id);
+            self.attention_tabs.insert(tab);
             self.request_redraw();
         }
     }
@@ -3457,15 +3460,8 @@ impl AppCore {
         if ran < min || (self.focused && on_screen) {
             return;
         }
-        if let Some(tab) = tab
-            && from == shown
-            && self
-                .layout
-                .as_ref()
-                .is_some_and(|l| tab != l.active_tab && l.tabs.iter().any(|t| t.id == tab))
-        {
-            self.attention_tabs.insert(tab);
-            self.request_redraw();
+        if from == shown {
+            self.mark_background_tab(tab);
         }
         if !notify {
             return;
@@ -3847,8 +3843,10 @@ impl AppCore {
             ServerMsg::ClipboardSet { text, .. } => {
                 self.set_clipboard_text(text);
             }
-            ServerMsg::DesktopNotification { pane, title, body } => {
-                self.mark_background_pane_attention(pane);
+            ServerMsg::DesktopNotification {
+                tab, title, body, ..
+            } => {
+                self.mark_background_tab(tab);
                 if !self.focused {
                     self.effects.push(PlatformEffect::Notify(Notification {
                         summary: if title.is_empty() {
@@ -3878,9 +3876,7 @@ impl AppCore {
                     self.request_redraw();
                 }
             }
-            ServerMsg::Bell { pane } => {
-                self.mark_background_pane_attention(pane);
-            }
+            ServerMsg::Bell { tab, .. } => self.mark_background_tab(tab),
             ServerMsg::CommandFinished {
                 pane,
                 tab,

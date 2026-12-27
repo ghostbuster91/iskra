@@ -5789,6 +5789,41 @@ fn a_long_command_that_finishes_out_of_view_is_reported() {
 }
 
 #[test]
+fn a_bell_or_notification_in_any_split_marks_the_tab() {
+    for (what, sequence) in [("bell", "\\007"), ("notification", "\\033]9;ready\\007")] {
+        let mut h = Harness::start(&format!("a_{what}_in_any_split_marks_the_tab"));
+        h.wait_prompt();
+        let rings = h.core().focused_pane.expect("attached");
+        let tab = h.core().layout.as_ref().expect("layout").active_tab;
+        // It waits for a line, sent once its tab is out of view.
+        h.type_text(&format!("echo waiting; read _; printf '{sequence}'\n"));
+        h.wait_line("waiting");
+        h.key("ctrl+b");
+        h.key("%");
+        h.wait_until("the focus in the other split", |core, _| {
+            (core.focused_pane != Some(rings)).then_some(())
+        });
+        h.key("ctrl+b");
+        h.key("c");
+        h.wait_until("another tab", |core, _| {
+            (core.layout.as_ref()?.active_tab != tab).then_some(())
+        });
+        assert!(!h.core().attention_tabs.contains(&tab));
+        h.cli_request(&ClientMsg::SendText {
+            pane: rings,
+            text: "\n".to_string(),
+            refuse_if_waiting: false,
+            bracketed: false,
+            require_bracketed: false,
+            require_agent: false,
+        });
+        h.wait_until(&format!("the {what} to mark the tab"), |core, _| {
+            core.attention_tabs.contains(&tab).then_some(())
+        });
+    }
+}
+
+#[test]
 fn only_the_window_used_last_announces_a_finished_command() {
     const SLOW: &str = "printf '\\033]133;C\\007'; sleep 1.2; printf '\\033]133;D;0\\007'";
     let mut used = Harness::start("only_the_window_used_last_announces_a_finished_command");

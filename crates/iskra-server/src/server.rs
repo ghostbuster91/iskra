@@ -6671,6 +6671,7 @@ impl ServerState {
                         pane_id,
                         &ServerMsg::DesktopNotification {
                             pane: pane_id,
+                            tab: tab_id,
                             title,
                             body,
                         },
@@ -6713,7 +6714,10 @@ impl ServerState {
                     self.broadcast_pane_notice(
                         session_id,
                         pane_id,
-                        &ServerMsg::Bell { pane: pane_id },
+                        &ServerMsg::Bell {
+                            pane: pane_id,
+                            tab: tab_id,
+                        },
                     );
                 }
                 TerminalEvent::PromptStarted { mark } => {
@@ -13896,7 +13900,7 @@ mod tests {
                     }
                     None
                 }
-                ServerMsg::Bell { pane } if pane == self.pane => {
+                ServerMsg::Bell { pane, .. } if pane == self.pane => {
                     self.bells += 1;
                     None
                 }
