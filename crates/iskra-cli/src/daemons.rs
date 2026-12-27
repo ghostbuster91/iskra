@@ -57,6 +57,7 @@ pub fn print_others_note(current: &Path) {
 }
 
 pub fn run(args: &[String], current: &Path) {
+    crate::remote::refuse_in_a_remote_shell("`iskra daemons`").unwrap_or_else(|e| crate::fail(e));
     match args.first().map(String::as_str) {
         None | Some("ls" | "list" | "--json") => {
             let mut json = false;
