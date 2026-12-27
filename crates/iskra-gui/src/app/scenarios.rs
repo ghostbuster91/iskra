@@ -646,7 +646,7 @@ fn pane_keys_reach_a_passthrough_program_instead_of_moving_focus() {
     assert_eq!(h.core().focused_pane, Some(right));
     h.key("ctrl+c");
     h.wait_prompt();
-    h.type_text("clear\n");
+    h.type_text("printf '\\033[H\\033[2J'\n");
     h.wait_screen("a cleared screen", |screen| !screen.contains("ready"));
 
     h.type_text(&format!("{}\n", fakevim.display()));
@@ -746,7 +746,7 @@ fn the_wheel_presses_arrows_in_a_full_screen_program() {
     // A program can turn that off.
     h.key("ctrl+c");
     h.wait_prompt();
-    h.type_text("clear; printf '\\033[?1007l'; echo off; cat -v\n");
+    h.type_text("printf '\\033[H\\033[2J\\033[?1007l'; echo off; cat -v\n");
     h.wait_line("off");
     h.scroll(3, 3, 1);
     h.type_text("end");
