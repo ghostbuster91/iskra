@@ -1490,9 +1490,10 @@ fn main() {
             } else {
                 let mut target_panes = Vec::new();
                 for f in &filters {
-                    if let Ok(pids) = resolve_target_panes(&overview, f) {
-                        target_panes.extend(pids);
-                    }
+                    target_panes.extend(
+                        resolve_target_panes(&overview, f)
+                            .unwrap_or_else(|(code, message)| fail_code(code, message)),
+                    );
                 }
                 overview
                     .into_iter()

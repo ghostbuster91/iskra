@@ -10617,3 +10617,14 @@ fn closing_a_pane_that_does_not_exist_is_an_error() {
     assert_eq!(code, Some(1), "{out}");
     assert!(out.contains("pane 9999 not found"), "{out}");
 }
+
+#[test]
+fn the_status_of_a_target_that_does_not_exist_is_an_error() {
+    let server = TestServer::start();
+    assert_eq!(run_cli(&server, None, &["new-session", "work"]).0, Some(0));
+    for args in [vec!["status", "9999"], vec!["status", "nope", "--json"]] {
+        let (code, out) = run_cli(&server, None, &args);
+        assert_eq!(code, Some(5), "{args:?}: {out}");
+        assert!(!out.contains("[]"), "{args:?}: {out}");
+    }
+}
