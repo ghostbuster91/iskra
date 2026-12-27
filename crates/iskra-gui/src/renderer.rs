@@ -250,15 +250,18 @@ struct Uniforms {
     /// Added to every instance position: scene space starts below the title bar.
     origin: [f32; 2],
     _pad: [f32; 2],
+    /// The colour around the cards.
+    card_border: [f32; 4],
 }
 
 impl Uniforms {
-    fn new(width: u32, height: u32, origin_y: f32) -> Self {
+    fn new(width: u32, height: u32, origin_y: f32, card_border: [f32; 4]) -> Self {
         Self {
             viewport: [width as f32, height as f32],
             atlas_size: [ATLAS_SIZE as f32, ATLAS_SIZE as f32],
             origin: [0.0, origin_y],
             _pad: [0.0; 2],
+            card_border,
         }
     }
 }
@@ -472,6 +475,7 @@ pub struct GpuRenderer {
     uniform_buf: wgpu::Buffer,
     /// Title bar height the uniforms currently shift the scene by.
     scene_origin_y: f32,
+    card_border: [f32; 4],
     titlebar_title_cache: Option<TitlebarTitleCache>,
     atlas_tex: wgpu::Texture,
     bind_group: wgpu::BindGroup,
@@ -737,7 +741,12 @@ impl GpuRenderer {
 
         let uniform_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("iskra-uniforms"),
-            contents: bytemuck::bytes_of(&Uniforms::new(config.width, config.height, 0.0)),
+            contents: bytemuck::bytes_of(&Uniforms::new(
+                config.width,
+                config.height,
+                0.0,
+                [0.0; 4],
+            )),
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         });
 
@@ -908,6 +917,7 @@ impl GpuRenderer {
             pipeline,
             uniform_buf,
             scene_origin_y: 0.0,
+            card_border: [0.0; 4],
             titlebar_title_cache: None,
             atlas_tex,
             bind_group,
@@ -1531,6 +1541,7 @@ impl GpuRenderer {
                 self.config.width,
                 self.config.height,
                 self.scene_origin_y,
+                self.card_border,
             )),
         );
     }
@@ -2143,7 +2154,7 @@ impl GpuRenderer {
             let max_off = sb.total.saturating_sub(sb.len).max(1) as f32;
             let frac = (sb.offset as f32 / max_off).clamp(0.0, 1.0);
             let thumb_y = origin_y + frac * (ph - thumb_h);
-            instances.push(Instance::rounded(
+            instances.push(Instance::solid(
                 bx,
                 thumb_y,
                 bar_w,
@@ -2781,8 +2792,9 @@ impl GpuRenderer {
             .titlebar
             .as_ref()
             .map_or(0.0, |t| t.decorations.titlebar_h);
-        if titlebar_h != self.scene_origin_y {
+        if (titlebar_h, colors.active_border) != (self.scene_origin_y, self.card_border) {
             self.scene_origin_y = titlebar_h;
+            self.card_border = colors.active_border;
             self.write_uniforms();
         }
         let vw = self.config.width as f32;

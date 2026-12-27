@@ -12,6 +12,8 @@ struct Uniforms {
     // Scene-space origin on the surface (shifted down below the client-side title bar).
     origin: vec2<f32>,
     _pad: vec2<f32>,
+    // Of the theme, around the cards.
+    card_border: vec4<f32>,
 };
 
 @group(0) @binding(0)
@@ -79,8 +81,8 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     }
     if in.kind == 3u {
         // Rounded card SDF with a crisp 1.5px border.
-        let radius = 10.0;
         let half = in.size_px * 0.5;
+        let radius = min(10.0, min(half.x, half.y));
         let p = abs(in.local_px - half) - (half - vec2<f32>(radius));
         let dist = length(max(p, vec2<f32>(0.0))) + min(max(p.x, p.y), 0.0) - radius;
         let alpha = 1.0 - smoothstep(-0.75, 0.75, dist);
@@ -88,8 +90,7 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
             discard;
         }
         let border = smoothstep(-2.0, -0.75, dist);
-        let border_col = vec3<f32>(0.494, 0.612, 0.847); // Kanagawa waveBlue accent
-        let rgb = mix(in.color.rgb, border_col, border * 0.85);
+        let rgb = mix(in.color.rgb, u.card_border.rgb, border * 0.85);
         return vec4<f32>(rgb, in.color.a * alpha);
     }
     // kind == 4u: curly undercurl, three lines high. Whole waves fit in the cell, so the wave goes
