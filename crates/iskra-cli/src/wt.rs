@@ -112,12 +112,54 @@ fn list_git_worktrees(cwd: &Path) -> Result<Vec<GitWorktree>, String> {
     Ok(parse_worktree_porcelain(&raw))
 }
 
+/// The checkout that stands for the repository: its config, the files new worktrees get, and the
+/// branch merged into when nothing else says one. Of a bare repository, which has no checkout of
+/// its own, it is the worktree on `[worktree] base_branch`, else on the repository's `HEAD`.
 fn main_worktree_root(cwd: &Path) -> Result<PathBuf, String> {
     let wts = list_git_worktrees(cwd)?;
-    wts.into_iter()
-        .find(|w| !w.bare)
-        .map(|w| w.path)
-        .ok_or_else(|| "not inside a git repository".to_string())
+    let Some(first) = wts.first() else {
+        return Err("not inside a git repository".to_string());
+    };
+    if !first.bare {
+        return Ok(first.path.clone());
+    }
+    let base = crate::agent::load_config()?.worktree.base_branch;
+    let branch = base
+        .or_else(|| current_branch(&first.path))
+        .unwrap_or_else(|| "main".to_string());
+    wts.iter()
+        .find(|w| w.branch.as_deref() == Some(branch.as_str()))
+        .map(|w| w.path.clone())
+        .ok_or_else(|| {
+            format!(
+                "{} is a bare repository and has no worktree on `{branch}`; make one with \
+                 `git worktree add`, or set `[worktree] base_branch` to a branch that has one",
+                first.path.display()
+            )
+        })
+}
+
+/// Where a relative `[worktree] dir` starts, and what `{project}` stands for: the main checkout,
+/// or a bare repository. One in a hidden directory (`project/.bare`) goes by the directory that is
+/// in.
+fn worktree_anchor(main_root: &Path) -> (PathBuf, String) {
+    let bare = list_git_worktrees(main_root)
+        .ok()
+        .and_then(|wts| wts.into_iter().next())
+        .filter(|w| w.bare)
+        .map(|w| w.path);
+    let is_bare = bare.is_some();
+    let mut anchor = bare.unwrap_or_else(|| main_root.to_path_buf());
+    let name = |p: &Path| p.file_name().map(|n| n.to_string_lossy().into_owned());
+    if is_bare && name(&anchor).is_some_and(|n| n.starts_with('.')) {
+        anchor.pop();
+    }
+    let project = name(&anchor).unwrap_or_else(|| "repo".to_string());
+    let project = match project.strip_suffix(".git") {
+        Some(stem) if is_bare => stem.to_string(),
+        _ => project,
+    };
+    (anchor, project)
 }
 
 fn load_effective_config(repo_root: &Path) -> Result<Config, String> {
@@ -193,16 +235,13 @@ fn env_var(name: &str) -> Option<String> {
     std::env::var(name).ok().filter(|v| !v.is_empty())
 }
 
-/// Directory the worktrees of the repository at `main_root` are created in (`[worktree] dir`).
+/// Directory the worktrees of a repository are created in (`[worktree] dir`), given its
+/// [`worktree_anchor`].
 fn worktree_parent(
-    main_root: &Path,
+    (anchor, project): (&Path, &str),
     cfg: &WorktreeConfig,
     env: &dyn Fn(&str) -> Option<String>,
 ) -> Result<PathBuf, String> {
-    let project = main_root
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "repo".to_string());
     let raw = cfg.dir.as_str();
     let invalid = |why: &str| format!("invalid worktree.dir `{raw}`: {why}");
     // `{project}` goes in last, so a `$` in the repository's name is not expanded.
@@ -210,7 +249,7 @@ fn worktree_parent(
     if expanded.replace("{project}", "").contains(['{', '}']) {
         return Err(invalid("the only placeholder is `{project}`"));
     }
-    let dir = PathBuf::from(expanded.replace("{project}", &project));
+    let dir = PathBuf::from(expanded.replace("{project}", project));
     if !dir.components().any(|c| matches!(c, Component::Normal(_))) {
         return Err(invalid("must name a directory"));
     }
@@ -219,7 +258,7 @@ fn worktree_parent(
     }
     // Resolve `..` here: the path goes into tab directories, which are compared by component.
     let mut parent = PathBuf::new();
-    for c in main_root.join(dir).components() {
+    for c in anchor.join(dir).components() {
         match c {
             Component::ParentDir => {
                 parent.pop();
@@ -250,7 +289,8 @@ fn is_worktree_of(main_root: &Path, path: &Path) -> Result<bool, String> {
 pub(crate) fn next_free_branch(src_root: &Path, prefix: &str) -> Result<String, String> {
     let main_root = main_worktree_root(src_root)?;
     let cfg = load_effective_config(&main_root)?;
-    let wt_parent = worktree_parent(&main_root, &cfg.worktree, &env_var)?;
+    let (anchor, project) = worktree_anchor(&main_root);
+    let wt_parent = worktree_parent((&anchor, &project), &cfg.worktree, &env_var)?;
     let source = slugify_branch(
         &src_root
             .file_name()
@@ -915,7 +955,8 @@ fn create_worktree_with(
         .map(str::to_string)
         .unwrap_or_else(|| slugify_branch(opts.branch));
     validate_dir_component(&handle, "worktree handle")?;
-    let wt_parent = worktree_parent(main_root, &cfg.worktree, &env_var)?;
+    let (anchor, project) = worktree_anchor(main_root);
+    let wt_parent = worktree_parent((&anchor, &project), &cfg.worktree, &env_var)?;
     let wt_path = wt_parent.join(&handle);
     let branch = opts.branch;
     validate_git_ref(branch, "branch")?;
@@ -1983,7 +2024,7 @@ branch refs/heads/feat/auth
                 dir: dir.to_string(),
                 ..Default::default()
             };
-            worktree_parent(Path::new("/w/repo"), &cfg, &env)
+            worktree_parent((Path::new("/w/repo"), "repo"), &cfg, &env)
         };
         for (dir, want) in [
             (WorktreeConfig::default().dir.as_str(), "/w/repo__worktrees"),

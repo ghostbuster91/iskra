@@ -9311,6 +9311,9 @@ impl WtRepo {
         self.git(dir, &["commit", "-qm", &format!("change {file}")]);
     }
 
+    fn read(&self, path: &str) -> Option<String> {
+        std::fs::read_to_string(self.at(path)).ok()
+    }
 
 
     /// `iskra wt <args>` in `dir`: whether it succeeded, and what it printed.
@@ -9325,6 +9328,37 @@ impl WtRepo {
         assert!(ok, "{args:?}: {out}");
         out
     }
+}
+
+#[test]
+fn worktrees_of_a_bare_repository_go_by_the_branch_of_its_head() {
+    let repo = WtRepo::new("[worktree]\ncopy_files = [\".env\"]\n");
+    repo.git(".", &["clone", "-q", "--bare", "repo", "bare.git"]);
+    // git lists them by name, so `alpha` comes first.
+    let [zmain, alpha] = ["zmain", "alpha"].map(|dir| repo.at(dir).display().to_string());
+    repo.git("bare.git", &["worktree", "add", "-q", &zmain, "main"]);
+    repo.git(
+        "bare.git",
+        &["worktree", "add", "-q", "-b", "alpha", &alpha, "main"],
+    );
+    for dir in ["zmain", "alpha"] {
+        std::fs::write(repo.at(dir).join(".env"), dir).expect("write .env");
+    }
+    repo.ok("alpha", &["add", "x", "--base", "main", "--headless"]);
+    // Beside the repository, under its name.
+    assert_eq!(
+        repo.read("bare__worktrees/x/.env").as_deref(),
+        Some("zmain")
+    );
+    let (ok, out) = repo.run("alpha", &["remove", "zmain"]);
+    assert!(!ok && out.contains("main worktree"), "{out}");
+    repo.ok("zmain", &["remove", "alpha", "--force"]);
+
+    let (_, out) = repo.run("zmain", &["path", "x"]);
+    assert!(out.contains("bare__worktrees/x"), "{out}");
+    repo.git("zmain", &["checkout", "-q", "--detach"]);
+    let (ok, out) = repo.run("zmain", &["add", "y", "--headless"]);
+    assert!(!ok && out.contains("no worktree on `main`"), "{out}");
 }
 
 #[test]

@@ -1101,6 +1101,11 @@ A new branch starts at `--base`, else `[worktree] base_branch`, else the branch 
 command runs in; `HEAD` is that checkout's too. If a file operation or `post_create` fails, the
 worktree stays, and running the same `iskra wt add` again finishes its setup.
 
+**Bare repositories** (`project/.bare` or `project.git` with worktrees beside it) work too. The
+worktree on `[worktree] base_branch`, else on the bare repository's `HEAD`, stands for the main
+checkout: its `.iskra.toml` and files are the ones used. A relative `dir` starts at the bare
+repository, or at the directory around a hidden one, and `{project}` is that directory's name.
+
 ---
 
 ## 4.5. Agent Session Interop: fork, review, hand off (Slice 8)
