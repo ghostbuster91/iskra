@@ -419,6 +419,9 @@ iskra send work:@focused "run the tests" --enter    # the focused pane of sessio
   `invalid_params`. A text that would start with `-` gets a `--` before it.
 - All params are on the command's stdin as JSON, for optional ones, and `$ISKRA_RPC_METHOD` and
   `$ISKRA_RPC_PANE` say what was called. What it prints must be JSON and is the result.
+- Calls of one method run one after the other, those of different methods side by side. The reply
+  goes out when the command ends, even if it left a program running. A call whose caller has given up
+  is dropped if it has not started; a command that runs is left to end.
 - With no `--exec` at all, calls and replies are JSON lines on stdout and stdin.
 - `--while-pid PID` serves until that process ends, then clears the state keys named with `--state`.
   A program's plugin starts the bridge in the background and has nothing to clean up:

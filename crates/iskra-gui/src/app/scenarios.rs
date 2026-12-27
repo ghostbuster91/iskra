@@ -9023,6 +9023,72 @@ fn pane_methods_run_commands_until_their_process_ends() {
         "{out}"
     );
 
+    // A slow command holds up neither another method nor, by a program it leaves running, its own
+    // answer. A call that was given up while it waited does not run.
+    let calls = h.server_dir().join("slow.log");
+    let gate = h.server_dir().join("gate");
+    let made = std::process::Command::new("mkfifo").arg(&gate).status();
+    assert!(made.expect("run mkfifo").success());
+    let mut slow = std::process::Command::new(workspace_cli())
+        .args([
+            "pane", "serve", "--pane", &pane_arg, "--method", "slow", "--exec",
+        ])
+        .arg(format!(
+            "sh -c 'echo \"$1\" >> {}; read line < {}; sleep 600 & echo $! >> {}' sh {{n}}",
+            calls.display(),
+            gate.display(),
+            h.server_dir().join("left.pid").display(),
+        ))
+        .args(["--method", "quick", "--exec", "echo 1"])
+        .env("ISKRA_SOCKET", server.socket())
+        .spawn()
+        .expect("start the second bridge");
+    h.wait_until("the slow method", |_, _| {
+        caps(&server).contains(r#""name":"slow""#).then_some(())
+    });
+    let call_slow = |n: &str, timeout: &str| {
+        let params = format!(r#"{{"n":"{n}"}}"#);
+        std::process::Command::new(workspace_cli())
+            .args([
+                "pane",
+                "call",
+                &pane_arg,
+                "slow",
+                &params,
+                "--timeout",
+                timeout,
+            ])
+            .env("ISKRA_SOCKET", server.socket())
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .expect("call the slow method")
+    };
+    let lines = || std::fs::read_to_string(&calls).unwrap_or_default();
+    let mut first = call_slow("first", "30");
+    h.wait_until("the first call to run", |_, _| {
+        (lines() == "first\n").then_some(())
+    });
+    let (code, out) = run_cli(&server, None, &["pane", "call", &pane_arg, "quick"]);
+    assert_eq!((code, out.trim()), (Some(0), "1"));
+    let given_up = call_slow("given-up", "0.2").wait().expect("the caller");
+    assert_eq!(given_up.code(), Some(124));
+    std::fs::write(&gate, "go\n").expect("let the first go on");
+    assert!(first.wait().expect("the first caller").success());
+    let mut last = call_slow("last", "30");
+    h.wait_until("the last call to run", |_, _| {
+        lines().contains("last\n").then_some(())
+    });
+    std::fs::write(&gate, "go\n").expect("let the last go on");
+    assert!(last.wait().expect("the last caller").success());
+    assert_eq!(lines(), "first\nlast\n");
+    slow.kill().expect("end the second bridge");
+    slow.wait().expect("reap the second bridge");
+    let left = std::fs::read_to_string(h.server_dir().join("left.pid")).expect("what was left");
+    for pid in left.lines() {
+        let ended = std::process::Command::new("kill").arg(pid).status();
+        assert!(ended.expect("run kill").success());
+    }
+
     program.kill().expect("end the program");
     program.wait().expect("reap the program");
     assert!(bridge.wait().expect("the bridge ends too").success());

@@ -1,15 +1,17 @@
 //! `iskra pane <state|set-state|clear-state|caps|call|serve>` — structured pane state and
 //! proxied RPC methods for agents and external TUI integrations.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::io::{BufRead, Read, Write};
 use std::net::Shutdown;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::process::{Command, Stdio};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::sync::mpsc::{Receiver, channel};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
 
 use iskra_config::open::expand_placeholders;
 use iskra_config::split_shell_words;
@@ -944,14 +946,141 @@ fn pidfd_open(_pid: libc::pid_t) -> Option<OwnedFd> {
     None
 }
 
-fn run_exec_handler(
-    exec_cmd: &[String],
+/// The calls of one method, oldest first. They run one after the other; those of another method do
+/// not wait for them.
+#[derive(Default)]
+struct CallQueue {
+    waiting: Mutex<VecDeque<Call>>,
+    added: Condvar,
+}
+
+struct Call {
     id: PaneRpcId,
     pane: PaneId,
-    method: &str,
-    params_json: &str,
-) -> WirePaneRpcResult {
-    let params = serde_json::from_str(params_json).unwrap_or(Value::Null);
+    method: String,
+    params_json: String,
+}
+
+impl CallQueue {
+    fn waiting(&self) -> MutexGuard<'_, VecDeque<Call>> {
+        self.waiting.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn add(&self, call: Call) {
+        self.waiting().push_back(call);
+        self.added.notify_one();
+    }
+
+    /// Nobody waits for the answer any more. A call that already runs is left to end.
+    fn drop_call(&self, id: PaneRpcId) {
+        self.waiting().retain(|call| call.id != id);
+    }
+
+    fn next(&self) -> Call {
+        let mut waiting = self.waiting();
+        loop {
+            if let Some(call) = waiting.pop_front() {
+                return call;
+            }
+            waiting = self
+                .added
+                .wait(waiting)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+    }
+}
+
+/// Run each call's command and answer with what it prints, until the pane or the daemon is gone.
+fn serve_commands(stream: &mut UnixStream, commands: BTreeMap<String, Vec<String>>) {
+    let replies = stream
+        .try_clone()
+        .unwrap_or_else(|e| fail(format!("failed to clone IPC stream: {e}")));
+    let replies = Arc::new(Mutex::new(replies));
+    let reply = |to: &Mutex<UnixStream>, id: PaneRpcId, result: WirePaneRpcResult| {
+        let mut to = to.lock().unwrap_or_else(PoisonError::into_inner);
+        write_frame_blocking(&mut *to, &ClientMsg::RespondPaneRpc { id, result })
+            .unwrap_or_else(|e| fail(e.to_string()));
+    };
+    let queues: BTreeMap<String, Arc<CallQueue>> = commands
+        .into_iter()
+        .map(|(method, command)| {
+            let queue = Arc::new(CallQueue::default());
+            let (calls, replies) = (Arc::clone(&queue), Arc::clone(&replies));
+            std::thread::spawn(move || {
+                loop {
+                    let call = calls.next();
+                    reply(&replies, call.id, run_exec_handler(&command, &call));
+                }
+            });
+            (method, queue)
+        })
+        .collect();
+    loop {
+        match read_frame_blocking::<_, ServerMsg>(stream) {
+            Ok(Some(ServerMsg::PaneRpcRequest {
+                id,
+                pane,
+                method,
+                params_json,
+            })) => match queues.get(&method) {
+                Some(queue) => queue.add(Call {
+                    id,
+                    pane,
+                    method,
+                    params_json,
+                }),
+                None => reply(
+                    &replies,
+                    id,
+                    WirePaneRpcResult::Error {
+                        code: "unknown_method".to_string(),
+                        message: format!("method `{method}` is not served here"),
+                    },
+                ),
+            },
+            Ok(Some(ServerMsg::PaneRpcCancel { id })) => {
+                queues.values().for_each(|queue| queue.drop_call(id));
+            }
+            Ok(Some(ServerMsg::PaneRpcEnded { .. })) | Ok(None) => return,
+            Ok(Some(_)) => {}
+            Err(e) => fail(e.to_string()),
+        }
+    }
+}
+
+/// How long the output of a command that has ended is waited for. It is all there by then, but the
+/// end of it does not come while a program the command left running holds the pipe.
+const OUTPUT_AFTER_END: Duration = Duration::from_secs(1);
+
+/// Read `pipe` on a thread of its own, so that a command never waits for its other pipe to be read.
+fn read_pipe(pipe: Option<impl Read + Send + 'static>) -> Receiver<Vec<u8>> {
+    let (tx, rx) = channel();
+    if let Some(mut pipe) = pipe {
+        std::thread::spawn(move || {
+            let mut buf = [0; 16 * 1024];
+            while let Ok(n @ 1..) = pipe.read(&mut buf) {
+                if tx.send(buf[..n].to_vec()).is_err() {
+                    break;
+                }
+            }
+        });
+    }
+    rx
+}
+
+fn text_until(output: &Receiver<Vec<u8>>, deadline: Instant) -> String {
+    let mut all = Vec::new();
+    while let Ok(chunk) = output.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+        all.extend(chunk);
+        if Instant::now() >= deadline {
+            break;
+        }
+    }
+    String::from_utf8_lossy(&all).trim().to_string()
+}
+
+fn run_exec_handler(exec_cmd: &[String], call: &Call) -> WirePaneRpcResult {
+    let params = serde_json::from_str(&call.params_json).unwrap_or(Value::Null);
     let exec_cmd = match expand_command(exec_cmd, &params) {
         Ok(argv) => argv,
         Err(message) => {
@@ -963,9 +1092,9 @@ fn run_exec_handler(
     };
     let mut cmd = Command::new(&exec_cmd[0]);
     cmd.args(&exec_cmd[1..])
-        .env("ISKRA_RPC_METHOD", method)
-        .env("ISKRA_RPC_PANE", pane.0.to_string())
-        .env("ISKRA_RPC_ID", id.0.to_string())
+        .env("ISKRA_RPC_METHOD", &call.method)
+        .env("ISKRA_RPC_PANE", call.pane.0.to_string())
+        .env("ISKRA_RPC_ID", call.id.0.to_string())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -979,11 +1108,13 @@ fn run_exec_handler(
             };
         }
     };
+    let stdout = read_pipe(child.stdout.take());
+    let stderr = read_pipe(child.stderr.take());
     if let Some(mut stdin) = child.stdin.take() {
-        let _ = stdin.write_all(params_json.as_bytes());
+        let _ = stdin.write_all(call.params_json.as_bytes());
     }
-    let output = match child.wait_with_output() {
-        Ok(o) => o,
+    let status = match child.wait() {
+        Ok(status) => status,
         Err(e) => {
             return WirePaneRpcResult::Error {
                 code: "exec_failed".to_string(),
@@ -991,29 +1122,28 @@ fn run_exec_handler(
             };
         }
     };
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-        let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    let deadline = Instant::now() + OUTPUT_AFTER_END;
+    let stdout = text_until(&stdout, deadline);
+    if !status.success() {
+        let stderr = text_until(&stderr, deadline);
         let message = if !stderr.is_empty() {
             stderr
         } else if !stdout.is_empty() {
             stdout
         } else {
-            format!("handler exited with {}", output.status)
+            format!("handler exited with {status}")
         };
         return WirePaneRpcResult::Error {
             code: "handler_error".to_string(),
             message,
         };
     }
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let trimmed = stdout.trim();
-    if trimmed.is_empty() {
+    if stdout.is_empty() {
         return WirePaneRpcResult::Ok {
             result_json: "null".to_string(),
         };
     }
-    match validate_trimmed(trimmed) {
+    match validate_trimmed(&stdout) {
         Ok(valid) => WirePaneRpcResult::Ok {
             result_json: valid.to_string(),
         },
@@ -1199,32 +1329,8 @@ fn run_serve(socket: &Path, args: &[String]) {
     }
 
     if !commands.is_empty() {
-        loop {
-            match read_frame_blocking::<_, ServerMsg>(&mut stream) {
-                Ok(Some(ServerMsg::PaneRpcRequest {
-                    id,
-                    pane: target_pane,
-                    method,
-                    params_json,
-                })) => {
-                    let result = match commands.get(&method) {
-                        Some(cmd) => run_exec_handler(cmd, id, target_pane, &method, &params_json),
-                        None => WirePaneRpcResult::Error {
-                            code: "unknown_method".to_string(),
-                            message: format!("method `{method}` is not served here"),
-                        },
-                    };
-                    if let Err(e) =
-                        write_frame_blocking(&mut stream, &ClientMsg::RespondPaneRpc { id, result })
-                    {
-                        fail(e.to_string());
-                    }
-                }
-                Ok(Some(ServerMsg::PaneRpcEnded { .. })) | Ok(None) => return,
-                Ok(Some(_)) => {}
-                Err(e) => fail(e.to_string()),
-            }
-        }
+        serve_commands(&mut stream, commands);
+        return;
     }
 
     // JSON-lines stdio bridge mode:
