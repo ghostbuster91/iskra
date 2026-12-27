@@ -24,6 +24,7 @@ use raw_window_handle::{
 };
 use wgpu::util::DeviceExt;
 
+use crate::box_drawing::light_stroke;
 use crate::copymode::CopyMode;
 use crate::custom_shader::{Globals, ShaderTarget};
 use crate::flash::FlashMode;
@@ -61,9 +62,10 @@ pub const CURSOR_ALPHA_UNFOCUSED: u8 = 102;
 /// Where a cursor of `style` sits in its cell: left, top, width and height from the cell's
 /// top-left corner. A hollow block is an outline of the same extent.
 pub fn cursor_rect(style: CursorStyle, cell: (f32, f32)) -> [f32; 4] {
+    let line = light_stroke(cell.0);
     match style {
-        CursorStyle::Bar => [0.0, 0.0, 2.0, cell.1],
-        CursorStyle::Underline => [0.0, cell.1 - 2.5, cell.0, 2.5],
+        CursorStyle::Bar => [0.0, 0.0, 2.0 * line, cell.1],
+        CursorStyle::Underline => [0.0, cell.1 - 2.5 * line, cell.0, 2.5 * line],
         CursorStyle::Block | CursorStyle::BlockHollow => [0.0, 0.0, cell.0, cell.1],
     }
 }
@@ -517,16 +519,17 @@ fn contrast(a: Rgb, b: Rgb) -> f32 {
     (a.max(b) + 0.05) / (a.min(b) + 0.05)
 }
 
-/// Where the dots or dashes of an underline are in a cell `width` wide, as (offset, length). They
+/// Where the dots or dashes of an underline `line` thick are in a cell `width` wide, as (offset,
+/// length). They
 /// go on evenly from one cell to the next.
-fn line_pieces(width: f32, dotted: bool) -> impl Iterator<Item = (f32, f32)> {
+fn line_pieces(width: f32, line: f32, dotted: bool) -> impl Iterator<Item = (f32, f32)> {
     let count = if dotted {
-        (width / 3.5).round().max(2.0)
+        (width / (3.5 * line)).round().max(2.0)
     } else {
         2.0
     };
     let step = width / count;
-    let len = if dotted { 1.5 } else { step * 0.6 };
+    let len = if dotted { 1.5 * line } else { step * 0.6 };
     (0..count as u8).map(move |i| (f32::from(i) * step + (step - len) * 0.5, len))
 }
 
@@ -1574,6 +1577,8 @@ impl GpuRenderer {
             h: ph,
         };
         let cell = (m.width, m.height);
+        // As thick as the light lines of box drawing, so that all lines grow with the text.
+        let line = light_stroke(m.width);
 
         // Kitty z < i32::MIN/2: below explicit cell backgrounds (above the pane default bg).
         Self::emit_image_layer(
@@ -1680,9 +1685,9 @@ impl GpuRenderer {
                                 if cell.has_hyperlink() {
                                     instances.push(Instance::solid_rgba8(
                                         x,
-                                        y + m.height - 2.0,
+                                        y + m.height - 1.0 - line,
                                         m.width,
-                                        1.0,
+                                        line,
                                         pack_rgb(cell_fg, 102),
                                     ));
                                 }
@@ -1690,9 +1695,9 @@ impl GpuRenderer {
                             UnderlineStyle::Curly => {
                                 instances.push(Instance::undercurl_rgba8(
                                     x,
-                                    y + m.height - 3.5,
+                                    y + m.height - 0.5 - 3.0 * line,
                                     m.width,
-                                    3.0,
+                                    3.0 * line,
                                     pack_rgb(map_rgb(cell.line_color()), 255),
                                 ));
                             }
@@ -1700,27 +1705,27 @@ impl GpuRenderer {
                                 let col = pack_rgb(map_rgb(cell.line_color()), 255);
                                 instances.push(Instance::solid_rgba8(
                                     x,
-                                    y + m.height - 3.0,
+                                    y + m.height - 3.0 * line,
                                     m.width,
-                                    1.0,
+                                    line,
                                     col,
                                 ));
                                 instances.push(Instance::solid_rgba8(
                                     x,
-                                    y + m.height - 1.0,
+                                    y + m.height - line,
                                     m.width,
-                                    1.0,
+                                    line,
                                     col,
                                 ));
                             }
                             UnderlineStyle::Dotted | UnderlineStyle::Dashed => {
                                 let dotted = cell.underline() == UnderlineStyle::Dotted;
-                                for (dx, w) in line_pieces(m.width, dotted) {
+                                for (dx, w) in line_pieces(m.width, line, dotted) {
                                     instances.push(Instance::solid_rgba8(
                                         x + dx,
-                                        y + m.height - 2.0,
+                                        y + m.height - 1.0 - line,
                                         w,
-                                        1.5,
+                                        line,
                                         pack_rgb(map_rgb(cell.line_color()), 255),
                                     ));
                                 }
@@ -1728,9 +1733,9 @@ impl GpuRenderer {
                             UnderlineStyle::Single => {
                                 instances.push(Instance::solid_rgba8(
                                     x,
-                                    y + m.height - 2.0,
+                                    y + m.height - 1.0 - line,
                                     m.width,
-                                    1.25,
+                                    line,
                                     pack_rgb(map_rgb(cell.line_color()), 255),
                                 ));
                             }
@@ -1740,7 +1745,7 @@ impl GpuRenderer {
                                 x,
                                 y + m.height * 0.5,
                                 m.width,
-                                1.25,
+                                line,
                                 pack_rgb(cell_fg, 230),
                             ));
                         }
@@ -1883,7 +1888,7 @@ impl GpuRenderer {
                     block_cursor = Some((cur.y as usize, cur.x as usize, cur_rgb));
                 }
                 CursorStyle::Block | CursorStyle::BlockHollow => {
-                    let t = 1.5;
+                    let t = 1.5 * line;
                     instances.push(Instance::solid_rgba8(cx, cy, m.width, t, color));
                     instances.push(Instance::solid_rgba8(
                         cx,
@@ -5704,6 +5709,13 @@ mod tests {
             len: 40,
         };
         assert_eq!(scroll_position_label(no_history), None);
+    }
+
+    #[test]
+    fn a_bar_cursor_is_as_wide_for_its_cell_at_any_scale() {
+        let width = |cell| cursor_rect(CursorStyle::Bar, cell)[2];
+        assert_eq!(width((9.0, 20.0)), 2.0);
+        assert_eq!(width((18.0, 40.0)), 4.0);
     }
 
     #[test]

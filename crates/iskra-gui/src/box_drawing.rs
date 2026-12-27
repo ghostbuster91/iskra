@@ -259,6 +259,11 @@ impl Strokes {
     }
 }
 
+/// How thick a light line is in cells `cell_w` pixels wide.
+pub fn light_stroke(cell_w: f32) -> f32 {
+    Strokes::for_cell(cell_w as u32).light as f32
+}
+
 /// Start of a `thickness`-wide band centered in `len`.
 fn centered(len: i32, thickness: i32) -> i32 {
     (len - thickness).max(0) / 2

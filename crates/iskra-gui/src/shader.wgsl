@@ -92,9 +92,13 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         let rgb = mix(in.color.rgb, border_col, border * 0.85);
         return vec4<f32>(rgb, in.color.a * alpha);
     }
-    // kind == 4u: curly undercurl
-    let wave_y = (sin(in.local_px.x * 0.85) * 0.5 + 0.5) * (in.size_px.y - 1.0) + 0.5;
+    // kind == 4u: curly undercurl, three lines high. Whole waves fit in the cell, so the wave goes
+    // on in the next one.
+    let line = in.size_px.y / 3.0;
+    let waves = max(round(in.size_px.x / (7.4 * line)), 1.0);
+    let phase = in.local_px.x / in.size_px.x * waves * 6.2831853;
+    let wave_y = (sin(phase) * 0.5 + 0.5) * (in.size_px.y - line) + 0.5 * line;
     let d = abs(in.local_px.y - wave_y);
-    let a = 1.0 - smoothstep(0.4, 1.2, d);
+    let a = 1.0 - smoothstep(0.8 * line - 0.4, 0.8 * line + 0.4, d);
     return vec4<f32>(in.color.rgb, in.color.a * a);
 }
