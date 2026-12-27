@@ -17,7 +17,7 @@ use iskra_proto::{
     LayoutSnapshot, PaneId, PanePlacement, TabId, WireAgentState, WireBlockedKind, WireCommandTime,
     WireImageLayer, WireMailDelivery, WirePlacement, WireProgressState, WireScrollbar,
 };
-use iskra_vt::{CursorStyle, Frame, ROW_DECOR_BG, ROW_DECOR_LINE, Rgb, UnderlineStyle};
+use iskra_vt::{CellWidth, CursorStyle, Frame, ROW_DECOR_BG, ROW_DECOR_LINE, Rgb, UnderlineStyle};
 use raw_window_handle::{
     RawDisplayHandle, RawWindowHandle, WaylandDisplayHandle, WaylandWindowHandle,
 };
@@ -49,7 +49,7 @@ const KIND_UNDERCURL: u32 = 4;
 const KIND_IMAGE: u32 = 5;
 
 /// Opacity of the PTY cursor in a pane with keyboard focus, and in one without.
-pub const CURSOR_ALPHA_FOCUSED: u8 = 217;
+pub const CURSOR_ALPHA_FOCUSED: u8 = 255;
 pub const CURSOR_ALPHA_UNFOCUSED: u8 = 102;
 
 /// Where a cursor of `style` sits in its cell: left, top, width and height from the cell's
@@ -345,6 +345,18 @@ impl Instance {
         }
     }
 
+    /// The part of a glyph between `x0` and `x1`.
+    fn cut_to(mut self, x0: f32, x1: f32) -> Option<Self> {
+        let [x, _, w, _] = self.rect;
+        let (left, right) = (x.max(x0), (x + w).min(x1));
+        // One texel of the atlas is one pixel.
+        self.uv[0] += left - x;
+        self.uv[2] -= x + w - right;
+        self.rect[0] = left;
+        self.rect[2] = right - left;
+        (right > left).then_some(self)
+    }
+
     #[inline]
     fn glyph(g: &PositionedGlyph) -> Self {
         Self::glyph_parts(g.x, g.y, g.entry, pack_rgba(g.color))
@@ -464,6 +476,38 @@ pub struct GpuRenderer {
     instances: Vec<Instance>,
     backend_summary: String,
     last_timings: RenderTimings,
+}
+
+/// The color of the text under a block cursor: the background of its cell, or black or white where
+/// that cannot be read on the cursor.
+pub fn cursor_text(cursor: Rgb, bg: Rgb) -> Rgb {
+    const READABLE: f32 = 4.5;
+    if contrast(cursor, bg) >= READABLE {
+        return bg;
+    }
+    let (black, white) = (Rgb::new(0, 0, 0), Rgb::new(255, 255, 255));
+    if contrast(cursor, black) >= contrast(cursor, white) {
+        black
+    } else {
+        white
+    }
+}
+
+/// Contrast ratio of two colors, 1 to 21 (WCAG 2).
+fn contrast(a: Rgb, b: Rgb) -> f32 {
+    let luminance = |c: Rgb| {
+        let linear = |v: u8| {
+            let v = f32::from(v) / 255.0;
+            if v <= 0.04045 {
+                v / 12.92
+            } else {
+                ((v + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        0.2126 * linear(c.r) + 0.7152 * linear(c.g) + 0.0722 * linear(c.b)
+    };
+    let (a, b) = (luminance(a), luminance(b));
+    (a.max(b) + 0.05) / (a.min(b) + 0.05)
 }
 
 /// What one wgpu backend offers for the window.
@@ -1773,6 +1817,7 @@ impl GpuRenderer {
             }
         }
 
+        let mut block_cursor = None;
         // Render normal PTY cursor unless Copy Mode owns the cursor on this pane.
         if pane_cm.is_none()
             && let Some(cur) = frame.cursor
@@ -1795,8 +1840,9 @@ impl GpuRenderer {
                     let [dx, dy, w, h] = cursor_rect(cur.style, cell);
                     instances.push(Instance::solid_rgba8(cx + dx, cy + dy, w, h, color));
                 }
+                // Drawn over the text, with its own.
                 CursorStyle::Block if pane_focused => {
-                    instances.push(Instance::solid_rgba8(cx, cy, m.width, m.height, color));
+                    block_cursor = Some((cur.y as usize, cur.x as usize, cur_rgb));
                 }
                 CursorStyle::Block | CursorStyle::BlockHollow => {
                     let t = 1.5;
@@ -1844,6 +1890,38 @@ impl GpuRenderer {
                     inst.color = [mapped.r, mapped.g, mapped.b, inst.color[3]];
                 }
             }
+        }
+
+        if let Some((row, col, cur_rgb)) = block_cursor {
+            let row_cells = &frame.cells[row * cols..row * cols + vis_cols];
+            let first = if row_cells[col].width() == CellWidth::SpacerTail {
+                col.saturating_sub(1)
+            } else {
+                col
+            };
+            let wide = row_cells[first].width() == CellWidth::Wide;
+            let under = &row_cells[first..(first + 1 + usize::from(wide)).min(vis_cols)];
+            let cx = origin_x + first as f32 * m.width;
+            let cy = origin_y + row as f32 * m.height;
+            let end = cx + under.len() as f32 * m.width;
+            instances.push(Instance::solid_rgba8(
+                cx,
+                cy,
+                end - cx,
+                m.height,
+                pack_rgb(cur_rgb, CURSOR_ALPHA_FOCUSED),
+            ));
+            let bg = if under[0].has_explicit_bg() {
+                under[0].bg
+            } else {
+                frame.default_bg
+            };
+            let bg = theme_remap.map_or(bg, |rm| rm.map_rgb(bg));
+            let fg = pack_rgb(cursor_text(cur_rgb, bg), 255);
+            let hash = iskra_vt::hash_row_cells(under);
+            text.emit_row_with_hash(under, hash, cx, cy, |x, gy, entry, _| {
+                instances.extend(Instance::glyph_parts(x, gy, entry, fg).cut_to(cx, end));
+            });
         }
 
         // Kitty z >= 0: above text (UI overlays below still draw on top).
@@ -5563,6 +5641,40 @@ fn group_thousands(n: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn text_under_the_cursor_can_be_read_in_every_theme() {
+        for name in iskra_config::theme::BUILTIN_THEME_NAMES {
+            let theme = iskra_config::ThemePalette::by_name(name).expect("a preset");
+            let rgb = |c: iskra_proto::WireRgb| Rgb::new(c.r, c.g, c.b);
+            let (cursor, bg) = (rgb(theme.cursor), rgb(theme.background));
+            let ratio = contrast(cursor_text(cursor, bg), cursor);
+            assert!(ratio >= 4.5, "{name}: {ratio}");
+            // On a cell with the color of the cursor too.
+            assert!(
+                contrast(cursor_text(cursor, cursor), cursor) >= 4.5,
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_glyph_wider_than_the_cursor_is_cut_to_it() {
+        let entry = AtlasEntry {
+            x: 100,
+            y: 50,
+            width: 12,
+            height: 10,
+            left: 0,
+            top: 0,
+            is_color: false,
+        };
+        let glyph = |x| Instance::glyph_parts(x, 0.0, entry, [0; 4]);
+        let cut = glyph(18.0).cut_to(20.0, 28.0).expect("a part of it");
+        assert_eq!((cut.rect[0], cut.rect[2]), (20.0, 8.0));
+        assert_eq!((cut.uv[0], cut.uv[2]), (102.0, 110.0));
+        assert!(glyph(30.0).cut_to(20.0, 28.0).is_none());
+    }
 
     #[test]
     fn scroll_position_label_counts_lines_above_the_live_screen() {

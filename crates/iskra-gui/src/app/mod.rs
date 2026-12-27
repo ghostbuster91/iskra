@@ -68,7 +68,7 @@ use crate::platform::{CursorIcon, PasteTarget, PlatformEffect, WindowInfo, Windo
 use crate::projects::{ProjectEntry, ProjectWorkerEvent};
 use crate::renderer::{
     CURSOR_ALPHA_FOCUSED, CURSOR_ALPHA_UNFOCUSED, GpuRenderer, HoveredLink, SceneChrome,
-    SceneHitboxes, TabHitbox, ThemeRemap, TitlebarScene, YankHighlight, cursor_rect,
+    SceneHitboxes, TabHitbox, ThemeRemap, TitlebarScene, YankHighlight, cursor_rect, cursor_text,
     tab_bar_height,
 };
 use crate::selection::SelectionMode;
@@ -1556,8 +1556,12 @@ impl AppCore {
                 let under = cell
                     .filter(|cell| cell.flags & CELL_FLAG_HAS_EXPLICIT_BG != 0)
                     .map_or(frame.default_bg, |cell| cell.bg);
-                let text = cell.map_or(frame.default_fg, |cell| cell.fg);
-                // The cursor is drawn translucent over its cell, so that mix is its colour.
+                let text = if focused && c.style == CursorStyle::Block {
+                    cursor_text(c.color, under)
+                } else {
+                    cell.map_or(frame.default_fg, |cell| cell.fg)
+                };
+                // A cursor drawn translucent over its cell has the colour of that mix.
                 let alpha = f32::from(if focused {
                     CURSOR_ALPHA_FOCUSED
                 } else {

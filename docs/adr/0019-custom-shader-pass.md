@@ -51,7 +51,7 @@ pass over **the focused pane**, or over the whole window when asked.
 - **Uniforms come from the GUI.** `AppCore` already has the cursor, cell metrics, pane geometry,
   focus and theme. `custom_shader::CustomShader` remembers the previous cursor and when it
   changed or the pane gained focus. Nothing is added to the wire and the server is not involved.
-  The cursor colour passed is the one on screen (iskra draws the cursor translucent over its
+  The cursor colour passed is the one on screen (that of an unfocused pane is translucent over its
   cell), so shaders that look for the cursor in `iChannel0` find it.
 - **Animation is bounded by default.** With `animation = "cursor"`, after the cursor moves or
   the pane gains focus the window keeps drawing for `animation_secs` (default 2 s), plus one
