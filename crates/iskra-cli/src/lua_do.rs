@@ -342,13 +342,14 @@ local right = tab.pane:split("horizontal", {
 })
 right:send("echo ROLE=$ROLE-READY\n")
 
--- Poll capture via Lua until the shell prints our marker.
+-- Poll capture via Lua until the shell prints our marker, for up to 20 s.
 local found = false
-for _ = 1, 200 do
-  local out = right:capture()
-  if out:find("ROLE=reviewer-READY", 1, true) then
+for _ = 1, 400 do
+  if right:capture():find("ROLE=reviewer-READY", 1, true) then
     found = true
     break
+  end
+  for _ in iskra.events({ timeout = 0.05 }) do
   end
 end
 assert(found, "expected ROLE=reviewer-READY in captured output")
