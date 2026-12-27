@@ -335,7 +335,8 @@ pub struct PickModalState {
     pub multi: bool,
     /// Shown in place of rows when nothing is listed (default "No matching items").
     pub empty_message: Option<String>,
-    /// Fixed number of base options (`options[base_option_count..]` holds any dynamic create row).
+    /// Fixed number of base options (`options[base_option_count..]` holds the row for the typed
+    /// text: to create a project, or to submit it as it is with `allow_custom`).
     base_option_count: usize,
     /// When `Some(default_dir_display)`, typing a non-matching project name or path appends a
     /// live `+ Create <name>` row at `options[base_option_count]`.
@@ -408,6 +409,18 @@ impl PickModalState {
                     });
                     self.filtered.push((create_idx, i32::MIN));
                 }
+            } else if self.allow_custom
+                && !self.options[..self.base_option_count]
+                    .iter()
+                    .any(|o| o.label == query || o.value == query)
+            {
+                // Last, but always there: most new values match some option too.
+                self.options.push(WirePickOption {
+                    value: query.to_string(),
+                    label: format!("+ Use `{query}`"),
+                    detail: None,
+                });
+                self.filtered.push((self.base_option_count, i32::MIN));
             }
         }
         if self.filtered.is_empty() || self.selected_pos >= self.filtered.len() {
@@ -433,7 +446,12 @@ impl PickModalState {
         if !self.multi {
             return false;
         }
-        let Some(&(opt_idx, _)) = self.filtered.get(self.selected_pos) else {
+        let Some(&(opt_idx, _)) = self
+            .filtered
+            .get(self.selected_pos)
+            // The row for the typed text is another one after the next key.
+            .filter(|&&(opt_idx, _)| opt_idx < self.base_option_count)
+        else {
             return false;
         };
         if !self.checked.remove(&opt_idx) {
@@ -1133,18 +1151,13 @@ impl UiModal {
                         return ModalOutcome::Submitted {
                             origin: self.origin.clone(),
                             values: vec![val],
-                            indices: vec![opt_idx],
+                            // The typed text is not one of the options.
+                            indices: if st.allow_custom && opt_idx >= st.base_option_count {
+                                Vec::new()
+                            } else {
+                                vec![opt_idx]
+                            },
                         };
-                    }
-                    if st.allow_custom {
-                        let custom = st.field.value.trim().to_string();
-                        if !custom.is_empty() {
-                            return ModalOutcome::Submitted {
-                                origin: self.origin.clone(),
-                                values: vec![custom],
-                                indices: Vec::new(),
-                            };
-                        }
                     }
                     ModalOutcome::None
                 }
@@ -1756,6 +1769,41 @@ mod tests {
                 origin: ModalOrigin::Remote(UiPromptId(9)),
                 values: vec!["v1".to_string(), "v2".to_string()],
                 indices: vec![0, 1],
+            }
+        );
+
+        // What was typed can be submitted, also when it matches an option.
+        let mut custom = UiModal::from_wire(
+            UiPromptId(10),
+            WireUiPromptKind::Pick {
+                title: "Branch".to_string(),
+                placeholder: None,
+                initial_query: "main".to_string(),
+                options: vec![WirePickOption {
+                    value: "feature-main-old".to_string(),
+                    label: "feature-main-old".to_string(),
+                    detail: None,
+                }],
+                allow_custom: true,
+                multi: true,
+            },
+            &from,
+        );
+        assert_eq!(
+            custom.handle_key(Key::ArrowDown, None, &mods),
+            ModalOutcome::Redraw
+        );
+        assert_eq!(
+            custom.handle_key(Key::Tab, None, &mods),
+            ModalOutcome::None,
+            "it cannot be checked"
+        );
+        assert_eq!(
+            custom.handle_key(Key::Enter, None, &mods),
+            ModalOutcome::Submitted {
+                origin: ModalOrigin::Remote(UiPromptId(10)),
+                values: vec!["main".to_string()],
+                indices: Vec::new(),
             }
         );
 

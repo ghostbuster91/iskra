@@ -4718,25 +4718,13 @@ impl GpuRenderer {
 
                         let list_bottom = card_y + card_h - m.height - 12.0;
                         if st.filtered.is_empty() {
-                            let empty_msg = if st.allow_custom && !st.field.value.trim().is_empty()
-                            {
-                                format!("+ Press Enter to use `{}`", st.field.value.trim())
-                            } else {
-                                st.empty_message
-                                    .clone()
-                                    .unwrap_or_else(|| "No matching items".to_string())
-                            };
-                            let empty_color =
-                                if st.allow_custom && !st.field.value.trim().is_empty() {
-                                    colors.leader_bg
-                                } else {
-                                    colors.overlay_muted_fg
-                                };
+                            let empty_msg =
+                                st.empty_message.as_deref().unwrap_or("No matching items");
                             text.shape_label(
-                                &cut_to_cells(&empty_msg, max_cols),
+                                &cut_to_cells(empty_msg, max_cols),
                                 (card_x + 18.0, y + 2.0),
                                 false,
-                                empty_color,
+                                colors.overlay_muted_fg,
                                 &mut modal_glyphs,
                             );
                         } else {
