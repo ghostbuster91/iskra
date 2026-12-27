@@ -5524,6 +5524,66 @@ HOME='{}' exec sh -c "$*"
 }
 
 #[test]
+fn a_download_that_is_told_to_end_leaves_no_half_of_a_file() {
+    let cli = workspace_cli();
+    let dir = std::env::temp_dir().join(format!("iskra-cut-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let back = dir.join("back");
+    std::fs::create_dir_all(&back).expect("mkdir back");
+    std::fs::write(dir.join("big.bin"), vec![7u8; 1 << 20]).expect("write a file");
+    // Half of the file comes, and then nothing more while the connection stays.
+    let ssh = dir.join("ssh");
+    write_script(
+        &ssh,
+        &format!(
+            r#"#!/bin/sh
+case " $* " in *" -O check "*) exit 0 ;; esac
+while [ "$1" != -- ]; do shift; done
+shift 2
+cd '{}'
+sh -c "$*" 2>/dev/null | head -c 500000
+exec sleep 600
+"#,
+            dir.display()
+        ),
+    );
+    let files = |dir: &std::path::Path| std::fs::read_dir(dir).expect("read").count();
+    for signal in [libc::SIGHUP, libc::SIGTERM, libc::SIGINT] {
+        let mut download = std::process::Command::new(&cli)
+            .args(["download", "box", "big.bin", "--to"])
+            .arg(&back)
+            .env("ISKRA_REMOTE", "box")
+            .env("ISKRA_REMOTE_CONTROL", dir.join("box.ctl"))
+            .env("ISKRA_SSH", &ssh)
+            .env("ISKRA_REMOTE_BIN", &cli)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("run iskra");
+        let started = std::time::Instant::now();
+        let wait_for = |what: &str, done: &mut dyn FnMut() -> bool| {
+            while !done() {
+                assert!(started.elapsed().as_secs() < 30, "{what}");
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        };
+        wait_for("part of the file", &mut || files(&back) > 0);
+        // SAFETY: a plain syscall, on our own child.
+        unsafe {
+            libc::kill(download.id().cast_signed(), signal);
+        }
+        let mut status = None;
+        wait_for("the end of the download", &mut || {
+            status = download.try_wait().expect("wait");
+            status.is_some()
+        });
+        assert!(!status.expect("ended").success());
+        assert_eq!(files(&back), 0, "after signal {signal}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn closing_a_pane_or_a_tab_asks_only_while_a_program_runs_in_it() {
     let mut h = Harness::start("closing_a_pane_or_a_tab_asks_only_while_a_program_runs_in_it");
     fn panes(core: &super::AppCore) -> usize {

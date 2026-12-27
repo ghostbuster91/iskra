@@ -9,6 +9,7 @@
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicI32, Ordering};
 
 use iskra_proto::remote::RemoteTarget;
 use iskra_transfer::{AskedFor, Clash, PackError, pack, sources, stage, unpack};
@@ -123,12 +124,30 @@ fn spawn(target: &RemoteTarget, args: &[&str]) -> Result<Child, String> {
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|e| format!("cannot run {}: {e}", target.ssh))?;
-    // Ctrl+C reaches ssh (same process group). Outlive it, so a half-done download is removed.
-    // SAFETY: setting a signal disposition to SIG_IGN has no handler to race with.
-    unsafe {
-        libc::signal(libc::SIGINT, libc::SIG_IGN);
+    // Outlive ssh when told to end (Ctrl+C, a closed pane, `kill`), so a half-done download is
+    // removed: its stream ends with ssh.
+    SSH.store(child.id().cast_signed(), Ordering::Relaxed);
+    let end_ssh = end_ssh as extern "C" fn(libc::c_int);
+    for signal in [libc::SIGINT, libc::SIGHUP, libc::SIGTERM] {
+        // SAFETY: the handler only reads an atomic and calls `kill`, which signals may do.
+        unsafe {
+            libc::signal(signal, end_ssh as libc::sighandler_t);
+        }
     }
     Ok(child)
+}
+
+/// The ssh of the transfer; 0 when it has ended.
+static SSH: AtomicI32 = AtomicI32::new(0);
+
+extern "C" fn end_ssh(_signal: libc::c_int) {
+    let ssh = SSH.load(Ordering::Relaxed);
+    if ssh > 0 {
+        // SAFETY: a plain syscall, on our own child.
+        unsafe {
+            libc::kill(ssh, libc::SIGTERM);
+        }
+    }
 }
 
 /// The last meaningful error line on the remote's stderr (ignoring `skipped ...` notices).
@@ -180,6 +199,7 @@ fn upload(opts: &Opts, target: &RemoteTarget) -> Result<Vec<String>, String> {
             pack(&sources, opts.max_bytes, &stdin, &mut warn_skipped)
         });
         let out = child.wait_with_output();
+        SSH.store(0, Ordering::Relaxed);
         (packing.join(), out)
     });
     let out = out.map_err(|e| format!("ssh: {e}"))?;
@@ -237,7 +257,9 @@ fn download(opts: &Opts, target: &RemoteTarget) -> Result<Vec<String>, String> {
         }
         (unpacked, cut_off, said.join().unwrap_or_default())
     });
-    let status = child.wait().map_err(|e| format!("ssh: {e}"))?;
+    let status = child.wait();
+    SSH.store(0, Ordering::Relaxed);
+    let status = status.map_err(|e| format!("ssh: {e}"))?;
     let has_remote_err = said
         .split(|&b| b == b'\n')
         .any(|line| line.starts_with(b"error: "));
