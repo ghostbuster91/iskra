@@ -1,6 +1,7 @@
 //! Choosing which agent pane receives "send command output / hint to agent" (Slice 7A.1).
 //!
-//! An agent pane is one whose OSC 7501 status carries an `app=`. Prefer agents in the source
+//! An agent pane is one whose OSC 7501 status carries an `app=`, or where an agent told of its
+//! session, as Claude does before its first prompt. Prefer agents in the source
 //! pane's own tab (most recently focused first); otherwise offer every agent pane elsewhere.
 
 use crate::focus_history::FocusHistory;
@@ -33,6 +34,7 @@ fn agent_app(p: &PaneOverview) -> Option<&str> {
         .as_ref()
         .and_then(|a| a.app.as_deref())
         .or_else(|| p.statuses.iter().find_map(|s| s.app.as_deref()))
+        .or_else(|| p.agent_session.as_ref().map(|s| s.app.as_str()))
 }
 
 fn candidate(s: &SessionOverview, tab_name: &str, p: &PaneOverview) -> Option<AgentCandidate> {
@@ -205,6 +207,25 @@ mod tests {
             TargetChoice::One(c) => Some(c.pane.0),
             _ => None,
         }
+    }
+
+    #[test]
+    fn an_agent_that_only_told_of_its_session_is_found() {
+        let mut started = pane(2, None);
+        started.agent_session = Some(iskra_proto::WireAgentSession {
+            app: "claude-code".to_string(),
+            id: "abc-1".to_string(),
+            transcript: None,
+            cwd: None,
+        });
+        let ov = vec![session(
+            "main",
+            false,
+            vec![tab(1, vec![pane(1, None), started])],
+        )];
+        let rec = FocusHistory::default();
+        let found = choose_target(&ov, ServerId::HOME, PaneId(1), &rec);
+        assert_eq!(pane_of(&found), Some(2));
     }
 
     #[test]

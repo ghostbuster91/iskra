@@ -568,7 +568,8 @@ match.
 ## 3.7. Send Command Output to an Agent
 
 Hand a failing test or build to the agent in the same tab without copy-paste. It needs OSC 133 shell
-integration in the source pane, and an agent that reports an `app=` status (see §1).
+integration in the source pane, and an agent that reports an `app=` status (see §1) or its session
+(§4.5).
 
 - **Copy Mode `a`:** sends the command output block under the cursor.
 - **Palette → `Agent: Send Last Command Output / Agent Reply`:** sends the focused pane's last block. Bind it with `"<keys>" = "send_last_output"` under `[keys.direct]` or `[keys.leader_bindings]`.
