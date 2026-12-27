@@ -1123,7 +1123,7 @@ impl AppCore {
         if old != server {
             // A Copy Mode hold is the old server's: let go of it there, or the pane stays held
             // for this window when it comes back.
-            if let Some(pane) = self.held_view.take() {
+            for pane in std::mem::take(&mut self.held_views) {
                 self.send_to(old, &ClientMsg::HoldView { pane, hold: false });
             }
             self.send_to(old, &ClientMsg::Leave);
@@ -1164,7 +1164,7 @@ impl AppCore {
         self.attention_tabs.clear();
         self.copy_mode = None;
         // Its pane is gone from view: nothing to let go of on the server shown now.
-        self.held_view = None;
+        self.held_views.clear();
         self.copy_mode_focus_pending = None;
         self.mouse_drag = None;
         self.mouse_captured_pane = None;

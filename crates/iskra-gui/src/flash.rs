@@ -146,6 +146,18 @@ pub struct FlashTarget {
 }
 
 impl FlashTarget {
+    fn is_at_the_place_of(&self, other: &Self) -> bool {
+        (self.pane, self.row, self.start_col) == (other.pane, other.row, other.start_col)
+            && (self.end_row, self.end_col) == (other.end_row, other.end_col)
+            && self.text == other.text
+    }
+
+    /// The label this target had among `shown`.
+    fn label_in<'a>(&self, shown: &'a [Self]) -> Option<&'a str> {
+        let before = shown.iter().find(|t| self.is_at_the_place_of(t))?;
+        Some(before.label.as_str()).filter(|label| !label.is_empty())
+    }
+
     /// The inclusive columns the target covers on viewport `row` of a pane `cols` wide, or
     /// `None` when it has nothing on that row.
     pub fn cols_on_row(&self, row: u16, cols: u16) -> Option<(u16, u16)> {
@@ -224,17 +236,28 @@ impl FlashSession {
         sess
     }
 
-    /// Recompute targets and labels against the panes' current viewports.
+    /// The panes changed by themselves: find the targets again. One that is still there keeps its
+    /// label, which may have been read already.
+    pub fn refresh(&mut self, views: &[FlashView<'_>]) {
+        let shown = std::mem::take(&mut self.targets);
+        self.find_targets(views, &shown);
+    }
+
+    /// Find the targets for a new query or scope, with new labels.
     pub fn recompute(&mut self, views: &[FlashView<'_>]) {
+        self.find_targets(views, &[]);
+    }
+
+    fn find_targets(&mut self, views: &[FlashView<'_>], shown: &[FlashTarget]) {
         let prev_prefix = self.label_prefix;
         self.panes = views.iter().map(|v| v.pane).collect();
         match self.mode {
             FlashMode::Search => {
                 self.label_prefix = None;
-                self.targets = compute_search_targets(views, &self.query);
+                self.targets = compute_search_targets(views, &self.query, shown);
             }
             FlashMode::Hints { .. } => {
-                self.targets = compute_hint_targets(views);
+                self.targets = compute_hint_targets(views, shown);
                 // Keep an in-progress first character of a 2-char hint label across background
                 // frame updates in sibling panes as long as targets with that prefix remain.
                 self.label_prefix = prev_prefix.filter(|p| {
@@ -452,7 +475,12 @@ fn distance_score(origin: (u16, u16), row: u16, col: u16) -> u32 {
 
 /// Compute `flash.nvim`-style search targets with automatic next-character label exclusion.
 /// Labels go to the first view's matches first, closest to its origin, then to the next view's.
-pub fn compute_search_targets(views: &[FlashView<'_>], query: &str) -> Vec<FlashTarget> {
+/// Those that are among `shown` keep the labels they have there.
+pub fn compute_search_targets(
+    views: &[FlashView<'_>],
+    query: &str,
+    shown: &[FlashTarget],
+) -> Vec<FlashTarget> {
     if query.is_empty() {
         return Vec::new();
     }
@@ -473,11 +501,18 @@ pub fn compute_search_targets(views: &[FlashView<'_>], query: &str) -> Vec<Flash
     }
 
     // Assign single-char labels skipping any `blocked_chars`.
+    for target in &mut targets {
+        let kept = target.label_in(shown).and_then(|l| l.chars().next());
+        if let Some(label) = kept.filter(|ch| !blocked_chars.contains(ch)) {
+            target.label.push(label);
+            blocked_chars.insert(label);
+        }
+    }
     let mut label_iter = FLASH_LABELS
         .iter()
         .copied()
         .filter(|ch| !blocked_chars.contains(ch));
-    for target in &mut targets {
+    for target in targets.iter_mut().filter(|t| t.label.is_empty()) {
         if let Some(lbl) = label_iter.next() {
             target.label.push(lbl);
         }
@@ -757,15 +792,16 @@ fn token_at(
 /// Detect structured terminal tokens (OSC 8 hyperlinks, URLs, Nix SRI hashes, Nix store paths,
 /// file paths, UUIDs, IPv4 addresses, git SHAs, emails) and assign 1- or 2-character home-row labels.
 /// The first view's tokens are labeled first, closest to its origin (typically the cursor at the
-/// bottom of the pane, so recent output gets `a`, `s`, `d`, `f`), then the next view's.
-pub fn compute_hint_targets(views: &[FlashView<'_>]) -> Vec<FlashTarget> {
+/// bottom of the pane, so recent output gets `a`, `s`, `d`, `f`), then the next view's. Those that
+/// are among `shown` keep the labels they have there.
+pub fn compute_hint_targets(views: &[FlashView<'_>], shown: &[FlashTarget]) -> Vec<FlashTarget> {
     let mut targets = Vec::new();
     for view in views {
         let mut found = scan_hint_targets(view);
         sort_closest_first(&mut found, view.origin);
         targets.append(&mut found);
     }
-    assign_hint_labels(&mut targets);
+    assign_hint_labels(&mut targets, shown);
     targets
 }
 
@@ -834,47 +870,44 @@ fn scan_hint_targets(view: &FlashView<'_>) -> Vec<FlashTarget> {
     targets
 }
 
-/// Assign prefix-free 1-char labels (when <= 26) or mixed 1-char + 2-char prefix labels (when > 26).
-fn assign_hint_labels(targets: &mut [FlashTarget]) {
-    let n = targets.len();
-    let alpha = HINT_LABELS;
-    let k = alpha.len();
-    if n == 0 {
-        return;
-    }
-    if n <= k {
-        for (t, &ch) in targets.iter_mut().zip(alpha.iter()) {
-            t.label.clear();
-            t.label.push(ch);
+/// Assign prefix-free labels of one character, or of two when there are more targets than letters.
+/// A target that is among `shown` keeps its label, the others get what is left.
+fn assign_hint_labels(targets: &mut [FlashTarget], shown: &[FlashTarget]) {
+    let mut used: HashSet<String> = HashSet::new();
+    for target in targets.iter_mut() {
+        target.label = target.label_in(shown).unwrap_or_default().to_string();
+        if !target.label.is_empty() {
+            used.insert(target.label.clone());
         }
-        return;
     }
-
-    // Reserve `p` prefix letters from the end of `alpha` so that `(k - p) + p * k >= n`.
-    // Single-char labels stay on the prime home-row keys (`a`, `s`, `d`, `f`, ...).
-    let needed_extra = n - k;
-    let p = needed_extra.div_ceil(k - 1).min(k);
-    let single_count = k - p;
-
-    let mut idx = 0usize;
-    for &ch in &alpha[..single_count] {
-        if idx >= n {
-            break;
-        }
-        targets[idx].label.clear();
-        targets[idx].label.push(ch);
-        idx += 1;
+    let starts = |ch: char| used.iter().any(|label| label.starts_with(ch));
+    let mut singles: Vec<char> = HINT_LABELS
+        .iter()
+        .copied()
+        .filter(|&ch| !starts(ch))
+        .collect();
+    let mut prefixes: Vec<char> = HINT_LABELS
+        .iter()
+        .copied()
+        .filter(|&ch| starts(ch) && !used.contains(ch.to_string().as_str()))
+        .collect();
+    // Single characters stay on the prime home-row keys: a prefix is taken from the end.
+    let doubles = used.iter().filter(|label| label.len() > 1).count();
+    let missing = targets.iter().filter(|t| t.label.is_empty()).count();
+    while singles.len() + prefixes.len() * HINT_LABELS.len() - doubles < missing
+        && let Some(prefix) = singles.pop()
+    {
+        prefixes.push(prefix);
     }
-    for &pfx in &alpha[single_count..] {
-        for &snd in alpha {
-            if idx >= n {
-                return;
-            }
-            targets[idx].label.clear();
-            targets[idx].label.push(pfx);
-            targets[idx].label.push(snd);
-            idx += 1;
-        }
+    prefixes.sort_by_key(|ch| HINT_LABELS.iter().position(|label| label == ch));
+    let singles = singles.into_iter().map(String::from);
+    let doubles = prefixes
+        .iter()
+        .flat_map(|prefix| HINT_LABELS.iter().map(move |ch| format!("{prefix}{ch}")))
+        .filter(|label| !used.contains(label));
+    let unlabeled = targets.iter_mut().filter(|t| t.label.is_empty());
+    for (target, label) in unlabeled.zip(singles.chain(doubles)) {
+        target.label = label;
     }
 }
 
@@ -1284,12 +1317,70 @@ mod tests {
             "build in iskra://pane/42, not iskra://pane/x or iskra://pane/42/close or ssh://host";
         assert_eq!(urls(line), ["iskra://pane/42"]);
         let frame = frame_from_lines(&[line], 120);
-        let hinted_urls: Vec<String> = compute_hint_targets(&one_pane(&frame))
+        let hinted_urls: Vec<String> = compute_hint_targets(&one_pane(&frame), &[])
             .into_iter()
             .filter(|t| t.hint_kind == Some(HintKind::Url))
             .map(|t| t.text)
             .collect();
         assert_eq!(hinted_urls, ["iskra://pane/42", "ssh://host"]);
+    }
+
+    #[test]
+    fn output_in_another_place_leaves_the_labels_on_their_targets() {
+        let label_of = |targets: &[FlashTarget], text: &str| {
+            let found = targets.iter().find(|t| t.text == text);
+            found.map(|t| t.label.clone()).expect("a target")
+        };
+        let before = frame_from_lines(&["/a/one.rs", "/b/two.rs", "", ""], 20);
+        let after = frame_from_lines(&["/a/one.rs", "/b/two.rs", "/c/three.rs", "/d/4.rs"], 20);
+        let mut hints =
+            FlashSession::new_hints(&one_pane(&before), FlashScope::Pane, HintAction::Yank);
+        let shown = hints.targets.clone();
+        hints.refresh(&one_pane(&after));
+        assert_eq!(hints.targets.len(), 4);
+        for text in ["/a/one.rs", "/b/two.rs"] {
+            assert_eq!(label_of(&hints.targets, text), label_of(&shown, text));
+        }
+        let labels: HashSet<&str> = hints.targets.iter().map(|t| t.label.as_str()).collect();
+        assert_eq!(labels.len(), 4, "{labels:?}");
+
+        // So many more that two letters are needed: no label is the start of another.
+        let lines: Vec<String> = (0..60)
+            .map(|i| format!("/x/{i:03}.rs /y/{i:03}.rs"))
+            .collect();
+        let mut lines: Vec<&str> = lines.iter().map(String::as_str).collect();
+        lines[..2].copy_from_slice(&["/a/one.rs", "/b/two.rs"]);
+        hints.refresh(&one_pane(&frame_from_lines(&lines, 30)));
+        for text in ["/a/one.rs", "/b/two.rs"] {
+            assert_eq!(label_of(&hints.targets, text), label_of(&shown, text));
+        }
+        let labels: Vec<&str> = hints.targets.iter().map(|t| t.label.as_str()).collect();
+        assert_eq!(labels.len(), 118);
+        for (i, label) in labels.iter().enumerate() {
+            assert!(!label.is_empty());
+            let clash = labels
+                .iter()
+                .enumerate()
+                .any(|(j, other)| i != j && other.starts_with(label));
+            assert!(!clash, "{label} in {labels:?}");
+        }
+
+        // A search: new matches nearer to the cursor get the letters that are left.
+        let before = frame_from_lines(&["", "", "zq far"], 20);
+        let after = frame_from_lines(&["zq near", "", "zq far"], 20);
+        let mut search = FlashSession::new_search(&one_pane(&before), FlashScope::Pane);
+        search.query = "zq".to_string();
+        search.recompute(&one_pane(&before));
+        let label = search.targets[0].label.clone();
+        search.refresh(&one_pane(&after));
+        let labels: Vec<(u16, &str)> = search
+            .targets
+            .iter()
+            .map(|t| (t.row, t.label.as_str()))
+            .collect();
+        assert_eq!(labels.len(), 2);
+        assert!(labels.contains(&(2, &label)), "{labels:?}");
+        assert_ne!(labels[0].1, labels[1].1);
     }
 
     #[test]
@@ -1350,7 +1441,7 @@ mod tests {
             ],
             90,
         );
-        let targets = compute_hint_targets(&one_pane(&frame));
+        let targets = compute_hint_targets(&one_pane(&frame), &[]);
         let texts: Vec<&str> = targets.iter().map(|t| t.text.as_str()).collect();
         assert!(
             texts.contains(&"https://nixos.org/manual/"),
@@ -1379,7 +1470,7 @@ mod tests {
         }
         let refs: Vec<&str> = lines.iter().map(String::as_str).collect();
         let frame = frame_from_lines(&refs, 40);
-        let targets = compute_hint_targets(&one_pane(&frame));
+        let targets = compute_hint_targets(&one_pane(&frame), &[]);
         assert_eq!(targets.len(), 35);
 
         let labels: Vec<&str> = targets.iter().map(|t| t.label.as_str()).collect();
@@ -1451,7 +1542,7 @@ mod tests {
         assert_eq!(osc8_span_at(&frame, 0, 8), Some((8, 5, 12)));
         assert_eq!(osc8_span_at(&frame, 0, 0), None);
 
-        let targets = compute_hint_targets(&one_pane(&frame));
+        let targets = compute_hint_targets(&one_pane(&frame), &[]);
         // Should have 3 targets: `[PR #42]` (Hyperlink), `https://short.link` (Hyperlink, not duplicated),
         // and `crates/a/b.rs` (Path).
         assert_eq!(targets.len(), 3, "got {targets:?}");
@@ -1483,7 +1574,7 @@ mod tests {
             FlashView::at_cursor(PaneId(2), &there),
         ];
 
-        let targets = compute_hint_targets(&views);
+        let targets = compute_hint_targets(&views, &[]);
         assert_eq!(targets.len(), 31);
         assert_eq!(
             (targets[0].pane, targets[0].label.as_str()),
@@ -1547,7 +1638,7 @@ mod tests {
             "next/line.rs",
         ];
         let frame = wrapped_frame(&lines, 20, &[1, 2, 3]);
-        let targets = compute_hint_targets(&one_pane(&frame));
+        let targets = compute_hint_targets(&one_pane(&frame), &[]);
         let found: Vec<_> = targets
             .iter()
             .map(|t| {
@@ -1575,7 +1666,7 @@ mod tests {
 
         // The same rows, each a line of its own, are read one by one.
         let frame = frame_from_lines(&lines, 20);
-        let targets = compute_hint_targets(&one_pane(&frame));
+        let targets = compute_hint_targets(&one_pane(&frame), &[]);
         let texts: Vec<&str> = targets.iter().map(|t| t.text.as_str()).collect();
         assert_eq!(
             texts,
@@ -1593,7 +1684,7 @@ mod tests {
     fn blanks_at_the_end_of_a_wrapped_row_still_end_a_token() {
         // The line wrapped after two blanks, so `src/a.rs` and `b/c.rs` are two words.
         let frame = wrapped_frame(&["see src/a.rs  ", "b/c.rs"], 14, &[1]);
-        let targets = compute_hint_targets(&one_pane(&frame));
+        let targets = compute_hint_targets(&one_pane(&frame), &[]);
         let texts: Vec<&str> = targets.iter().map(|t| t.text.as_str()).collect();
         assert_eq!(texts, ["src/a.rs", "b/c.rs"]);
     }

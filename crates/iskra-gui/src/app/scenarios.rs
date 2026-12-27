@@ -432,6 +432,46 @@ fn a_flash_jump_into_another_pane_takes_focus_and_copy_mode_there() {
 }
 
 #[test]
+fn labels_in_another_pane_stay_where_they_are_while_it_prints() {
+    let mut h = Harness::start("labels_in_another_pane_stay_where_they_are_while_it_prints");
+    let server = Rc::clone(h.home_server());
+    h.type_text("echo jump-zq-here\n");
+    h.wait_line("jump-zq-here");
+    let (left, right) = split_in_two(&mut h);
+
+    h.key("ctrl+shift+space");
+    h.type_text("zq");
+    let target = h.wait_until("a jump label in the other pane", |core, _| {
+        let flash = core.copy_mode.as_ref()?.flash.as_ref()?;
+        let on_left = flash.targets.iter().filter(|t| t.pane == left);
+        on_left.max_by_key(|t| t.row).cloned()
+    });
+    let mut held = h.core().held_views.clone();
+    held.sort_by_key(|pane| pane.0);
+    assert_eq!(held, [left, right]);
+
+    // The other pane prints more than a screen before the label is typed.
+    let pane = left.0.to_string();
+    let text = "seq 200 && echo printed-$((40+2))";
+    let (code, out) = run_cli(&server, None, &["send", &pane, text, "--enter"]);
+    assert_eq!(code, Some(0), "{out}");
+    h.wait_until("the output on the server", |_, _| {
+        let (_, out) = run_cli(&server, None, &["capture", &pane]);
+        out.contains("printed-42").then_some(())
+    });
+    h.type_text(&target.label);
+    h.wait_until("focus on the pane jumped into", |core, _| {
+        (core.focused_pane == Some(left)).then_some(())
+    });
+    let core = h.core();
+    let cm = core.copy_mode.as_ref().expect("copy mode after the jump");
+    let line = h.pane_screen(left);
+    let line = line.lines().nth(usize::from(target.row));
+    assert_eq!(line.map(str::trim_end), Some("jump-zq-here"));
+    assert_eq!(cm.cursor.1, target.start_col);
+}
+
+#[test]
 fn copy_mode_p_pastes_a_line_from_another_pane_back_where_the_jump_started() {
     let mut h =
         Harness::start("copy_mode_p_pastes_a_line_from_another_pane_back_where_the_jump_started");

@@ -181,6 +181,15 @@ impl CopyMode {
         }
     }
 
+    /// The panes that must not move on while this is active: its own, and those with labels to read.
+    pub fn panes_to_hold(&self) -> Vec<PaneId> {
+        let mut panes = vec![self.pane];
+        if let Some(flash) = self.flash.as_ref().filter(|_| self.flash_spans_window()) {
+            panes.extend(flash.panes.iter().filter(|&&pane| pane != self.pane));
+        }
+        panes
+    }
+
     fn scroll_to(&mut self, offset: u64) -> CopyCommand {
         self.asked_offset = Some((offset, Instant::now()));
         CopyCommand::ScrollToRow(offset)
@@ -616,7 +625,7 @@ impl CopyMode {
         if let Some(scope) = self.flash.as_ref().map(|fl| fl.scope) {
             let views = self.flash_views(scope, frame, sb, peers);
             if let Some(ref mut flash) = self.flash {
-                flash.recompute(&views);
+                flash.refresh(&views);
             }
         }
         if self

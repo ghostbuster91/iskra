@@ -588,9 +588,10 @@ pub struct AppCore {
     pub last_title: String,
     pub mouse_drag: Option<MouseDrag>,
     pub copy_mode: Option<CopyMode>,
-    /// The pane whose view the server was asked to hold (`ClientMsg::HoldView`): the one Copy
-    /// Mode is in, once [`Self::sync_held_view`] has caught up with it.
-    pub held_view: Option<PaneId>,
+    /// The panes whose view the server was asked to hold (`ClientMsg::HoldView`): the one Copy
+    /// Mode is in and the others with flash or hint labels, once [`Self::sync_held_view`] has
+    /// caught up with them.
+    pub held_views: Vec<PaneId>,
     /// The pane a flash or hint pick moved Copy Mode to while asking the server to focus it.
     /// Copy Mode on it survives layouts that still name the old focus.
     pub copy_mode_focus_pending: Option<PaneId>,
@@ -982,7 +983,7 @@ impl AppCore {
             last_title: String::new(),
             mouse_drag: None,
             copy_mode: None,
-            held_view: None,
+            held_views: Vec::new(),
             copy_mode_focus_pending: None,
             pending_requests: HashMap::new(),
             next_request_id: 0,
@@ -1204,17 +1205,21 @@ impl AppCore {
     /// otherwise, and output arriving before the hold ends would leave the client short of it.
     /// A hold is let go of before the window leaves its server (`complete_switch`).
     fn sync_held_view(&mut self) {
-        let want = self.copy_mode.as_ref().map(|cm| cm.pane);
-        if want == self.held_view {
+        let want = self
+            .copy_mode
+            .as_ref()
+            .map(CopyMode::panes_to_hold)
+            .unwrap_or_default();
+        if want == self.held_views {
             return;
         }
-        if let Some(pane) = self.held_view {
+        let held = std::mem::replace(&mut self.held_views, want.clone());
+        for &pane in held.iter().filter(|pane| !want.contains(pane)) {
             self.send(&ClientMsg::HoldView { pane, hold: false });
         }
-        if let Some(pane) = want {
+        for &pane in want.iter().filter(|pane| !held.contains(pane)) {
             self.send(&ClientMsg::HoldView { pane, hold: true });
         }
-        self.held_view = want;
     }
 
     /// Paste `text` into `pane` of the shown server, which takes this client back to its bottom.
