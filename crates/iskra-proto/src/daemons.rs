@@ -203,11 +203,15 @@ fn peer_pid(stream: &UnixStream) -> Option<u32> {
 pub fn others<'a>(probes: &'a [DaemonProbe], current: &Path) -> Vec<&'a DaemonProbe> {
     probes
         .iter()
-        .filter(|p| p.socket != current && p.is_live())
+        .filter(|p| p.socket != current)
+        .filter(|p| match &p.state {
+            DaemonState::Live { sessions, .. } => sessions.as_ref().is_none_or(|s| !s.is_empty()),
+            _ => false,
+        })
         .collect()
 }
 
-/// One line for the user about live daemons other than `current`, or `None` when there are none.
+/// One line for the user about [`others`], or `None` when there are none.
 ///
 /// e.g. `3 sessions on an older iskra-server (v28)`.
 pub fn others_summary(probes: &[DaemonProbe], current: &Path) -> Option<String> {
@@ -238,7 +242,6 @@ pub fn others_summary(probes: &[DaemonProbe], current: &Path) -> Option<String> 
         .sum();
     let versions = versions.join(", ");
     Some(match known {
-        Some(0) => format!("{noun} ({versions}) is running with no sessions"),
         Some(1) => format!("1 session on {noun} ({versions})"),
         Some(n) => format!("{n} sessions on {noun} ({versions})"),
         None => format!("sessions on {noun} ({versions})"),
@@ -377,8 +380,9 @@ mod tests {
             )
         );
         assert_eq!(
-            others_summary(&[live(older, 0)], &current).as_deref(),
-            Some(format!("an older iskra-server (v{older}) is running with no sessions").as_str())
+            others_summary(&[live(older, 0), live(older - 1, 1)], &current).as_deref(),
+            Some(format!("1 session on an older iskra-server (v{})", older - 1).as_str())
         );
+        assert_eq!(others_summary(&[live(older, 0)], &current), None);
     }
 }
