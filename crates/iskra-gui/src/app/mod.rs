@@ -1303,12 +1303,11 @@ impl AppCore {
         self.show_toast("Font", body, Duration::from_millis(1400));
     }
 
-    /// Watch `files` for changes from now on, unless that is what is watched already.
+    /// Watch `files` for changes from now on. Asked for on every reload, also when they are the
+    /// files watched already: a directory one of them is in may have been made just now.
     fn watch_config_files(&mut self, files: Vec<PathBuf>) {
-        if files != self.config_files {
-            self.config_files = files.clone();
-            self.effects.push(PlatformEffect::WatchConfigFiles(files));
-        }
+        self.config_files = files.clone();
+        self.effects.push(PlatformEffect::WatchConfigFiles(files));
     }
 
     /// Read the config file again and apply it. With `sync_server`, its daemon settings go to

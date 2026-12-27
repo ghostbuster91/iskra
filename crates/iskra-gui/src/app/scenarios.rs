@@ -1459,6 +1459,21 @@ fn copy_mode_yanks_a_line_from_the_keyboard() {
 }
 
 #[test]
+fn a_reload_watches_the_config_files_anew() {
+    let mut h = Harness::start("a_reload_watches_the_config_files_anew");
+    // The files are the same, but the directory they are in can be a new one.
+    let asked = |effects: &[PlatformEffect]| {
+        let watches = |e: &&PlatformEffect| matches!(e, PlatformEffect::WatchConfigFiles(_));
+        effects.iter().filter(watches).count()
+    };
+    let before = h.wait_until("the start", |_, effects| Some(asked(effects)));
+    h.edit_config("[font]\nsize = 15\n");
+    h.wait_until("another watch", |_, effects| {
+        (asked(effects) > before).then_some(())
+    });
+}
+
+#[test]
 fn a_selection_stays_on_its_text_when_old_scrollback_is_dropped() {
     let mut h = Harness::start_with_server_config(
         "a_selection_stays_on_its_text_when_old_scrollback_is_dropped",
