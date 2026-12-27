@@ -733,6 +733,8 @@ struct ClientConn {
     /// Carries out `HostRequest`s (`TakeHostRequests`).
     takes_host_requests: bool,
     window_focused: bool,
+    /// Where this window's keys go while it does not know yet that it moved the focus.
+    focus_moved: Option<FocusMovedByWindow>,
     last_focus_seq: u64,
     /// What it was last told, or takes for granted (`ServerMsg::AgentNotices`).
     raises_agent_notices: bool,
@@ -836,6 +838,14 @@ struct ViewerPacing {
     interval: Duration,
     /// A viewer still has queued bytes or an unacknowledged frame younger than 50 ms.
     busy: bool,
+}
+
+/// A move of the focus that a window asked for and may not have heard of yet.
+#[derive(Default)]
+struct FocusMovedByWindow {
+    /// The panes it left on the way.
+    from: Vec<PaneId>,
+    to: Option<PaneId>,
 }
 
 /// The most arrow keys one event of the wheel presses.
@@ -1102,6 +1112,7 @@ impl ServerState {
                 raises_agent_notices: true,
                 takes_host_requests: false,
                 window_focused: true,
+                focus_moved: None,
                 last_focus_seq: 0,
                 subscribed_overview: false,
                 event_sub: None,
@@ -1908,7 +1919,61 @@ impl ServerState {
         self.send_focus_event(next, true);
     }
 
+    /// Carry out `msg`. `false` ends the connection.
     fn handle_client_msg(&mut self, client_id: ClientId, msg: ClientMsg) -> bool {
+        let before = self.focus_of_window(client_id);
+        let go_on = self.carry_out(client_id, msg);
+        let after = self.focus_of_window(client_id);
+        if before != after
+            && let Some(client) = self.clients.get_mut(&client_id)
+        {
+            client.focus_moved = match (before, after) {
+                (Some((session, left)), Some((shown, to))) if session == shown => {
+                    let mut moved = client.focus_moved.take().unwrap_or_default();
+                    if !moved.from.contains(&left) {
+                        moved.from.push(left);
+                    }
+                    moved.to = Some(to);
+                    Some(moved)
+                }
+                _ => None,
+            };
+        }
+        go_on
+    }
+
+    /// The session and pane that a window with a person at it is on.
+    fn focus_of_window(&self, client_id: ClientId) -> Option<(SessionId, PaneId)> {
+        let client = self.clients.get(&client_id).filter(|c| c.is_window)?;
+        let session = self.sessions.get(&client.attached_session?)?;
+        Some((session.id, session.focused_pane()))
+    }
+
+    /// The pane a key is for that names `pane`. A window names the pane it shows as focused, and
+    /// hears of a move it asked for one round trip later: the keys typed since are for where the
+    /// focus went, not for the pane left.
+    fn typed_into(&mut self, client_id: ClientId, pane: PaneId) -> PaneId {
+        let focused = self.focus_of_window(client_id).map(|(_, focused)| focused);
+        let Some(client) = self.clients.get_mut(&client_id) else {
+            return pane;
+        };
+        let Some(moved) = &client.focus_moved else {
+            return pane;
+        };
+        if focused == Some(pane) && moved.from.contains(&pane) {
+            return pane;
+        }
+        match moved.to.filter(|to| self.panes.contains_key(to)) {
+            Some(to) if moved.from.contains(&pane) => to,
+            // The window has caught up.
+            _ => {
+                client.focus_moved = None;
+                pane
+            }
+        }
+    }
+
+    fn carry_out(&mut self, client_id: ClientId, msg: ClientMsg) -> bool {
         if !matches!(msg, ClientMsg::Hello { .. } | ClientMsg::Inventory)
             && !self.clients.get(&client_id).is_some_and(|c| c.handshaked)
         {
@@ -2090,6 +2155,7 @@ impl ServerState {
                 }
             }
             ClientMsg::KeyInput { pane, event } => {
+                let pane = self.typed_into(client_id, pane);
                 self.write_key(client_id, pane, &wire_to_key_input(&event));
             }
             ClientMsg::SendKeys { pane, keys } => {

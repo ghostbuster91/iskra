@@ -651,6 +651,47 @@ fn pane_keys_reach_a_passthrough_program_instead_of_moving_focus() {
 }
 
 #[test]
+fn keys_typed_before_the_window_knows_of_a_focus_move_go_where_the_focus_went() {
+    let mut h = Harness::start(
+        "keys_typed_before_the_window_knows_of_a_focus_move_go_where_the_focus_went",
+    );
+    let server = Rc::clone(h.home_server());
+    h.wait_prompt();
+    let left = h.core().focused_pane.expect("attached");
+    // Nothing the server answers is read before the last of these keys is sent, as over a slow
+    // link.
+    h.keys_in_one_turn(&["ctrl+b", "%", "s", "p", "l", "i", "t"]);
+    let right = h.wait_until("the new pane with what was typed", |core, _| {
+        let pane = core.focused_pane.filter(|p| *p != left)?;
+        capture_on(&server, pane).contains("split").then_some(pane)
+    });
+    h.keys_in_one_turn(&["alt+left", "m", "o", "v", "e", "d"]);
+    h.wait_until("the pane moved to with what was typed", |core, _| {
+        (core.focused_pane == Some(left) && capture_on(&server, left).contains("moved"))
+            .then_some(())
+    });
+    assert!(!capture_on(&server, left).contains("split"));
+    assert!(!capture_on(&server, right).contains("moved"));
+
+    // There and back at once, and then on from there.
+    h.keys_in_one_turn(&["alt+right", "alt+left", "b", "a", "c", "k"]);
+    h.wait_until("both moves", |_, _| {
+        capture_on(&server, left)
+            .contains("movedback")
+            .then_some(())
+    });
+    // Somebody else moves the focus: the window hears of it before it types there.
+    h.cli_send(&ClientMsg::FocusPane { pane: right });
+    h.wait_until("focus on the right pane", |core, _| {
+        (core.focused_pane == Some(right)).then_some(())
+    });
+    h.keys_in_one_turn(&["l", "a", "t", "e", "r"]);
+    h.wait_until("the text in the right pane", |_, _| {
+        capture_on(&server, right).contains("later").then_some(())
+    });
+}
+
+#[test]
 fn the_wheel_presses_arrows_in_a_full_screen_program() {
     let mut h = Harness::start("the_wheel_presses_arrows_in_a_full_screen_program");
     h.wait_prompt();
