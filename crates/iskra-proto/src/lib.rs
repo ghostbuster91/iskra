@@ -2170,6 +2170,13 @@ pub enum ClientMsg {
         pane: PaneId,
         keys: Vec<String>,
     },
+    /// The wheel moved `lines` over a pane whose program does not track the mouse: scroll the
+    /// view, or press the arrow keys for a full-screen program, which has no history to show
+    /// (DEC mode 1007).
+    Wheel {
+        pane: PaneId,
+        lines: isize,
+    },
 }
 
 /// What `iskra connect-host` / `disconnect-host` ask a window to do with a host.

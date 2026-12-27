@@ -47,6 +47,7 @@ pub const fn ghostty_mode_new(value: u16, ansi: bool) -> GhosttyMode {
 }
 
 pub const GHOSTTY_MODE_FOCUS_EVENT: GhosttyMode = ghostty_mode_new(1004, false);
+pub const GHOSTTY_MODE_ALTERNATE_SCROLL: GhosttyMode = ghostty_mode_new(1007, false);
 pub const GHOSTTY_MODE_BRACKETED_PASTE: GhosttyMode = ghostty_mode_new(2004, false);
 pub const GHOSTTY_MODE_SYNC_OUTPUT: GhosttyMode = ghostty_mode_new(2026, false);
 /// Tell the program when the terminal turns light or dark.

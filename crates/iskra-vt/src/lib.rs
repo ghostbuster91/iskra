@@ -3490,6 +3490,14 @@ impl Terminal {
         self.mode_enabled(ffi::GHOSTTY_MODE_SYNC_OUTPUT)
     }
 
+    /// Whether the wheel presses the arrow keys: a full-screen program without mouse tracking,
+    /// unless it turned that off (DEC mode 1007).
+    pub fn wheel_presses_arrows(&self) -> bool {
+        self.is_alternate_screen()
+            && !self.mouse_tracking_enabled()
+            && self.mode_enabled(ffi::GHOSTTY_MODE_ALTERNATE_SCROLL)
+    }
+
     /// Returns whether the application inside this terminal currently has any
     /// mouse tracking mode enabled (X10, Normal, Button, or Any).
     pub fn mouse_tracking_enabled(&self) -> bool {

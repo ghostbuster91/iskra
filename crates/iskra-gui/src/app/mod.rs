@@ -8597,8 +8597,12 @@ impl AppCore {
                             }
                         }
                     } else if v_steps != 0 {
-                        let delta = v_steps as isize * 3;
-                        self.send(&ClientMsg::Scroll { pane, delta });
+                        let lines = v_steps as isize * 3;
+                        self.send(&if in_copy_mode {
+                            ClientMsg::Scroll { pane, delta: lines }
+                        } else {
+                            ClientMsg::Wheel { pane, lines }
+                        });
                     }
                 }
             }

@@ -132,6 +132,7 @@ impl ClientMsg {
             Self::ResendImages => "ResendImages",
             Self::RespondPaneRpc { .. } => "RespondPaneRpc",
             Self::SendKeys { .. } => "SendKeys",
+            Self::Wheel { .. } => "Wheel",
         }
     }
 
@@ -143,6 +144,7 @@ impl ClientMsg {
             Self::KeyInput { .. }
                 | Self::MouseInput { .. }
                 | Self::Scroll { .. }
+                | Self::Wheel { .. }
                 | Self::FrameAck { .. }
         )
     }

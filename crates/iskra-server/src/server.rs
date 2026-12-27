@@ -838,6 +838,9 @@ struct ViewerPacing {
     busy: bool,
 }
 
+/// The most arrow keys one event of the wheel presses.
+const MAX_WHEEL_ARROWS: usize = 60;
+
 struct ServerState {
     loop_handle: LoopHandle<'static, ServerState>,
     socket_path: PathBuf,
@@ -2144,6 +2147,20 @@ impl ServerState {
             }
             ClientMsg::Scroll { pane, delta } => {
                 self.scroll_client_view(client_id, pane, ScrollTo::Delta(delta));
+            }
+            ClientMsg::Wheel { pane, lines } => {
+                let arrows = self
+                    .panes
+                    .get(&pane)
+                    .is_some_and(|p| p.terminal.wheel_presses_arrows());
+                if arrows {
+                    let name = if lines < 0 { "Up" } else { "Down" };
+                    for _ in 0..lines.unsigned_abs().min(MAX_WHEEL_ARROWS) {
+                        self.press_named_key(client_id, pane, name);
+                    }
+                } else {
+                    self.scroll_client_view(client_id, pane, ScrollTo::Delta(lines));
+                }
             }
             ClientMsg::ScrollTop { pane } => {
                 self.scroll_client_view(client_id, pane, ScrollTo::Top);
@@ -4568,6 +4585,17 @@ impl ServerState {
         queued
     }
 
+    /// Press and release the key called `name`. `None` when there is none, else whether the pane
+    /// took it.
+    fn press_named_key(&mut self, client_id: ClientId, pane: PaneId, name: &str) -> Option<bool> {
+        let key = NamedKey::parse(name)?;
+        // The release is for programs that asked to be told of it.
+        Some(
+            self.write_key(client_id, pane, &key.input(KeyAction::Press))
+                && self.write_key(client_id, pane, &key.input(KeyAction::Release)),
+        )
+    }
+
     /// `iskra send-keys`: press the named keys, and type what names none.
     fn send_keys(
         &mut self,
@@ -4576,10 +4604,8 @@ impl ServerState {
         keys: &[String],
     ) -> Result<(), String> {
         for name in keys {
-            let queued = if let Some(key) = NamedKey::parse(name) {
-                // The release is for programs that asked to be told of it.
-                self.write_key(client_id, pane, &key.input(KeyAction::Press))
-                    && self.write_key(client_id, pane, &key.input(KeyAction::Release))
+            let queued = if let Some(queued) = self.press_named_key(client_id, pane, name) {
+                queued
             } else if let Some(p) = self.panes.get_mut(&pane) {
                 p.last_input = Some(Instant::now());
                 p.immediate_flush_requested = true;
