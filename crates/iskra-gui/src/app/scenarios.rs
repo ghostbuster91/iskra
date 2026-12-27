@@ -6291,9 +6291,7 @@ fn a_split_from_the_history_opens_where_the_command_ran_whatever_the_name() {
             s.contains(&format!("\nnow in {name}."))
         });
         // The search opens on the directory.
-        h.wait_prompt();
-        h.type_text("cd ..\n");
-        h.wait_prompt();
+        h.run_line("cd ..");
     }
 }
 
