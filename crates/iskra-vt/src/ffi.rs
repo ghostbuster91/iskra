@@ -574,6 +574,16 @@ impl Default for GhosttyFormatterTerminalExtra {
     }
 }
 
+/// Both ends belong to it.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct GhosttySelection {
+    pub size: usize,
+    pub start: GhosttyGridRef,
+    pub end: GhosttyGridRef,
+    pub rectangle: bool,
+}
+
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct GhosttyFormatterTerminalOptions {
@@ -582,7 +592,7 @@ pub struct GhosttyFormatterTerminalOptions {
     pub unwrap: bool,
     pub trim: bool,
     pub extra: GhosttyFormatterTerminalExtra,
-    pub selection: *const c_void,
+    pub selection: *const GhosttySelection,
 }
 
 impl Default for GhosttyFormatterTerminalOptions {

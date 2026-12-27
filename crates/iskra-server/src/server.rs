@@ -2141,7 +2141,7 @@ impl ServerState {
                 let around = (self.row_of_client(client_id, pane, around.0), around.1);
                 // The rows in the answer count from where the client then knows them to be.
                 self.refresh_client_view(client_id, pane);
-                if let Some(p) = self.panes.get(&pane) {
+                if let Some(p) = self.panes.get_mut(&pane) {
                     let (matches, truncated) = p.terminal.search_scrollback(
                         &query,
                         case_sensitive,
@@ -4669,6 +4669,7 @@ impl ServerState {
             return;
         };
         if !hold {
+            pane.terminal.forget_search();
             let Some(view) = client.scrolled.get_mut(&pane_id) else {
                 return;
             };

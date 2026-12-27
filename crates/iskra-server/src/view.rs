@@ -116,6 +116,7 @@ impl ScrolledView {
 
     /// Stop tracking the view's row. Call before dropping the view while its terminal lives.
     pub(crate) fn release(&mut self, term: &mut Terminal) {
+        term.forget_search();
         if let Some(mark) = self.mark.take() {
             term.release_mark(mark);
         }

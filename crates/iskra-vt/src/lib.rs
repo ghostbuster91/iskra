@@ -1666,6 +1666,9 @@ pub struct Terminal {
     /// Default foreground and background of that snapshot. Programs change them (`OSC 10`, `OSC 11`,
     /// `CSI ? 5 h`) without the library marking the rows dirty that are drawn in them.
     last_defaults: Option<(Rgb, Rgb)>,
+    /// The text of the whole screen as the last search read it, until the screen changes: each key
+    /// typed in a search looks through it again.
+    searched: Option<String>,
     _not_send_sync: PhantomData<*mut ()>,
 }
 
@@ -1882,6 +1885,7 @@ impl Terminal {
             next_mark: 0,
             last_cursor: None,
             last_defaults: None,
+            searched: None,
             _not_send_sync: PhantomData,
         };
         term.set_scrollback_lines(scrollback_lines);
@@ -1906,6 +1910,7 @@ impl Terminal {
 
     /// Keep up to `max_lines` rows of scrollback, give or take a page of them; 0 keeps none.
     pub fn set_scrollback_lines(&mut self, max_lines: usize) {
+        self.searched = None;
         // libghostty applies whichever limit is reached first, and its default one on bytes is
         // 10 kB: a few hundred rows. NULL removes it, so the line limit is the one that counts.
         // Only zero bytes turns scrollback off.
@@ -1992,6 +1997,7 @@ impl Terminal {
         if bytes.is_empty() {
             return;
         }
+        self.searched = None;
         self.parse(bytes);
         self.keep_size();
         self.report_size_if_in_band_resize_was_set();
@@ -2788,6 +2794,7 @@ impl Terminal {
     }
 
     pub fn resize(&mut self, cols: u16, rows: u16, cell_width_px: u32, cell_height_px: u32) {
+        self.searched = None;
         let cols = cols.max(1);
         let rows = rows.max(1);
         let res = unsafe {
@@ -2886,16 +2893,31 @@ impl Terminal {
         }
     }
 
-    /// Format the full screen (scrollback + active viewport) as plain UTF-8 text with one
-    /// physical terminal row per `\n`-separated line.
-    fn format_screen_plain_lines(&self) -> Option<String> {
+    /// The rows of the screen (scrollback and active area) from `first` down as plain UTF-8 text,
+    /// one physical terminal row per `\n`-separated line. Blank rows at the end may be left out.
+    fn format_rows_from(&self, first: u64) -> Option<String> {
+        let sb = self.scrollbar();
+        let cols = self.callbacks_ref().cols;
+        let selection = if first == 0 {
+            None
+        } else {
+            let start = self.row_grid_ref(first)?;
+            let mut end = self.row_grid_ref(sb.total.checked_sub(1)?)?;
+            end.x = cols - 1;
+            Some(ffi::GhosttySelection {
+                size: std::mem::size_of::<ffi::GhosttySelection>(),
+                start,
+                end,
+                rectangle: false,
+            })
+        };
         let opts = ffi::GhosttyFormatterTerminalOptions {
             size: std::mem::size_of::<ffi::GhosttyFormatterTerminalOptions>(),
             emit: ffi::GHOSTTY_FORMATTER_FORMAT_PLAIN,
             unwrap: false,
             trim: true,
             extra: ffi::GhosttyFormatterTerminalExtra::default(),
-            selection: ptr::null(),
+            selection: selection.as_ref().map_or(ptr::null(), ptr::from_ref),
         };
         let mut fmt: ffi::GhosttyFormatter = ptr::null_mut();
         let res =
@@ -2903,32 +2925,43 @@ impl Terminal {
         if res != ffi::GHOSTTY_SUCCESS || fmt.is_null() {
             return None;
         }
-        let mut needed: usize = 0;
-        let query_res =
-            unsafe { ffi::ghostty_formatter_format_buf(fmt, ptr::null_mut(), 0, &mut needed) };
-        let out = if query_res == ffi::GHOSTTY_SUCCESS && needed == 0 {
-            Some(String::new())
-        } else if (query_res == ffi::GHOSTTY_OUT_OF_SPACE || query_res == ffi::GHOSTTY_SUCCESS)
-            && needed > 0
-        {
-            let mut buf = vec![0u8; needed];
-            let mut written: usize = 0;
-            let write_res = unsafe {
-                ffi::ghostty_formatter_format_buf(fmt, buf.as_mut_ptr(), buf.len(), &mut written)
-            };
-            if write_res == ffi::GHOSTTY_SUCCESS {
-                buf.truncate(written);
-                Some(String::from_utf8_lossy(&buf).into_owned())
-            } else {
-                None
+        // Formatting is what takes the time, and asking for the size formats too. ASCII text fits
+        // in this, and what is not written to is only address space.
+        let rows = sb.total.saturating_sub(first);
+        let mut size = usize::try_from(rows)
+            .unwrap_or(usize::MAX)
+            .saturating_mul(usize::from(cols) + 1);
+        let mut buf: Vec<u8> = Vec::new();
+        let formatted = loop {
+            if buf.try_reserve_exact(size).is_err() {
+                break false;
             }
-        } else {
-            None
+            let mut written: usize = 0;
+            let res = unsafe {
+                ffi::ghostty_formatter_format_buf(
+                    fmt,
+                    buf.as_mut_ptr(),
+                    buf.capacity(),
+                    &mut written,
+                )
+            };
+            if res == ffi::GHOSTTY_SUCCESS && written <= buf.capacity() {
+                // SAFETY: the library wrote that many bytes.
+                unsafe { buf.set_len(written) };
+                break true;
+            }
+            if res != ffi::GHOSTTY_OUT_OF_SPACE || written <= buf.capacity() {
+                break false;
+            }
+            size = written;
         };
         unsafe {
             ffi::ghostty_formatter_free(fmt);
         }
-        out
+        formatted.then(|| {
+            String::from_utf8(buf)
+                .unwrap_or_else(|err| String::from_utf8_lossy(err.as_bytes()).into_owned())
+        })
     }
 
     /// Read plain-text cell contents and widths for a single absolute screen row `y`.
@@ -3041,7 +3074,7 @@ impl Terminal {
     /// contains no uppercase characters, case-sensitive otherwise).
     /// Returns `(matches, truncated)` ordered top-to-bottom, left-to-right.
     pub fn search_scrollback(
-        &self,
+        &mut self,
         query: &str,
         case_sensitive: Option<bool>,
         around: (u64, u16),
@@ -3060,10 +3093,27 @@ impl Terminal {
             return (Vec::new(), false);
         }
 
-        let Some(formatted) = self.format_screen_plain_lines() else {
+        let Some(text) = self.searched.take().or_else(|| self.format_rows_from(0)) else {
             return (Vec::new(), false);
         };
+        let found = self.search_text(&text, &needle, sensitive, around, max_matches);
+        self.searched = Some(text);
+        found
+    }
 
+    /// The search is over: let go of the text it read.
+    pub fn forget_search(&mut self) {
+        self.searched = None;
+    }
+
+    fn search_text(
+        &self,
+        formatted: &str,
+        needle: &str,
+        sensitive: bool,
+        around: (u64, u16),
+        max_matches: usize,
+    ) -> (Vec<SearchMatch>, bool) {
         let mut found = MatchesAround::new(around, max_matches);
 
         for (row_idx, raw_line) in formatted.split('\n').enumerate() {
@@ -3111,7 +3161,7 @@ impl Terminal {
                 } else {
                     std::borrow::Cow::Owned(raw_line.to_lowercase())
                 };
-                if !row_hay.contains(&needle) {
+                if !row_hay.contains(needle) {
                     continue;
                 }
                 let Some(cells) = self.read_screen_row_cells(row) else {
@@ -3150,7 +3200,7 @@ impl Terminal {
 
                 let mut start_byte = 0usize;
                 while start_byte < row_text.len() {
-                    let Some(rel) = row_text[start_byte..].find(&needle) else {
+                    let Some(rel) = row_text[start_byte..].find(needle) else {
                         break;
                     };
                     let b0 = start_byte + rel;
@@ -3634,13 +3684,19 @@ impl Terminal {
             if limit == 0 {
                 return String::new();
             }
-            if let Some(formatted) = self.format_screen_plain_lines() {
+            let Scrollbar { total, len, .. } = self.scrollbar();
+            // The rows below the last line are blank: often most of the screen, seldom more.
+            let mut rows = (limit as u64).saturating_add(len);
+            while let Some(formatted) = self.format_rows_from(total.saturating_sub(rows)) {
                 let mut lines: Vec<&str> = formatted.split('\n').map(str::trim_end).collect();
                 while lines.last().is_some_and(|l| l.is_empty()) {
                     lines.pop();
                 }
-                let start = lines.len().saturating_sub(limit);
-                return lines[start..].join("\n");
+                if lines.len() >= limit || rows >= total {
+                    let start = lines.len().saturating_sub(limit);
+                    return lines[start..].join("\n");
+                }
+                rows = rows.saturating_mul(8);
             }
         }
         let sb = self.scrollbar();
@@ -4938,6 +4994,54 @@ mod tests {
     }
 
     #[test]
+    fn a_search_reads_the_screen_as_it_is_now() {
+        let mut term = Terminal::new(20, 4, 10, 20).expect("terminal init");
+        let rows = |term: &mut Terminal, query: &str| -> Vec<u64> {
+            let (found, _) = term.search_scrollback(query, None, (0, 0), 100);
+            found.iter().map(|m| m.row).collect()
+        };
+        term.vt_write("needle\r\n".as_bytes());
+        assert_eq!(rows(&mut term, "need"), [0]);
+        assert_eq!(rows(&mut term, "needle"), [0]);
+        term.vt_write("żółć ąęśżźń needle\r\n".as_bytes());
+        assert_eq!(rows(&mut term, "needle"), [0, 1]);
+        // Each half of the second line gets a row.
+        term.resize(12, 4, 10, 20);
+        assert_eq!(rows(&mut term, "needle"), [0, 2]);
+        term.forget_search();
+        assert_eq!(rows(&mut term, "needle"), [0, 2]);
+    }
+
+    #[test]
+    fn the_last_lines_are_the_end_of_the_whole_text() {
+        let text = |term: &mut Terminal, lines| term.capture_plain_lines(Some(lines));
+        let mut term = Terminal::new(20, 5, 10, 20).expect("terminal init");
+        assert_eq!(text(&mut term, 3), "");
+        for i in 0..60 {
+            // Blank lines too, wide characters up to the edge, and a line of two rows.
+            term.vt_write(
+                match i % 4 {
+                    0 => format!("line {i}\r\n"),
+                    1 => "\r\n".to_string(),
+                    2 => "中文中文中文中文中文\r\n".to_string(),
+                    _ => format!("{i} is longer than one row\r\n"),
+                }
+                .as_bytes(),
+            );
+        }
+        // A screen and more of nothing below it.
+        for blank in [0, 40] {
+            term.vt_write("\r\n".repeat(blank).as_bytes());
+            let all = text(&mut term, usize::MAX);
+            let all: Vec<&str> = all.split('\n').collect();
+            assert_eq!(all.len(), 75);
+            for n in 1..=all.len() {
+                assert_eq!(text(&mut term, n), all[all.len() - n..].join("\n"), "{n}");
+            }
+        }
+    }
+
+    #[test]
     fn scrollback_search_scrollbar_and_range_extraction() {
         let mut term = Terminal::new(32, 4, 10, 20).expect("terminal init");
         for i in 0..10 {
@@ -4972,7 +5076,7 @@ mod tests {
         assert_eq!(cjk_matches[0].end_col, 21);
 
         // More matches than asked for: the ones around the position, not the first.
-        let rows = |around, max| {
+        let mut rows = |around, max| {
             let (found, cut) = term.search_scrollback("beta", None, around, max);
             assert!(cut);
             found.iter().map(|m| m.row).collect::<Vec<_>>()
