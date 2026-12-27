@@ -5,6 +5,7 @@
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ProcessStat {
     pub parent: u32,
+    pub group: u32,
     /// Id of its session, which is the pid of the process that started the session.
     pub session: u32,
     /// Its controlling terminal; 0 when it has none.
@@ -28,11 +29,36 @@ impl ProcessStat {
         }
         Some(Self {
             parent: fields.get(1)?.parse().ok()?,
+            group: fields.get(2)?.parse().ok()?,
             session: fields.get(3)?.parse().ok()?,
             terminal: fields.get(4)?.parse().ok()?,
             started: fields.get(19)?.parse().ok()?,
         })
     }
+}
+
+/// The name of a process, as `ps -o comm` has it.
+pub fn name_of(pid: u32) -> Option<String> {
+    let comm = std::fs::read_to_string(format!("/proc/{pid}/comm")).ok()?;
+    let name = comm.trim();
+    (!name.is_empty()).then(|| name.to_string())
+}
+
+/// The children of process `pid`. None on a kernel that does not list them.
+pub fn children_of(pid: u32) -> Vec<u32> {
+    let threads = std::fs::read_dir(format!("/proc/{pid}/task"));
+    threads
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|thread| std::fs::read_to_string(thread.path().join("children")).ok())
+        .flat_map(|pids| {
+            let parse = |pid: &str| pid.parse().ok();
+            pids.split_ascii_whitespace()
+                .filter_map(parse)
+                .collect::<Vec<u32>>()
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -48,6 +74,7 @@ mod tests {
         };
         let expected = ProcessStat {
             parent: 7,
+            group: 42,
             session: 40,
             terminal: 34817,
             started: 98765,

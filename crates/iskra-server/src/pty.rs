@@ -10,6 +10,7 @@ use std::ptr;
 use std::rc::Rc;
 
 use iskra_proto::log_line;
+use iskra_proto::process::{ProcessStat, children_of, name_of};
 
 /// Upper bound on buffered writes queued for a single PTY whose foreground process is not
 /// draining stdin. Prevents unbounded daemon memory growth from repeated large `Paste`/`SendText`.
@@ -521,24 +522,47 @@ impl Pty {
     /// Best-effort foreground process name via Linux `/proc/<fg_pgrp>/comm` (queried lazily for
     /// layout/overview snapshots, never on the hot PTY/render path).
     pub fn foreground_process(&self) -> Option<String> {
-        let fg_pgrp = unsafe { libc::tcgetpgrp(self.master.as_raw_fd()) };
-        if fg_pgrp > 0
-            && let Ok(comm) = std::fs::read_to_string(format!("/proc/{fg_pgrp}/comm"))
-        {
-            let trimmed = comm.trim();
-            if !trimmed.is_empty() {
-                return Some(trimmed.to_string());
-            }
+        self.foreground_leader()
+            .and_then(name_of)
+            .or_else(|| name_of(self.first_process()?))
+    }
+
+    fn foreground_leader(&self) -> Option<u32> {
+        self.foreground_pgid().and_then(|pid| pid.try_into().ok())
+    }
+
+    fn first_process(&self) -> Option<u32> {
+        u32::try_from(self.child_pid).ok().filter(|pid| *pid > 0)
+    }
+
+    /// Whether a program in the terminal's foreground has a name that `wanted` takes. More than
+    /// the leader of its process group is there when `git` runs an editor, and the leader may be
+    /// gone from `cmd | nvim -`.
+    pub fn runs_in_foreground(&self, wanted: impl Fn(&str) -> bool) -> bool {
+        /// Enough for an editor below a few wrappers, and quick to look through.
+        const MAX_LOOKED_AT: usize = 200;
+        if self.foreground_process().is_some_and(|name| wanted(&name)) {
+            return true;
         }
-        if self.child_pid > 0
-            && let Ok(comm) = std::fs::read_to_string(format!("/proc/{}/comm", self.child_pid))
-        {
-            let trimmed = comm.trim();
-            if !trimmed.is_empty() {
-                return Some(trimmed.to_string());
-            }
+        let (Some(group), Some(first)) = (self.foreground_leader(), self.first_process()) else {
+            return false;
+        };
+        if group == first {
+            // The shell, at its prompt.
+            return false;
         }
-        None
+        let mut found = vec![first];
+        let mut at = 0;
+        while let Some(&pid) = found.get(at).filter(|_| at < MAX_LOOKED_AT) {
+            at += 1;
+            if ProcessStat::of(pid).is_some_and(|p| p.group == group)
+                && name_of(pid).is_some_and(|name| wanted(&name))
+            {
+                return true;
+            }
+            found.extend(children_of(pid));
+        }
+        false
     }
 }
 

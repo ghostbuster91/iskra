@@ -590,6 +590,25 @@ fn pane_keys_reach_a_passthrough_program_instead_of_moving_focus() {
     };
     let before = widths(&h);
 
+    // As `git commit` runs an editor: in its own process group, under its own name.
+    let commit = dir.join("commit");
+    write_script(
+        &commit,
+        &format!("#!/bin/sh\n{}\necho done\n", fakevim.display()),
+    );
+    h.type_text(&format!("{}\n", commit.display()));
+    h.wait_line("ready");
+    h.key("alt+left");
+    h.wait_screen(
+        "the editor below another program showing Alt+Left",
+        |screen| screen.contains("^[[1;3D"),
+    );
+    assert_eq!(h.core().focused_pane, Some(right));
+    h.key("ctrl+c");
+    h.wait_prompt();
+    h.type_text("clear\n");
+    h.wait_screen("a cleared screen", |screen| !screen.contains("ready"));
+
     h.type_text(&format!("{}\n", fakevim.display()));
     h.wait_line("ready");
 

@@ -5084,11 +5084,10 @@ impl ServerState {
         let Some(pt) = passthrough.filter(|pt| !pt.programs.is_empty()) else {
             return false;
         };
-        let wants_key = self
-            .panes
-            .get(&pane)
-            .and_then(|p| p.pty.foreground_process())
-            .is_some_and(|comm| runs_program(&comm, &pt.programs));
+        let wants_key = self.panes.get(&pane).is_some_and(|p| {
+            p.pty
+                .runs_in_foreground(|name| runs_program(name, &pt.programs))
+        });
         if wants_key {
             self.write_key(client_id, pane, &wire_to_key_input(&pt.key));
         }

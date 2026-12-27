@@ -1351,7 +1351,8 @@ in = "popup"              # or "split_horizontal" (to the side), "split_vertical
 
 **Arrow keys shared with Neovim (`[keys] passthrough`):** iskra handles `Alt+Arrows` (move focus)
 and `Ctrl+Arrows` (resize) itself, so by default Neovim never sees them. List Neovim and those keys
-go to it whenever it is the focused pane's foreground program, as tmux's `is_vim` bindings do
+go to it whenever it runs in the focused pane's foreground, also below another program such as
+`git commit`, as tmux's `is_vim` bindings do
 ([ADR-0020](adr/0020-pane-key-passthrough.md)):
 
 ```toml
