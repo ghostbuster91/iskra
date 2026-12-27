@@ -450,6 +450,8 @@ struct SessionSpawn {
 #[derive(Clone, Default)]
 struct PaneSpawn<'a> {
     cwd: Option<&'a str>,
+    /// Where to start when `cwd` cannot be entered; the home directory is tried after it.
+    or_cwd: Option<String>,
     command: Option<&'a [String]>,
     /// Checked with `check_pane_env`; iskra's own `ISKRA_*` variables are set after it.
     env: &'a [(String, String)],
@@ -5326,6 +5328,7 @@ impl ServerState {
     ) -> io::Result<PaneId> {
         let PaneSpawn {
             cwd,
+            or_cwd,
             command,
             env,
             resume,
@@ -5402,6 +5405,8 @@ impl ServerState {
             }
         }
 
+        let home = self.home.as_ref().and_then(|h| h.to_str());
+        let or_cwd: Vec<String> = or_cwd.into_iter().chain(home.map(str::to_string)).collect();
         let pty = Pty::spawn(&PtySpawnConfig {
             cols,
             rows,
@@ -5410,6 +5415,7 @@ impl ServerState {
             program: prog_owned.as_deref(),
             args: &args_owned,
             cwd,
+            or_cwd: &or_cwd,
             extra_env: &env,
             is_shell: started_as_shell,
         })?;
@@ -5928,6 +5934,7 @@ impl ServerState {
         };
         let effective_cwd = cwd.or(inherited_cwd.as_deref());
 
+        let or_cwd = self.pane_cwd(prev_focused);
         let tab_id = TabId(self.next_tab_id);
         self.next_tab_id += 1;
         let pane_id = self.spawn_pane(
@@ -5940,6 +5947,7 @@ impl ServerState {
             ch,
             PaneSpawn {
                 cwd: effective_cwd,
+                or_cwd,
                 ..spawn
             },
         )?;
@@ -15195,6 +15203,31 @@ mod tests {
             panic!("expected PaneCreated for tab3");
         };
         wait_capture(&mut ctl, tab3_p, &dir_b_s);
+
+        // With the session's directory gone, a tab starts where the focused pane is and says why.
+        std::fs::remove_dir_all(&dir_b).unwrap();
+        assert!(matches!(
+            rpc(&mut ctl, &ClientMsg::FocusPane { pane: tab2_p }),
+            ServerMsg::FocusMoved { .. }
+        ));
+        let ServerMsg::PaneCreated { pane: gone_p, .. } = rpc(
+            &mut ctl,
+            &ClientMsg::NewTab {
+                session: Some("proj".to_string()),
+                name: Some("gone".to_string()),
+                cwd: None,
+                command: Some(vec![
+                    "sh".into(),
+                    "-c".into(),
+                    "echo in:$(pwd); sleep 5".into(),
+                ]),
+                focus: true,
+            },
+        ) else {
+            panic!("expected PaneCreated for the tab without a directory");
+        };
+        wait_capture(&mut ctl, gone_p, "cannot go to");
+        wait_capture(&mut ctl, gone_p, &format!("in:{dir_a_s}"));
 
         // Switch server policy to `new_tab_cwd = Pane`: now a new tab from `tab2_p` (in `dir_a`)
         // inherits `dir_a` even though `Session.cwd` is `dir_b`.

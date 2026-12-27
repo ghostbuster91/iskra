@@ -24,6 +24,8 @@ pub struct PtySpawnConfig<'a> {
     pub program: Option<&'a str>,
     pub args: &'a [String],
     pub cwd: Option<&'a str>,
+    /// Where to start when `cwd` cannot be entered, best first. The child says so in the pane.
+    pub or_cwd: &'a [String],
     pub extra_env: &'a [(&'a str, String)],
     /// `program` is a shell somebody configured: when it cannot be run, `$SHELL` or `/bin/sh` runs
     /// in its place, so that there is a terminal to repair the setting in.
@@ -119,6 +121,13 @@ impl Pty {
         };
 
         let cwd_c = cfg.cwd.and_then(|d| CString::new(d).ok());
+        // Tried by the child, which may wait for a file system that hangs; the daemon must not.
+        let or_cwd: Vec<(CString, Vec<u8>)> = cfg
+            .or_cwd
+            .iter()
+            .filter(|dir| Some(dir.as_str()) != cfg.cwd)
+            .filter_map(|dir| Some((CString::new(dir.as_str()).ok()?, no_cwd_line(cfg.cwd?, dir))))
+            .collect();
         // Lets the parent tell a child that has not reached `chdir` and `exec` yet from one that
         // has (`starting_cwd`). Without it the pane keeps working; only that answer is missing.
         let exec_pipe = exec_pipe();
@@ -173,10 +182,17 @@ impl Pty {
 
                 if let Some(ref dir) = cwd_c
                     && libc::chdir(dir.as_ptr()) != 0
-                    && exec_w >= 0
                 {
-                    // It starts in the daemon's directory after all; a byte says so.
-                    libc::write(exec_w, [NO_CWD].as_ptr().cast(), 1);
+                    // It starts somewhere else after all; a byte says so.
+                    if exec_w >= 0 {
+                        libc::write(exec_w, [NO_CWD].as_ptr().cast(), 1);
+                    }
+                    for (dir, line) in &or_cwd {
+                        if libc::chdir(dir.as_ptr()) == 0 {
+                            libc::write(libc::STDERR_FILENO, line.as_ptr().cast(), line.len());
+                            break;
+                        }
+                    }
                 }
 
                 libc::execvpe(prog_c.as_ptr(), argv_ptrs.as_ptr(), envp_ptrs.as_ptr());
@@ -254,7 +270,7 @@ impl Pty {
             );
         if !waiting {
             if told == [NO_CWD] {
-                // It is in the daemon's directory, and has not run its program yet.
+                // It is somewhere else, and has not run its program yet.
                 starting.cwd = None;
                 self.starting.set(Some(starting));
             }
@@ -650,6 +666,17 @@ fn pane_env(
         .collect()
 }
 
+/// What the pane says when it starts in `instead`.
+fn no_cwd_line(cwd: &str, instead: &str) -> Vec<u8> {
+    let shown = |dir: &str| dir.replace(char::is_control, "?");
+    format!(
+        "iskra: cannot go to `{}`, starting in `{}`\n",
+        shown(cwd),
+        shown(instead)
+    )
+    .into_bytes()
+}
+
 /// What the pane says when `program` could not be run, for an error number the child sees. Made
 /// before `fork`: the child must not allocate.
 struct NotRun {
@@ -701,6 +728,10 @@ mod tests {
     use std::time::{Duration, Instant};
 
     fn start(program: &str, is_shell: bool) -> Pty {
+        start_in(program, is_shell, None, &[])
+    }
+
+    fn start_in(program: &str, is_shell: bool, cwd: Option<&str>, or_cwd: &[String]) -> Pty {
         Pty::spawn(&PtySpawnConfig {
             cols: 80,
             rows: 24,
@@ -708,7 +739,8 @@ mod tests {
             pixel_h: 0,
             program: Some(program),
             args: &[],
-            cwd: None,
+            cwd,
+            or_cwd,
             extra_env: &[],
             is_shell,
         })
@@ -749,6 +781,18 @@ mod tests {
         });
         read_until(&mut pty, "its end", |pty, _| pty.child_exited());
         assert_eq!(pty.try_reap().and_then(|st| st.exit_code), Some(127));
+    }
+
+    #[test]
+    fn a_pane_whose_directory_is_gone_starts_in_the_next_best_one_and_says_so() {
+        let next = std::env::temp_dir().canonicalize().expect("a directory");
+        let next = next.to_string_lossy().into_owned();
+        let or_cwd = ["/no/such/either".to_string(), next.clone()];
+        let mut pty = start_in("pwd", false, Some("/no/such/dir"), &or_cwd);
+        let said = format!("cannot go to `/no/such/dir`, starting in `{next}`\r\n{next}\r\n");
+        read_until(&mut pty, "the reason and the directory", |_, text| {
+            text.contains(&said)
+        });
     }
 
     #[test]
