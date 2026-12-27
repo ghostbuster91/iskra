@@ -1620,6 +1620,9 @@ pub struct Terminal {
     /// `libghostty-vt` does not mark the render state dirty for cursor-only changes (a bare
     /// `CSI C`, DECTCEM, DECSCUSR), so these are detected by comparing against this.
     last_cursor: Option<CursorState>,
+    /// Default foreground and background of that snapshot. Programs change them (`OSC 10`, `OSC 11`,
+    /// `CSI ? 5 h`) without the library marking the rows dirty that are drawn in them.
+    last_defaults: Option<(Rgb, Rgb)>,
     _not_send_sync: PhantomData<*mut ()>,
 }
 
@@ -1835,6 +1838,7 @@ impl Terminal {
             marks: HashMap::new(),
             next_mark: 0,
             last_cursor: None,
+            last_defaults: None,
             _not_send_sync: PhantomData,
         };
         term.set_scrollback_lines(scrollback_lines);
@@ -3480,16 +3484,26 @@ impl Terminal {
         if !force_full && dirty_state == DirtyState::Clean {
             // Rows are clean, but the cursor may still have moved (or changed visibility/style).
             let header = self.extract_dirty_frame(false, false);
-            if header.cursor == self.last_cursor {
-                return None;
+            if self.has_last_defaults(&header) {
+                if header.cursor == self.last_cursor {
+                    return None;
+                }
+                self.last_cursor = header.cursor;
+                return Some(header);
             }
-            self.last_cursor = header.cursor;
-            return Some(header);
         }
         let full = force_full || dirty_state == DirtyState::Full;
-        let frame = self.extract_dirty_frame(full, true);
+        let mut frame = self.extract_dirty_frame(full, true);
+        if !full && !self.has_last_defaults(&frame) {
+            frame = self.extract_dirty_frame(true, true);
+        }
         self.last_cursor = frame.cursor;
+        self.last_defaults = Some((frame.default_fg, frame.default_bg));
         Some(frame)
+    }
+
+    fn has_last_defaults(&self, frame: &DirtyFrame) -> bool {
+        self.last_defaults == Some((frame.default_fg, frame.default_bg))
     }
 
     /// Current viewport header (size, default colors, cursor) with no rows.
@@ -4643,6 +4657,33 @@ mod tests {
         term.vt_write(b"\x1b[?996n");
         let light_resp: Vec<u8> = term.take_pty_writes().into_iter().flatten().collect();
         assert_eq!(light_resp, b"\x1b[?997;2n");
+    }
+
+    #[test]
+    fn new_default_colors_send_every_row_again() {
+        let mut term = Terminal::new(20, 3, 10, 20).expect("terminal init");
+        term.vt_write(b"one\r\ntwo\r\n");
+        term.snapshot_dirty(true).expect("first snapshot");
+        assert!(term.snapshot_dirty(false).is_none());
+        let theme = Theme::kanagawa();
+        for (bytes, fg, bg) in [
+            (&b"\x1b[?5h"[..], theme.background, theme.foreground),
+            // Together with a row that changed.
+            (b"\x1b[?5l$ ", theme.foreground, theme.background),
+            (
+                b"\x1b]11;#ff0000\x07",
+                theme.foreground,
+                Rgb::new(255, 0, 0),
+            ),
+            (b"\x1b]111\x07", theme.foreground, theme.background),
+        ] {
+            term.vt_write(bytes);
+            let frame = term.snapshot_dirty(false).expect("changed colors");
+            assert_eq!((frame.default_fg, frame.default_bg), (fg, bg));
+            assert_eq!(frame.dirty_rows.len(), 3);
+            assert_eq!(frame.dirty_rows[0].1[0].fg, fg);
+            assert!(term.snapshot_dirty(false).is_none());
+        }
     }
 
     #[test]
