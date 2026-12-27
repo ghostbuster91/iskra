@@ -14,8 +14,10 @@ pub const ENV_REMOTE: &str = "ISKRA_REMOTE";
 pub const ENV_REMOTE_CONTROL: &str = "ISKRA_REMOTE_CONTROL";
 /// The `ssh` program (default `ssh`).
 pub const ENV_SSH: &str = "ISKRA_SSH";
-/// The `iskra` binary on the remote host (default `iskra`, found on the remote `$PATH`).
+/// The `iskra` binary on remote hosts (default `iskra`, found on the remote `$PATH`). The user's.
 pub const ENV_REMOTE_BIN: &str = "ISKRA_REMOTE_BIN";
+/// Set by `iskra remote`: the `iskra` binary on the host in [`ENV_REMOTE`], and on no other.
+pub const ENV_REMOTE_HOST_BIN: &str = "ISKRA_REMOTE_HOST_BIN";
 
 /// Exit code `iskra remote` uses when the remote host runs another wire protocol version
 /// (`EX_PROTOCOL` from `<sysexits.h>`). The GUI reads it so a mismatched host is listed as
@@ -37,10 +39,10 @@ impl RemoteTarget {
         let host = non_empty_env(ENV_REMOTE)?;
         let control = PathBuf::from(non_empty_env(ENV_REMOTE_CONTROL)?);
         Some(Self {
+            remote_bin: remote_bin(&host),
             host,
             control,
             ssh: ssh_program(),
-            remote_bin: remote_bin(),
         })
     }
 
@@ -82,9 +84,19 @@ pub fn ssh_program() -> String {
     non_empty_env(ENV_SSH).unwrap_or_else(|| "ssh".to_string())
 }
 
-/// `$ISKRA_REMOTE_BIN` or `iskra`.
-pub fn remote_bin() -> String {
-    non_empty_env(ENV_REMOTE_BIN).unwrap_or_else(|| "iskra".to_string())
+/// The `iskra` binary on `host`: the one `iskra remote` was given for it, `$ISKRA_REMOTE_BIN` or
+/// `iskra`.
+pub fn remote_bin(host: &str) -> String {
+    remote_bin_from(host, non_empty_env)
+}
+
+fn remote_bin_from(host: &str, env: impl Fn(&str) -> Option<String>) -> String {
+    let of_host = (env(ENV_REMOTE).as_deref() == Some(host))
+        .then(|| env(ENV_REMOTE_HOST_BIN))
+        .flatten();
+    of_host
+        .or_else(|| env(ENV_REMOTE_BIN))
+        .unwrap_or_else(|| "iskra".to_string())
 }
 
 /// Quote `s` as one POSIX shell word.
@@ -176,6 +188,23 @@ impl EnsuredServer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_binary_of_one_host_is_not_looked_for_on_another() {
+        let env = |name: &str| match name {
+            ENV_REMOTE => Some("box".to_string()),
+            ENV_REMOTE_HOST_BIN => Some("/home/me/iskra".to_string()),
+            _ => None,
+        };
+        assert_eq!(remote_bin_from("box", env), "/home/me/iskra");
+        assert_eq!(remote_bin_from("gpu", env), "iskra");
+        let own = |name: &str| match name {
+            ENV_REMOTE_BIN => Some("/opt/iskra".to_string()),
+            _ => env(name),
+        };
+        assert_eq!(remote_bin_from("box", own), "/home/me/iskra");
+        assert_eq!(remote_bin_from("gpu", own), "/opt/iskra");
+    }
 
     #[test]
     fn quotes_shell_words() {

@@ -325,7 +325,7 @@ pub fn open_tunnel(cli: &Path, host: &str) -> Result<TunnelReady, TunnelError> {
             host: host.to_string(),
             control,
             ssh: remote::ssh_program(),
-            remote_bin: remote::remote_bin(),
+            remote_bin: remote::remote_bin(host),
         },
     })
 }

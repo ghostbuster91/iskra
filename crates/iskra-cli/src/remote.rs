@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 
 use iskra_proto::peer::private_dir;
 use iskra_proto::remote::{
-    self, ENV_REMOTE, ENV_REMOTE_CONTROL, ENV_REMOTE_BIN, ENV_SSH, EnsuredServer, RemoteTarget,
+    self, ENV_REMOTE, ENV_REMOTE_CONTROL, ENV_REMOTE_HOST_BIN, ENV_SSH, EnsuredServer, RemoteTarget,
 };
 use iskra_proto::spawn::SpawnServer;
 use iskra_proto::{ClientMsg, PROTOCOL_VERSION, ServerMsg, WireHostOp, default_socket_path};
@@ -289,7 +289,7 @@ impl Tunnel {
             .env(ENV_REMOTE, &self.target.host)
             .env(ENV_REMOTE_CONTROL, &self.target.control)
             .env(ENV_SSH, &self.target.ssh)
-            .env(ENV_REMOTE_BIN, &self.target.remote_bin)
+            .env(ENV_REMOTE_HOST_BIN, &self.target.remote_bin)
             .env_remove("ISKRA_PANE")
             .env_remove("ISKRA_TAB")
             .env_remove("ISKRA_SESSION");
@@ -455,7 +455,7 @@ pub(crate) fn target_for(
         host: host.to_string(),
         control,
         ssh: remote::ssh_program(),
-        remote_bin: remote_bin.unwrap_or_else(remote::remote_bin),
+        remote_bin: remote_bin.unwrap_or_else(|| remote::remote_bin(host)),
     };
     Ok((target, local))
 }
@@ -567,7 +567,7 @@ pub(crate) fn main(args: &[String]) -> ! {
         );
         println!("export {ENV_SSH}={}", remote::shell_quote(&t.ssh));
         println!(
-            "export {ENV_REMOTE_BIN}={}",
+            "export {ENV_REMOTE_HOST_BIN}={}",
             remote::shell_quote(&t.remote_bin)
         );
         println!("unset ISKRA_PANE ISKRA_TAB ISKRA_SESSION");

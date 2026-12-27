@@ -6,7 +6,9 @@
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-use iskra_proto::remote::{ENV_REMOTE, ENV_REMOTE_BIN, ENV_REMOTE_CONTROL, ENV_SSH, RemoteTarget};
+use iskra_proto::remote::{
+    ENV_REMOTE, ENV_REMOTE_CONTROL, ENV_REMOTE_HOST_BIN, ENV_SSH, RemoteTarget,
+};
 use iskra_transfer::stage;
 
 use crate::agent_cli::CliRunner;
@@ -92,7 +94,7 @@ fn upload(cli: &Path, target: &RemoteTarget, files: &[PathBuf]) -> Result<Vec<St
         .env(ENV_REMOTE, &target.host)
         .env(ENV_REMOTE_CONTROL, &target.control)
         .env(ENV_SSH, &target.ssh)
-        .env(ENV_REMOTE_BIN, &target.remote_bin)
+        .env(ENV_REMOTE_HOST_BIN, &target.remote_bin)
         .stdin(Stdio::null())
         .output()
         .map_err(|e| format!("cannot run {}: {e}", cli.display()))?;
