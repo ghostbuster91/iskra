@@ -483,6 +483,7 @@ struct FloatingPane {
 /// Optional parameters for a session created by `ClientMsg::NewSession`.
 #[derive(Default)]
 struct SessionSpawn {
+    /// Its root, where the first pane starts too. Without one that pane starts at home.
     cwd: Option<String>,
     command: Option<Vec<String>>,
     /// Added to its first pane's environment (checked with `check_pane_env`).
@@ -5657,6 +5658,9 @@ impl ServerState {
         let tab_id = TabId(self.next_tab_id);
         self.next_tab_id += 1;
 
+        // Not the daemon's own directory, which is that of whatever started it.
+        let home = self.home.as_ref().map(|h| h.to_string_lossy().into_owned());
+        let start = spawn.cwd.as_deref().or(home.as_deref());
         let pane_id = self.spawn_pane(
             session_id,
             &name,
@@ -5666,7 +5670,7 @@ impl ServerState {
             cell_width_px,
             cell_height_px,
             PaneSpawn {
-                cwd: spawn.cwd.as_deref(),
+                cwd: start,
                 command: spawn.command.as_deref(),
                 env: &spawn.env,
                 hidden: spawn.hidden,
@@ -5678,11 +5682,7 @@ impl ServerState {
             .pane_cwd(pane_id)
             .as_deref()
             .and_then(tab_name_from_cwd)
-            .or_else(|| {
-                std::env::current_dir()
-                    .ok()
-                    .and_then(|p| tab_name_from_cwd(&p.to_string_lossy()))
-            })
+            .or_else(|| start.and_then(tab_name_from_cwd))
             .unwrap_or_else(|| "1".to_string());
 
         let initial_cwd = self.pane_cwd(pane_id);
@@ -12508,12 +12508,9 @@ mod tests {
             other => panic!("expected Attached, got {other:?}"),
         };
 
-        // Initial tab name inherits the last segment of the current working directory.
+        // Initial tab name is the last segment of the directory it starts in, the home.
         let mut ctl = srv.connect();
-        let expected_init = std::env::current_dir()
-            .ok()
-            .and_then(|p| tab_name_from_cwd(&p.to_string_lossy()))
-            .unwrap();
+        let expected_init = tab_name_from_cwd(&srv.dir().to_string_lossy()).unwrap();
         write_frame_blocking(
             &mut ctl,
             &ClientMsg::GetLayout {
@@ -14997,6 +14994,42 @@ mod tests {
             let session = ov.iter().find(|s| s.name == name).expect("the new session");
             let cwd = session.tabs[0].panes[0].cwd.as_deref();
             assert_eq!(cwd, Some(dir.as_str()), "session {name}");
+        }
+    }
+
+    #[test]
+    fn a_session_without_a_directory_starts_at_home_and_has_no_root() {
+        let srv = TestServer::start();
+        let home = std::fs::canonicalize(srv.dir()).unwrap();
+        let mut gui = srv.connect();
+        let viewport = WireViewport::for_grid(80, 24, 10, 20);
+        let attach = ClientMsg::Attach {
+            session: Some("first".to_string()),
+            viewport,
+        };
+        write_frame_blocking(&mut gui, &attach).unwrap();
+        let switch = ClientMsg::SwitchSession {
+            session: "second".to_string(),
+            create_if_missing: true,
+            cwd: None,
+            viewport,
+        };
+        write_frame_blocking(&mut gui, &switch).unwrap();
+        for _ in 0..2 {
+            while !matches!(
+                read_frame_blocking::<_, ServerMsg>(&mut gui).unwrap(),
+                Some(ServerMsg::Attached { .. })
+            ) {}
+        }
+        let ServerMsg::OverviewUpdate(sessions) = rpc(&mut srv.connect(), &ClientMsg::GetOverview)
+        else {
+            panic!("expected OverviewUpdate");
+        };
+        assert_eq!(sessions.len(), 2);
+        for s in sessions {
+            assert_eq!(s.cwd, None, "{}", s.name);
+            let cwd = s.tabs[0].panes[0].cwd.as_deref();
+            assert_eq!(cwd, home.to_str(), "{}", s.name);
         }
     }
 
