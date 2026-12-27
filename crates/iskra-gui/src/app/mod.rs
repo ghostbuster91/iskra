@@ -4168,7 +4168,7 @@ impl AppCore {
             self.keys.clear_swallowed_release(event.key);
             return;
         }
-        let key = event.key;
+        let key = event.named_key();
         match key {
             Key::Escape => {
                 self.rename_tab = None;
@@ -4846,16 +4846,15 @@ impl AppCore {
             return;
         }
         if action == WireKeyAction::Repeat
-            && self
-                .inbox
-                .as_ref()
-                .is_some_and(|i| !i.repeats(event.key, event.utf8.as_deref(), &self.modifiers))
+            && self.inbox.as_ref().is_some_and(|i| {
+                !i.repeats(event.named_key(), event.utf8.as_deref(), &self.modifiers)
+            })
         {
             return;
         }
         let Some(cmd) = self.inbox.as_mut().map(|inbox| {
             inbox.handle_key(
-                event.key,
+                event.named_key(),
                 event.utf8.as_deref(),
                 &self.modifiers,
                 &self.config,
@@ -5846,7 +5845,7 @@ impl AppCore {
             self.keys.clear_swallowed_release(event.key);
             return;
         }
-        let key = event.key;
+        let key = event.named_key();
         if is_modifier_key(key) {
             return;
         }
@@ -5906,7 +5905,7 @@ impl AppCore {
             self.keys.clear_swallowed_release(event.key);
             return;
         }
-        let key = event.key;
+        let key = event.named_key();
         let cmd = self.sidebar.handle_key(
             key,
             event.utf8.as_deref(),
@@ -6553,7 +6552,7 @@ impl AppCore {
             self.keys.clear_swallowed_release(event.key);
             return;
         }
-        let key = event.key;
+        let key = event.named_key();
         if is_modifier_key(key) {
             return;
         }

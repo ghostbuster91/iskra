@@ -48,6 +48,21 @@ impl KeyInput {
             unshifted_codepoint,
         }
     }
+
+    /// The key as shortcuts name it: `ctrl+a` is the key labelled A, wherever the active layout has
+    /// it. A key labelled with nothing a shortcut can name (Cyrillic letters) goes by its position,
+    /// and so do the digits of a layout that types them with Shift (AZERTY).
+    pub fn named_key(&self) -> Key {
+        let is_digit = |key: Key| us_layout_codepoint(key).wrapping_sub('0' as u32) < 10;
+        if us_layout_codepoint(self.key) == 0 {
+            return self.key;
+        }
+        US_LAYOUT
+            .iter()
+            .find(|(_, ch)| *ch as u32 == self.unshifted_codepoint)
+            .filter(|(_, ch)| ch.is_ascii_alphanumeric() || !is_digit(self.key))
+            .map_or(self.key, |(key, _)| *key)
+    }
 }
 
 /// A pointer button.
@@ -123,58 +138,62 @@ pub struct PointerInput {
     pub kind: PointerKind,
 }
 
+/// What the keys that type a character have on a US layout, without Shift.
+const US_LAYOUT: [(Key, char); 48] = [
+    (Key::KeyA, 'a'),
+    (Key::KeyB, 'b'),
+    (Key::KeyC, 'c'),
+    (Key::KeyD, 'd'),
+    (Key::KeyE, 'e'),
+    (Key::KeyF, 'f'),
+    (Key::KeyG, 'g'),
+    (Key::KeyH, 'h'),
+    (Key::KeyI, 'i'),
+    (Key::KeyJ, 'j'),
+    (Key::KeyK, 'k'),
+    (Key::KeyL, 'l'),
+    (Key::KeyM, 'm'),
+    (Key::KeyN, 'n'),
+    (Key::KeyO, 'o'),
+    (Key::KeyP, 'p'),
+    (Key::KeyQ, 'q'),
+    (Key::KeyR, 'r'),
+    (Key::KeyS, 's'),
+    (Key::KeyT, 't'),
+    (Key::KeyU, 'u'),
+    (Key::KeyV, 'v'),
+    (Key::KeyW, 'w'),
+    (Key::KeyX, 'x'),
+    (Key::KeyY, 'y'),
+    (Key::KeyZ, 'z'),
+    (Key::Digit0, '0'),
+    (Key::Digit1, '1'),
+    (Key::Digit2, '2'),
+    (Key::Digit3, '3'),
+    (Key::Digit4, '4'),
+    (Key::Digit5, '5'),
+    (Key::Digit6, '6'),
+    (Key::Digit7, '7'),
+    (Key::Digit8, '8'),
+    (Key::Digit9, '9'),
+    (Key::Minus, '-'),
+    (Key::Equal, '='),
+    (Key::BracketLeft, '['),
+    (Key::BracketRight, ']'),
+    (Key::Backslash, '\\'),
+    (Key::Semicolon, ';'),
+    (Key::Quote, '\''),
+    (Key::Backquote, '`'),
+    (Key::Comma, ','),
+    (Key::Period, '.'),
+    (Key::Slash, '/'),
+    (Key::Space, ' '),
+];
+
+/// 0 for a key that types nothing there.
 fn us_layout_codepoint(key: Key) -> u32 {
-    match key {
-        Key::KeyA => 'a' as u32,
-        Key::KeyB => 'b' as u32,
-        Key::KeyC => 'c' as u32,
-        Key::KeyD => 'd' as u32,
-        Key::KeyE => 'e' as u32,
-        Key::KeyF => 'f' as u32,
-        Key::KeyG => 'g' as u32,
-        Key::KeyH => 'h' as u32,
-        Key::KeyI => 'i' as u32,
-        Key::KeyJ => 'j' as u32,
-        Key::KeyK => 'k' as u32,
-        Key::KeyL => 'l' as u32,
-        Key::KeyM => 'm' as u32,
-        Key::KeyN => 'n' as u32,
-        Key::KeyO => 'o' as u32,
-        Key::KeyP => 'p' as u32,
-        Key::KeyQ => 'q' as u32,
-        Key::KeyR => 'r' as u32,
-        Key::KeyS => 's' as u32,
-        Key::KeyT => 't' as u32,
-        Key::KeyU => 'u' as u32,
-        Key::KeyV => 'v' as u32,
-        Key::KeyW => 'w' as u32,
-        Key::KeyX => 'x' as u32,
-        Key::KeyY => 'y' as u32,
-        Key::KeyZ => 'z' as u32,
-        Key::Digit0 => '0' as u32,
-        Key::Digit1 => '1' as u32,
-        Key::Digit2 => '2' as u32,
-        Key::Digit3 => '3' as u32,
-        Key::Digit4 => '4' as u32,
-        Key::Digit5 => '5' as u32,
-        Key::Digit6 => '6' as u32,
-        Key::Digit7 => '7' as u32,
-        Key::Digit8 => '8' as u32,
-        Key::Digit9 => '9' as u32,
-        Key::Minus => '-' as u32,
-        Key::Equal => '=' as u32,
-        Key::BracketLeft => '[' as u32,
-        Key::BracketRight => ']' as u32,
-        Key::Backslash => '\\' as u32,
-        Key::Semicolon => ';' as u32,
-        Key::Quote => '\'' as u32,
-        Key::Backquote => '`' as u32,
-        Key::Comma => ',' as u32,
-        Key::Period => '.' as u32,
-        Key::Slash => '/' as u32,
-        Key::Space => ' ' as u32,
-        _ => 0,
-    }
+    let typed = US_LAYOUT.iter().find(|(k, _)| *k == key);
+    typed.map_or(0, |(_, ch)| *ch as u32)
 }
 
 #[cfg(test)]
@@ -183,6 +202,27 @@ mod tests {
 
     fn unshifted(key: Key, layout_char: Option<char>) -> u32 {
         KeyInput::new(key, layout_char, None).unshifted_codepoint
+    }
+
+    #[test]
+    fn shortcuts_name_a_key_by_its_label() {
+        let named = |key, label| KeyInput::new(key, Some(label), None).named_key();
+        // AZERTY: the letters move, the digits are typed with Shift.
+        assert_eq!(named(Key::KeyQ, 'a'), Key::KeyA);
+        assert_eq!(named(Key::Semicolon, 'm'), Key::KeyM);
+        assert_eq!(named(Key::Digit1, '&'), Key::Digit1);
+        assert_eq!(named(Key::Digit6, '-'), Key::Digit6);
+        // Dvorak and German.
+        assert_eq!(named(Key::KeyI, 'c'), Key::KeyC);
+        assert_eq!(named(Key::Slash, '-'), Key::Minus);
+        assert_eq!(named(Key::Minus, 'ß'), Key::Minus);
+        // Cyrillic, and keys that are not letters at all.
+        assert_eq!(named(Key::KeyC, 'с'), Key::KeyC);
+        assert_eq!(named(Key::Numpad1, '1'), Key::Numpad1);
+        assert_eq!(
+            KeyInput::new(Key::Enter, None, None).named_key(),
+            Key::Enter
+        );
     }
 
     #[test]

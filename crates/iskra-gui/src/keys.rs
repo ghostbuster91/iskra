@@ -327,7 +327,7 @@ impl KeyDispatcher {
 
     /// Returns `true` when a key press should dismiss the modal help / diagnostic overlay.
     pub fn should_dismiss_overlay(&self, event: &KeyInput, mods: &InputMods) -> bool {
-        let key = event.key;
+        let key = event.named_key();
         if is_modifier_key(key) {
             return false;
         }
@@ -384,6 +384,7 @@ impl KeyDispatcher {
         action: WireKeyAction,
     ) -> KeyDisposition {
         let key = event.key;
+        let named = event.named_key();
 
         if action == WireKeyAction::Release {
             if self.swallow_releases.remove(&key) {
@@ -411,7 +412,7 @@ impl KeyDispatcher {
             }
 
             // Leader pressed twice sends the literal prefix key to the PTY (`tmux send-prefix`).
-            if self.is_leader_trigger(key, mods) {
+            if self.is_leader_trigger(named, mods) {
                 self.leader_active = false;
                 return KeyDisposition::Forward;
             }
@@ -422,7 +423,7 @@ impl KeyDispatcher {
             // User-configured post-leader overrides take precedence.
             if let Some(cfg_act) = match_custom_leader(
                 &self.config.leader_bindings,
-                key,
+                named,
                 event.utf8.as_deref(),
                 mods,
             ) {
@@ -436,7 +437,7 @@ impl KeyDispatcher {
                 return KeyDisposition::Consumed { redraw: true };
             }
 
-            if let Some(local) = match_leader_action(key, event.utf8.as_deref(), mods) {
+            if let Some(local) = match_leader_action(named, event.utf8.as_deref(), mods) {
                 return KeyDisposition::Action(local);
             }
 
@@ -445,14 +446,14 @@ impl KeyDispatcher {
         }
 
         // Enter leader mode on prefix press.
-        if action == WireKeyAction::Press && self.is_leader_trigger(key, mods) {
+        if action == WireKeyAction::Press && self.is_leader_trigger(named, mods) {
             self.leader_active = true;
             self.swallow_releases.insert(key);
             return KeyDisposition::Consumed { redraw: true };
         }
 
         // User-configured direct overrides (including `"none"` to unbind defaults).
-        if let Some(cfg_act) = match_custom_direct(&self.config.direct, key, mods) {
+        if let Some(cfg_act) = match_custom_direct(&self.config.direct, named, mods) {
             return match config_action_to_local(cfg_act) {
                 Some(local) => {
                     self.swallow_releases.insert(key);
@@ -463,7 +464,7 @@ impl KeyDispatcher {
         }
 
         // Built-in direct bindings (tab jump `Alt+1..0`, clipboard, font zoom, reload, overlay).
-        if let Some(local) = check_direct_action(key, mods) {
+        if let Some(local) = check_direct_action(named, mods) {
             self.swallow_releases.insert(key);
             return KeyDisposition::Action(local);
         }
@@ -1069,6 +1070,36 @@ mod tests {
             shift: true,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn shortcuts_follow_the_labels_of_the_layout() {
+        let labelled = |key, label| KeyInput::new(key, Some(label), None);
+        let press = WireKeyAction::Press;
+        let copy = KeyDisposition::Action(LocalAction::CopySelection);
+        let ctrl_shift = InputMods {
+            shift: true,
+            ..ctrl()
+        };
+        let mut disp = KeyDispatcher::new();
+        // Dvorak: C is where a US keyboard has I, and J is where it has C.
+        let c = disp.process(&labelled(Key::KeyI, 'c'), &ctrl_shift, press);
+        assert_eq!(c, copy);
+        let j = disp.process(&labelled(Key::KeyC, 'j'), &ctrl_shift, press);
+        assert_eq!(j, KeyDisposition::Forward);
+        // The release belongs to the key that was pressed.
+        let released = disp.process(&labelled(Key::KeyI, 'c'), &ctrl(), WireKeyAction::Release);
+        assert_eq!(released, KeyDisposition::Consumed { redraw: false });
+        // Alt+1 on AZERTY, where the key types `&`.
+        let alt = InputMods {
+            alt: true,
+            ..Default::default()
+        };
+        let one = disp.process(&labelled(Key::Digit1, '&'), &alt, press);
+        assert!(matches!(
+            one,
+            KeyDisposition::Action(LocalAction::SelectTab { index: 1, .. })
+        ));
     }
 
     #[test]
