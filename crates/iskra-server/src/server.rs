@@ -6777,12 +6777,13 @@ impl ServerState {
                                     self.recorder.as_ref().is_some_and(|r| r.keeps(text))
                                 });
                         }
-                        let msg = ServerMsg::CommandFinished {
+                        let mut finished = |notify: bool| ServerMsg::CommandFinished {
                             pane: pane_id,
                             tab: tab_id,
                             exit_code,
                             duration_ms,
-                            command,
+                            command: command.take_if(|_| notify),
+                            notify,
                         };
                         let attached: Vec<ClientId> = self
                             .clients
@@ -6792,13 +6793,14 @@ impl ServerState {
                             })
                             .collect();
                         if !attached.is_empty() {
+                            let tells = self.most_recent_client(Some(session_id));
                             for cid in attached {
-                                self.send_to_client(cid, &msg);
+                                self.send_to_client(cid, &finished(tells == Some(cid)));
                             }
                         } else if !self.sessions.get(&session_id).is_some_and(|s| s.hidden)
                             && let Some(cid) = self.most_recent_client(None)
                         {
-                            self.send_to_client(cid, &msg);
+                            self.send_to_client(cid, &finished(true));
                         }
                     }
                 }

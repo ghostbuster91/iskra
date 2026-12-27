@@ -32,7 +32,7 @@ use serde::{Deserialize, Serialize};
 
 /// Wire protocol version. Bump on any change to the encoding of `ClientMsg`/`ServerMsg` (outside
 /// the frozen prefix described on [`ClientMsg`]); the socket filename embeds it.
-pub const PROTOCOL_VERSION: u32 = 75;
+pub const PROTOCOL_VERSION: u32 = 76;
 
 /// Reason a program is in the `Waiting`/`blocked` state (OSC 7501 `kind=` parameter).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -2869,16 +2869,20 @@ pub enum ServerMsg {
         gone: bool,
     },
     /// A shell command in `pane` finished (`OSC 133;D`) after running for `duration_ms`, sent
-    /// to the clients a [`ServerMsg::DesktopNotification`] goes to. Only for commands whose
-    /// start the shell marked (`OSC 133;C`).
+    /// to the clients attached to its session, or to the window used last when there are none.
+    /// Only for commands whose start the shell marked (`OSC 133;C`).
     CommandFinished {
         pane: PaneId,
         tab: Option<TabId>,
         exit_code: Option<i32>,
         duration_ms: u64,
         /// What was typed, if the history records it (ADR-0038). Also missing when the command
-        /// was so quick that the shell's report of it was not here before its end.
+        /// was so quick that the shell's report of it was not here before its end, and without
+        /// `notify`.
         command: Option<String>,
+        /// Tell the user. The others only mark the tab: of several windows, the one used last
+        /// does the talking.
+        notify: bool,
     },
     /// A `ClientMsg::RequestHost` for this window to carry out and answer with
     /// `ClientMsg::HostRequestDone`.

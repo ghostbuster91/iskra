@@ -5789,6 +5789,45 @@ fn a_long_command_that_finishes_out_of_view_is_reported() {
 }
 
 #[test]
+fn only_the_window_used_last_announces_a_finished_command() {
+    const SLOW: &str = "printf '\\033]133;C\\007'; sleep 1.2; printf '\\033]133;D;0\\007'";
+    let mut used = Harness::start("only_the_window_used_last_announces_a_finished_command");
+    let mut other = used.attach_another("only_the_window_used_last_announces__other_window");
+    for h in [&mut used, &mut other] {
+        h.edit_config("[notifications]\ncommand_finished_after = \"1s\"\n");
+    }
+    let quiet = |h: &Harness| {
+        let told = |e: &PlatformEffect| matches!(e, PlatformEffect::Notify(_));
+        let toast = h.core().toast.as_ref();
+        !toast.is_some_and(|t| t.title.starts_with("Command")) && !h.effects().iter().any(told)
+    };
+    other.set_focus(false);
+    used.set_focus(true);
+
+    // Watched in the window in use: neither says a word.
+    used.wait_prompt();
+    used.type_text(&format!("{SLOW}; echo watched\n"));
+    used.wait_line("watched");
+    other.wait_line("watched");
+    assert!(quiet(&used) && quiet(&other));
+
+    // In a tab neither shows: both mark it, the one in use tells.
+    used.wait_prompt();
+    let ran_in = used.core().layout.as_ref().expect("layout").active_tab;
+    used.type_text(&format!("{SLOW}\n"));
+    used.key("ctrl+b");
+    used.key("c");
+    for h in [&mut used, &mut other] {
+        h.wait_until("the mark on the tab", |core, _| {
+            core.attention_tabs.contains(&ran_in).then_some(())
+        });
+    }
+    let toast = used.core().toast.as_ref().map(|t| t.title.as_str());
+    assert_eq!(toast, Some("Command finished"));
+    assert!(quiet(&other));
+}
+
+#[test]
 fn zsh_reports_its_commands_with_no_setup() {
     // A plain zsh: nothing in its startup files knows about iskra.
     let home = TestHome::with(&[(".zshrc", "PS1='$ '\n")]);

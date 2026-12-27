@@ -3432,7 +3432,9 @@ impl AppCore {
     /// A shell command finished in `pane` of `from`. One that ran at least `[notifications]
     /// command_finished_after` is reported unless the user is looking at it: with a toast, a mark
     /// on its tab when that is another tab of the shown session, and a desktop notification while
-    /// the window is unfocused.
+    /// the window is unfocused. Without `notify` another window does the telling, and this one only
+    /// marks the tab.
+    #[expect(clippy::too_many_arguments, reason = "the fields of one message")]
     fn on_command_finished(
         &mut self,
         from: ServerId,
@@ -3441,6 +3443,7 @@ impl AppCore {
         exit_code: Option<i32>,
         ran: Duration,
         command: Option<&str>,
+        notify: bool,
     ) {
         let Some(min) = self.config.notifications.command_finished_after else {
             return;
@@ -3462,6 +3465,10 @@ impl AppCore {
                 .is_some_and(|l| tab != l.active_tab && l.tabs.iter().any(|t| t.id == tab))
         {
             self.attention_tabs.insert(tab);
+            self.request_redraw();
+        }
+        if !notify {
+            return;
         }
         let title = match exit_code {
             Some(code) if code != 0 => format!("Command failed (exit {code})"),
@@ -3880,6 +3887,7 @@ impl AppCore {
                 exit_code,
                 duration_ms,
                 command,
+                notify,
             } => self.on_command_finished(
                 from,
                 pane,
@@ -3887,6 +3895,7 @@ impl AppCore {
                 exit_code,
                 Duration::from_millis(duration_ms),
                 command.as_deref(),
+                notify,
             ),
             ServerMsg::HyperlinkUri {
                 pane,
