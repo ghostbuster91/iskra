@@ -44,7 +44,7 @@ use iskra_proto::{
     ClientMsg, Direction, PROTOCOL_VERSION, PaneId, ServerMsg, SessionOverview, SplitAxis, TabId,
     WireAgentState, WireAgentStatus, WireBlockSource, WireBlockedKind, WireEvent, WireEventKind,
     WireHostOp, WirePickOption, WireSessionCwd, WireTheme, WireTurnMeta, WireUiPromptKind,
-    WireUiPromptResult, default_socket_path,
+    WireUiPromptResult, default_socket_path, own_socket_path,
 };
 
 use args::Args;
@@ -2986,7 +2986,7 @@ fn main() {
                 fail("usage: iskra config <path|init [--lua] [--force]|validate [path]|themes>");
             }
         },
-        Some("daemons") => daemons::run(&args[1..], &socket),
+        Some("daemons") => daemons::run(&args[1..], &own_socket_path()),
         Some("kill-session") => {
             let [target] = Args::new(&args).words();
             let target = target

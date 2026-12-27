@@ -10730,3 +10730,25 @@ fn a_message_or_question_may_start_with_a_dash() {
     let (code, out) = run(&["mail", "send", "human", "one", "two"]);
     assert!(code == Some(1) && out.contains("Usage"), "{out}");
 }
+
+#[test]
+fn iskra_daemons_in_a_pane_of_an_older_daemon_lists_its_sessions() {
+    let server = TestServer::start();
+    let (code, out) = run_cli(&server, None, &["new-session", "left-behind"]);
+    assert_eq!(code, Some(0), "{out}");
+    // Where a daemon of the version before listens, which answers `Inventory` alike.
+    let home = TestHome::with(&[("runtime/iskra/x", "")]);
+    let runtime = home.path().join("runtime");
+    let older = iskra_proto::PROTOCOL_VERSION - 1;
+    let socket = runtime.join(format!("iskra/server-v{older}.sock"));
+    std::fs::hard_link(server.socket(), &socket).expect("link the socket");
+    let out = std::process::Command::new(workspace_cli())
+        .arg("daemons")
+        .env("XDG_RUNTIME_DIR", &runtime)
+        .env("ISKRA_SOCKET", &socket)
+        .output()
+        .expect("run the iskra CLI");
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(text.contains("left-behind"), "{out:?}");
+    assert!(!text.contains("current"), "{out:?}");
+}
