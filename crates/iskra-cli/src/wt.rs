@@ -1982,10 +1982,17 @@ fn cmd_wt_finish(socket: &Path, cwd: &Path, args: &[String]) -> Result<(), Strin
                 refuse_if_waiting: true,
                 bracketed: false,
                 require_bracketed: false,
-                require_agent: false,
+                require_agent: true,
             },
         )? {
             ServerMsg::Ok => {}
+            ServerMsg::SendRefused { reason, .. } if reason == "no_agent" => {
+                return Err(format!(
+                    "no agent runs in pane %{} any more ({step} not sent); run `iskra wt merge {}` instead",
+                    agent.id.0,
+                    wt.handle()
+                ));
+            }
             ServerMsg::SendRefused { .. } => {
                 return Err(format!(
                     "pane %{} is waiting for input; answer it first ({step} not sent)",

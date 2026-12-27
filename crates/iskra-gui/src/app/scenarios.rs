@@ -9537,6 +9537,54 @@ fn a_worktree_is_found_by_its_name_before_another_ones_branch() {
 }
 
 #[test]
+fn wt_finish_types_nothing_into_the_shell_an_agent_left() {
+    let repo = WtRepo::new("");
+    repo.ok("repo", &["add", "feat", "--headless"]);
+    let feat = repo.at(&repo.wt("feat")).display().to_string();
+    let run = |args: &[&str]| {
+        let (code, out) = run_cli(&repo.server, None, args);
+        assert_eq!(code, Some(0), "{args:?}: {out}");
+        out
+    };
+    run(&["new-session", "work", "--cwd", &feat]);
+    let pane = || {
+        let mut ctl = repo.server.connect();
+        write_frame_blocking(&mut ctl, &ClientMsg::GetOverview).expect("ask");
+        let ServerMsg::OverviewUpdate(sessions) = Harness::cli_reply(&mut ctl) else {
+            panic!("expected OverviewUpdate");
+        };
+        let work = sessions.into_iter().find(|s| s.name == "work");
+        work.expect("the session").tabs[0].panes[0].id.0.to_string()
+    };
+    let pane = pane();
+    let id = "0b0e8e5c-0000-4000-8000-000000000000";
+    run(&[
+        "set-agent-session",
+        "--pane",
+        &pane,
+        "--app",
+        "claude-code",
+        "--id",
+        id,
+        "--cwd",
+        &feat,
+    ]);
+    let (ok, out) = repo.run("repo", &["finish", "feat"]);
+    assert!(!ok && out.contains("no agent runs in pane"), "{out}");
+
+    // With a program that reads the keys there, it gets them.
+    run(&["send", &pane, "cat", "--enter"]);
+    iskra_server::testing::wait_until("the command to arrive", || {
+        repo.run("repo", &["finish", "feat"]).0.then_some(())
+    });
+    iskra_server::testing::wait_until("the command on the screen", || {
+        run(&["capture", &pane])
+            .contains("/iskra:merge")
+            .then_some(())
+    });
+}
+
+#[test]
 fn removing_a_worktree_closes_its_tab_and_no_other() {
     let repo = WtRepo::new("");
     repo.ok("repo", &["add", "feat", "--headless"]);
