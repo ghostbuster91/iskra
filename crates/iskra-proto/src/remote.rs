@@ -67,6 +67,9 @@ impl RemoteTarget {
             self.control.display().to_string(),
             "-o".to_string(),
             "ControlMaster=no".to_string(),
+            // ssh refuses a command next to one from the user's config.
+            "-o".to_string(),
+            "RemoteCommand=none".to_string(),
             "-T".to_string(),
             "--".to_string(),
             self.host.clone(),
@@ -234,6 +237,8 @@ mod tests {
                 "/run/user/1/iskra/remote/box.ctl",
                 "-o",
                 "ControlMaster=no",
+                "-o",
+                "RemoteCommand=none",
                 "-T",
                 "--",
                 "box",
