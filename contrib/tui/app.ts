@@ -409,8 +409,8 @@ function startPaneBridge(
       stateTimer = null;
     }
     try {
+      // The bridge passes on what it was sent and ends by itself.
       child.stdin?.end();
-      child.kill();
     } catch {
       // Ignore cleanup errors.
     }

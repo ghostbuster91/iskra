@@ -491,6 +491,24 @@
               test -f ${tui}/share/iskra/tui-plugin/.claude-plugin/plugin.json
               test -f ${tui}/share/iskra/tui-plugin/skills/tui/SKILL.md
 
+              # With a bridge to the pane that is slow to pass on the answer to `exit`.
+              mkfifo keys
+              exec 9<>keys
+              cat > slow <<'EOF'
+              #!${pkgs.runtimeShell}
+              echo '{"type":"call","id":7,"method":"exit","params":{"result":"done"}}'
+              while read -r line; do
+                case "$line" in *'"id":7'*) sleep 0.3; echo "$line" ;; esac
+              done > passed-on
+              EOF
+              chmod +x slow
+              ISKRA_PANE=1 ISKRA_BIN=./slow ${tui.nodejs}/bin/node \
+                ${tui}/share/iskra/tui-plugin/app.ts show ${./contrib/tui/examples/approve.json} \
+                closed.json <&9 > /dev/null
+              grep -q '"result":"done"' closed.json
+              sleep 1
+              grep -q '"closing":true' passed-on
+
               # The progress template draws with no data, and `preview --feed` draws the state a
               # feed leaves. The skill's short reference names every component the helper has.
               examples=${tui}/share/iskra/tui-plugin/examples
