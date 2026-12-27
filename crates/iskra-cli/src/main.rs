@@ -1964,7 +1964,7 @@ fn main() {
                     }
                     Ok(Some(ServerMsg::Error { message })) => fail(message),
                     Ok(Some(_)) => {}
-                    Ok(None) => break,
+                    Ok(None) => fail("server closed connection"),
                     Err(e)
                         if matches!(
                             e.kind(),

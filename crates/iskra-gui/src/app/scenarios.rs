@@ -10641,3 +10641,33 @@ fn a_config_file_that_does_not_exist_is_not_valid() {
     assert_eq!(code, Some(0), "{out}");
     assert!(out.contains("the defaults are used"), "{out}");
 }
+
+/// A socket in a directory of its own where `serve` answers the first program that connects.
+fn stand_in_daemon(
+    tag: &str,
+    serve: impl FnOnce(std::os::unix::net::UnixStream) + Send + 'static,
+) -> (TestHome, String) {
+    let home = TestHome::with(&[(tag, "")]);
+    let socket = home.path().join("iskra.sock");
+    let listener = std::os::unix::net::UnixListener::bind(&socket).expect("listen");
+    std::thread::spawn(move || serve(listener.accept().expect("a program").0));
+    (home, socket.display().to_string())
+}
+
+#[test]
+fn iskra_events_fails_when_the_daemon_goes_away() {
+    let (_home, socket) = stand_in_daemon("events", |mut conn| {
+        let _: Option<ClientMsg> = read_frame_blocking(&mut conn).expect("Hello");
+        let protocol_version = iskra_proto::PROTOCOL_VERSION;
+        write_frame_blocking(&mut conn, &ServerMsg::Welcome { protocol_version }).expect("greet");
+        let _: Option<ClientMsg> = read_frame_blocking(&mut conn).expect("SubscribeEvents");
+        write_frame_blocking(&mut conn, &ServerMsg::Ok).expect("agree");
+    });
+    let out = std::process::Command::new(workspace_cli())
+        .args(["events", "--count", "1"])
+        .env("ISKRA_SOCKET", socket)
+        .output()
+        .expect("run the iskra CLI");
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    assert!(String::from_utf8_lossy(&out.stderr).contains("server closed connection"));
+}
