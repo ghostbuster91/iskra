@@ -4058,6 +4058,9 @@ impl ServerState {
                 let Some(pid) = target_pane else {
                     return error("no pane to close".to_string());
                 };
+                if !self.panes.contains_key(&pid) {
+                    return error(format!("pane {} not found", pid.0));
+                }
                 if if_idle {
                     let running = self.running_programs(&[pid]);
                     if !running.is_empty() {

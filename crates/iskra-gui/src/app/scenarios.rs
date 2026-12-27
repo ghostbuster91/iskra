@@ -10608,3 +10608,12 @@ fn a_program_in_a_popup_splits_the_tab_under_it() {
         assert!(out.contains("pane 9999 not found"), "{args:?}: {out}");
     }
 }
+
+#[test]
+fn closing_a_pane_that_does_not_exist_is_an_error() {
+    let server = TestServer::start();
+    assert_eq!(run_cli(&server, None, &["new-session", "work"]).0, Some(0));
+    let (code, out) = run_cli(&server, Some("work"), &["close-pane", "9999"]);
+    assert_eq!(code, Some(1), "{out}");
+    assert!(out.contains("pane 9999 not found"), "{out}");
+}
