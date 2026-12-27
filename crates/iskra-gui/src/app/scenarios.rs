@@ -11099,3 +11099,41 @@ fn a_shown_host_that_comes_back_with_another_version_says_so() {
         (core.shown_notice.as_deref()? == "box: box runs iskra protocol v1").then_some(())
     });
 }
+
+#[test]
+fn an_attention_jump_leaves_the_tab_under_a_popup_alone() {
+    let mut h = Harness::start("an_attention_jump_leaves_the_tab_under_a_popup_alone");
+    let agent_tab = become_agent(&mut h, "blocked");
+    let agent = h.core().focused_pane.expect("attached");
+    h.key("ctrl+b");
+    h.key("c");
+    let tab = h.wait_until("a second tab", |core, _| {
+        core.layout
+            .as_ref()
+            .map(|l| l.active_tab)
+            .filter(|t| *t != agent_tab)
+    });
+    h.key("ctrl+b");
+    h.key("f");
+    h.wait_until("the popup", |core, _| {
+        core.has_floating_popup().then_some(())
+    });
+    h.key("ctrl+b");
+    h.key("a");
+    h.wait_until("the toast about the popup", |core, _| {
+        (core.toast.as_ref()?.body == "Close the popup first").then_some(())
+    });
+    assert_eq!(h.core().layout.as_ref().expect("a layout").active_tab, tab);
+
+    let popup = h.core().focused_pane;
+    h.key("ctrl+b");
+    h.key("f");
+    h.wait_until("the popup closed", |core, _| {
+        (core.focused_pane != popup && !core.has_floating_popup()).then_some(())
+    });
+    h.key("ctrl+b");
+    h.key("a");
+    h.wait_until("the jump to the agent", |core, _| {
+        (core.focused_pane == Some(agent)).then_some(())
+    });
+}

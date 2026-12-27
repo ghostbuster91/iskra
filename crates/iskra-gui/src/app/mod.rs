@@ -2321,6 +2321,15 @@ impl AppCore {
     /// Show `pane` (in `session` of `server`) in this window, switching session, or server,
     /// when needed.
     pub fn focus_pane_on(&mut self, server: ServerId, session: &str, pane: PaneId) {
+        let is_popup = |l: &LayoutSnapshot| l.panes.iter().any(|p| p.floating && p.pane == pane);
+        if self.popup_covers(server, session) && !self.layout.as_ref().is_some_and(is_popup) {
+            self.show_toast(
+                "Go to pane",
+                "Close the popup first",
+                Duration::from_secs(2),
+            );
+            return;
+        }
         self.mouse_drag = None;
         self.copy_mode = None;
         if self.sidebar.captures_keys() {
