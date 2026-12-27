@@ -7306,9 +7306,11 @@ impl ServerState {
                 let replace = match best.as_ref() {
                     None => true,
                     Some(cur) => {
-                        st.state.priority() > cur.state.priority()
-                            || (st.state.priority() == cur.state.priority()
-                                && st.updated_at_ms > cur.updated_at_ms)
+                        // The report of a stalled agent is always the older one.
+                        let rank = |s: &WireAgentStatus| {
+                            (s.state.priority(), s.is_stalled(), s.updated_at_ms)
+                        };
+                        rank(&st) > rank(cur)
                     }
                 };
                 if replace {

@@ -10906,3 +10906,34 @@ fn a_program_cannot_sign_its_mail_as_the_human() {
     let (code, out) = send("nightly-ci");
     assert_eq!(code, Some(0), "{out}");
 }
+
+#[test]
+fn a_tab_shows_its_stalled_agent_before_the_one_that_works() {
+    let server = TestServer::start_with_config("[agents]\nstall_after = \"1s\"\n");
+    let run = |args: &[&str]| {
+        let (code, out) = run_cli(&server, Some("work"), args);
+        assert_eq!(code, Some(0), "{args:?}: {out}");
+    };
+    run(&["new-session", "work"]);
+    run(&["split"]);
+    let panes = panes_of(&server, "work").0[0].clone();
+    let works = |pane: PaneId| {
+        let pane = pane.0.to_string();
+        run(&["set-status", "working", "--app", "codex", "--pane", &pane]);
+    };
+    let tab_stalled = || {
+        let mut ctl = server.connect();
+        write_frame_blocking(&mut ctl, &ClientMsg::GetOverview).expect("ask");
+        let ServerMsg::OverviewUpdate(sessions) = Harness::cli_reply(&mut ctl) else {
+            panic!("expected OverviewUpdate");
+        };
+        sessions[0].tabs[0]
+            .agent
+            .as_ref()
+            .is_some_and(|a| a.is_stalled())
+    };
+    works(panes[0]);
+    iskra_server::testing::wait_until("the agent to stall", || tab_stalled().then_some(()));
+    works(panes[1]);
+    assert!(tab_stalled());
+}
