@@ -62,7 +62,8 @@ local function normalize_path(path)
   end
   local full = vim.fn.fnamemodify(path, ":p")
   if vim.fs and vim.fs.normalize then
-    return vim.fs.normalize(full)
+    -- A `$name` in a file name is part of it.
+    return vim.fs.normalize(full, { expand_env = false })
   end
   return full
 end

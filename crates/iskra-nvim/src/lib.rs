@@ -84,11 +84,11 @@ end
 ///    (default 1500 ms). Uses `nvim_win_call` so sidebars/popups are not disturbed.
 const REVEAL_LUA: &str = r#"
 local path, start_line, end_line, flash, force = ...
-local abs = (vim.fs and vim.fs.normalize) and vim.fs.normalize(path) or vim.fn.fnamemodify(path, ":p")
+local abs = (vim.fs and vim.fs.normalize) and vim.fs.normalize(path, { expand_env = false }) or vim.fn.fnamemodify(path, ":p")
 local norm = function(p)
   if p == "" then return "" end
   local full = vim.fn.fnamemodify(p, ":p")
-  return (vim.fs and vim.fs.normalize) and vim.fs.normalize(full) or full
+  return (vim.fs and vim.fs.normalize) and vim.fs.normalize(full, { expand_env = false }) or full
 end
 
 local bufnr = -1
@@ -892,6 +892,12 @@ mod tests {
 
         open_file(&sock, &pids, &at("one.txt"), 2, 1).unwrap();
         assert_eq!(ask("expand('%:t') . line('.') . winnr('$')"), "one.txt22");
+        // A `$name` in a file name is part of it.
+        std::fs::write(dir.join("$HOME.txt"), "a\nb\nc\n").unwrap();
+        open_file(&sock, &pids, &at("$HOME.txt"), 1, 1).unwrap();
+        open_file(&sock, &pids, &at("one.txt"), 1, 1).unwrap();
+        reveal_file(&sock, &pids, &at("$HOME.txt"), 3, 3, false, true).unwrap();
+        assert_eq!(ask("expand('%:t') . line('.')"), "$HOME.txt3");
         // It is open, whatever a plugin did about it.
         open_file(&sock, &pids, &at("two.txt"), 3, 1).unwrap();
         assert_eq!(ask("expand('%:t') . line('.')"), "two.txt3");

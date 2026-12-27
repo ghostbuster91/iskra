@@ -9623,6 +9623,7 @@ fn neovim_follow_shim_exposes_structured_state_and_rpc_capabilities() {
     .expect("write init lua");
 
     let mut nvim_cmd = clean_nvim(&h);
+    nvim_cmd.insert(1, "name=nix-shell-env".to_string());
     nvim_cmd.extend([
         "-S".to_string(),
         init_lua.to_string_lossy().into_owned(),
@@ -9751,6 +9752,23 @@ fn neovim_follow_shim_exposes_structured_state_and_rpc_capabilities() {
                 .then_some(())
         },
     );
+
+    // A `$name` in a file name stays, although there is a variable of that name.
+    std::fs::write(dir.join("$name.txt"), "dollar\n").expect("write $name.txt");
+    let params = format!(
+        r#"{{"path":{:?}}}"#,
+        dir.join("$name.txt").to_string_lossy()
+    );
+    let (code, out) = run_cli(
+        &server,
+        None,
+        &["pane", "call", &nvim_pane_str, "open", &params],
+    );
+    assert_eq!(code, Some(0), "{out}");
+    h.wait_until("neovim on $name.txt", |_, _| {
+        let (_, out) = run_cli(&server, None, &["pane", "state", &nvim_pane_str, "--json"]);
+        out.contains("/$name.txt").then_some(())
+    });
 
     // Cleanly close Neovim so its `iskra pane serve` job shuts down.
     let (code, out) = run_cli(&server, None, &["close-pane", &nvim_pane_str]);
