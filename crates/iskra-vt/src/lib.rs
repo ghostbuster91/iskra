@@ -3414,7 +3414,8 @@ impl Terminal {
     }
 
     /// Returns the working directory reported via OSC 7 / OSC 9 / OSC 1337, if set.
-    /// Strips a leading `file://<host>` URI prefix and percent-decodes it when present.
+    /// Strips a leading `file://<host>` URI prefix and percent-decodes it when present. `None`
+    /// when `<host>` is another machine.
     pub fn pwd(&self) -> Option<String> {
         parse_terminal_pwd(self.raw)
     }
@@ -4184,12 +4185,36 @@ fn parse_terminal_pwd(terminal: ffi::GhosttyTerminal) -> Option<String> {
     let bytes = unsafe { std::slice::from_raw_parts(raw.ptr, raw.len) };
     let s = String::from_utf8_lossy(bytes);
     let path = if let Some(rest) = s.strip_prefix("file://") {
-        let idx = rest.find('/')?;
-        percent_decode(&rest[idx..])
+        let (host, path) = rest.split_at(rest.find('/')?);
+        if !is_this_host(host) {
+            return None;
+        }
+        percent_decode(path)
     } else {
         s.into_owned()
     };
     if path.is_empty() { None } else { Some(path) }
+}
+
+/// Whether the host of a `file://` URI is this machine. A shell reached through ssh names its own,
+/// and its directories say nothing about the ones here.
+fn is_this_host(host: &str) -> bool {
+    host.is_empty()
+        || host.eq_ignore_ascii_case("localhost")
+        || host_name().is_none_or(|this| same_host(host, &this))
+}
+
+/// The name of this machine, read anew: it can change while the daemon runs.
+pub fn host_name() -> Option<String> {
+    let name = std::fs::read_to_string("/proc/sys/kernel/hostname").ok()?;
+    Some(name.trim().to_string()).filter(|name| !name.is_empty())
+}
+
+/// Some programs give the name with its domain and some without, so one that has none matches any.
+fn same_host(a: &str, b: &str) -> bool {
+    let first = |name: &str| name.split('.').next().unwrap_or_default().to_string();
+    a.eq_ignore_ascii_case(b)
+        || ((!a.contains('.') || !b.contains('.')) && first(a).eq_ignore_ascii_case(&first(b)))
 }
 
 fn percent_decode(input: &str) -> String {
@@ -4556,8 +4581,17 @@ mod tests {
         assert_eq!(release, b"\x1b[<0;3;4m");
 
         // OSC 7 pwd reporting with percent-encoded space.
-        term.vt_write(b"\x1b]7;file://host/home/u/my%20dir\x07");
+        term.vt_write(b"\x1b]7;file://localhost/home/u/my%20dir\x07");
         assert_eq!(term.pwd().as_deref(), Some("/home/u/my dir"));
+        let this = host_name().expect("a host name");
+        term.vt_write(format!("\x1b]7;file://{this}/srv\x07").as_bytes());
+        assert_eq!(term.pwd().as_deref(), Some("/srv"));
+        term.vt_write(b"\x1b]7;file://another-machine.example/srv/app\x07");
+        assert_eq!(term.pwd(), None, "a directory of another machine");
+
+        assert!(same_host("Box", "box.example.org"));
+        assert!(!same_host("box.example.com", "box.example.org"));
+        assert!(!same_host("box", "box2"));
     }
 
     #[test]
@@ -4575,7 +4609,7 @@ mod tests {
         // BEL.
         term.vt_write(b"\x07");
         // OSC 7 pwd change.
-        term.vt_write(b"\x1b]7;file://host/tmp/demo\x07");
+        term.vt_write(b"\x1b]7;file://localhost/tmp/demo\x07");
 
         let events = term.take_events();
         assert!(events.contains(&TerminalEvent::ClipboardWrite {

@@ -13577,6 +13577,39 @@ mod tests {
     }
 
     #[test]
+    fn a_directory_on_another_machine_is_not_used_for_new_panes() {
+        let srv = TestServer::start();
+        let mut ctl = srv.connect();
+        // As a shell reached through ssh reports it.
+        let script = "cd /usr; printf '\\033]7;file://localhost/usr\\007'; \
+            printf '\\033]7;file://build-box.example/etc\\007READY'; read _";
+        let watcher = watched_script(&srv, &mut ctl, script);
+        let split = ClientMsg::SplitPane {
+            session: None,
+            pane: Some(watcher.pane),
+            axis: SplitAxis::Horizontal,
+            ratio: 0.5,
+            cwd: None,
+            command: Some(vec![
+                "/bin/sh".to_string(),
+                "-c".to_string(),
+                "echo in $(pwd); read _".to_string(),
+            ]),
+            focus: true,
+        };
+        let ServerMsg::PaneCreated { pane, .. } = rpc(&mut ctl, &split) else {
+            panic!("expected PaneCreated");
+        };
+        let mut split = PaneMirror::new(srv.connect(), pane);
+        split.send(&ClientMsg::WatchPane {
+            pane,
+            enabled: true,
+        });
+        split.pump_until("its directory", |w| w.shows("in /"));
+        assert!(split.shows("in /usr"), "{:?}", split.rows);
+    }
+
+    #[test]
     fn a_held_view_is_sent_the_rows_that_changed_before_they_became_history() {
         let srv = TestServer::start();
         let mut ctl = srv.connect();

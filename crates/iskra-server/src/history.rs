@@ -657,7 +657,7 @@ impl Writer {
     fn new(path: PathBuf) -> Self {
         Self {
             path,
-            host: host_name(),
+            host: iskra_vt::host_name().unwrap_or_default(),
             history: None,
             running: VecDeque::new(),
             early: VecDeque::new(),
@@ -812,11 +812,6 @@ impl Importing {
 fn project(dir: &str) -> Option<String> {
     let project = project_of(Path::new(dir))?;
     project.into_os_string().into_string().ok()
-}
-
-fn host_name() -> String {
-    let name = std::fs::read_to_string("/proc/sys/kernel/hostname").unwrap_or_default();
-    name.trim().to_string()
 }
 
 fn entry(found: Found) -> WireHistoryEntry {
@@ -974,7 +969,7 @@ mod tests {
         assert_eq!(run.command.dir, dir.display().to_string());
         assert_eq!(run.command.project, Some(repo.display().to_string()));
         assert_eq!(run.command.session.as_deref(), Some("work"));
-        assert_eq!(run.command.host, host_name());
+        assert_eq!(run.command.host, iskra_vt::host_name().unwrap_or_default());
         assert!(!run.command.host.is_empty());
         assert_eq!(run.outcome.expect("ended").exit, 3);
         let now = std::time::UNIX_EPOCH
