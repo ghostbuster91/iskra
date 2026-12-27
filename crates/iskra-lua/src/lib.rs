@@ -548,6 +548,30 @@ return {
     }
 
     #[test]
+    fn the_config_a_script_starts_from_has_every_section() {
+        let dir = Dir::new("sections");
+        let documented = iskra_config::default_config_toml();
+        let sections: Vec<&str> = documented
+            .lines()
+            .filter_map(|l| {
+                l.trim_start_matches("# ")
+                    .strip_prefix('[')?
+                    .strip_suffix(']')
+            })
+            .filter_map(|name| name.trim_matches('[').split(['.', ']']).next())
+            .collect();
+        assert!(sections.contains(&"remote") && sections.contains(&"layouts"));
+        let mut script = "local cfg = require('iskra').config()\n".to_string();
+        for name in sections {
+            script += &format!("assert(type(cfg.{name}) == 'table', '{name}')\n");
+        }
+        script += "cfg.remote.hosts = { 'box' }\nreturn cfg";
+        let loaded = dir.load(&script).unwrap();
+        assert!(loaded.warnings.is_empty(), "{:?}", loaded.warnings);
+        assert_eq!(loaded.config.remote.hosts, ["box"]);
+    }
+
+    #[test]
     fn a_shared_table_dag_stops_at_the_value_limit() {
         let dir = Dir::new("dag");
         let loaded = dir

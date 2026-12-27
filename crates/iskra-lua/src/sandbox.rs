@@ -492,6 +492,7 @@ fn config_skeleton(lua: &Lua) -> mlua::Result<Table> {
         "worktree",
         "projects",
         "history",
+        "remote",
         "layouts",
         "commands",
     ] {

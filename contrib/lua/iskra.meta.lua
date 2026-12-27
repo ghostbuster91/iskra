@@ -28,6 +28,7 @@
 ---@field worktree? iskra.WorktreeConfig
 ---@field projects? iskra.ProjectsConfig
 ---@field history? iskra.HistoryConfig
+---@field remote? iskra.RemoteConfig
 ---@field layouts? table<string, iskra.Layout> Layouts for `iskra layout-apply <name>`.
 ---@field commands? table<string, iskra.Command> Commands a key bound to `"run:<name>"` runs.
 
@@ -197,6 +198,9 @@
 ---@field depth? integer Max subdirectory depth under each root, 1 to 4 (default 1).
 ---@field git_only? boolean Only list `.git/` repositories (skips linked worktrees and empty dirs; default true).
 ---@field default_dir? string Where new projects created from the picker go (defaults to `dirs[1]`).
+
+---@class iskra.RemoteConfig
+---@field hosts? string[] Other machines whose sessions the window shows too, as `ssh` takes them.
 
 ---@class iskra.HistoryConfig
 ---@field enabled? boolean Record the commands typed in zsh. Default true.

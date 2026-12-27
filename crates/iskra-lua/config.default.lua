@@ -213,6 +213,12 @@ return {
     },
   },
 
+  remote = {
+    -- Other machines whose sessions this window shows too, as `ssh` takes them. Each is reached in
+    -- the background, where ssh may not ask for a password.
+    -- hosts = { "build-box", "gpu" },
+  },
+
   -- Named commands, run from a key bound to "run:<name>" or from the command palette.
   commands = {
     -- lazygit = { run = "lazygit" },
