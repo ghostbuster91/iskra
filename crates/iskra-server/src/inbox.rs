@@ -484,6 +484,13 @@ impl InboxStore {
         let changed = !msg.dismissed || !msg.read;
         msg.read = true;
         msg.dismissed = true;
+        // Gone from the Inbox, so nobody expects it to be typed into the pane later.
+        if matches!(msg.delivery, WireMailDelivery::Pending) {
+            msg.delivery = WireMailDelivery::Failed {
+                reason: "dismissed".to_string(),
+            };
+            self.pending_delivery_count = self.pending_delivery_count.saturating_sub(1);
+        }
         Ok((msg.clone(), changed))
     }
 }
@@ -633,6 +640,30 @@ mod tests {
 
         store.mark_delivered(m1.id).unwrap();
         assert!(!store.has_pending_deliveries());
+
+        let unwanted = store
+            .add_mail(NewMail {
+                from_pane: Some(PaneId(1)),
+                from_app: None,
+                from_label: "pane %1".to_string(),
+                from_human: false,
+                to_pane: Some(PaneId(2)),
+                to_session_name: None,
+                to_tab_name: None,
+                kind: WireMailKind::Message,
+                subject: None,
+                body: "drop the staging db".to_string(),
+                reply_to: None,
+                delivery: WireMailDelivery::Pending,
+                created_at_ms: 150,
+            })
+            .unwrap();
+        store.dismiss_mail(unwanted.id).unwrap();
+        assert!(
+            !store.has_pending_deliveries(),
+            "dismissed, not typed later"
+        );
+        assert!(store.pending_deliveries_for_pane(PaneId(2)).is_empty());
 
         let reply = store
             .add_mail(NewMail {

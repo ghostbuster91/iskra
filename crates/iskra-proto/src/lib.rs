@@ -471,7 +471,8 @@ pub enum WireMailDelivery {
     /// Stored in the mailbox only (no PTY delivery requested or addressed to human/inbox).
     MailboxOnly,
     /// Not typed into the target pane, and it will not be: `pane_exited`, `no_agent` (nothing there
-    /// that reads messages) or `bracketed_paste_disabled`. It stays readable in the mailbox.
+    /// that reads messages), `bracketed_paste_disabled` or `dismissed`. It stays readable in the
+    /// mailbox.
     Failed { reason: String },
 }
 
