@@ -540,6 +540,7 @@ impl AppCore {
             | PendingRequest::InboxAction(s, _)
             | PendingRequest::Close(s, _)
             | PendingRequest::SwitchSession(s)
+            | PendingRequest::SwitchShown(s)
             | PendingRequest::SpawnCommand(s)
             | PendingRequest::SetSessionCwd(s)
             | PendingRequest::SearchHistory(s, _)
@@ -935,20 +936,15 @@ impl AppCore {
         cwd: Option<String>,
         focus: Option<PaneId>,
     ) {
-        let viewport = self.viewport();
         if server == self.servers.shown && self.shown_notice.is_none() {
             self.cancel_pending_switch();
             if let Some(pane) = focus {
                 self.send_focus_pane(pane);
             }
-            self.send(&ClientMsg::SwitchSession {
-                session,
-                create_if_missing: create,
-                cwd,
-                viewport,
-            });
+            self.switch_shown_server(session, create, cwd);
             return;
         }
+        let viewport = self.viewport();
         let Some(target) = self.servers.get(server) else {
             return;
         };
@@ -977,6 +973,24 @@ impl AppCore {
             self.request_unanswered(server, WireRequest::FocusPane { pane });
         }
         self.send_switch_request(server, session, create, cwd, viewport);
+    }
+
+    /// Show another session of the server on screen. As a request, so that a refusal is told apart
+    /// from other errors and shown.
+    pub(super) fn switch_shown_server(
+        &mut self,
+        session: String,
+        create: bool,
+        cwd: Option<String>,
+    ) {
+        let server = self.servers.shown;
+        let request = WireRequest::SwitchSession {
+            session,
+            create_if_missing: create,
+            cwd,
+            viewport: self.viewport(),
+        };
+        self.request_on(server, request, PendingRequest::SwitchShown(server));
     }
 
     /// Send a request-correlated `WireRequest::SwitchSession` to `server` and record it as
@@ -1192,6 +1206,7 @@ impl AppCore {
                     | PendingRequest::InboxAction(..)
                     | PendingRequest::Close(..)
                     | PendingRequest::SwitchSession(_)
+                    | PendingRequest::SwitchShown(_)
                     | PendingRequest::Open(..)
             )
         });

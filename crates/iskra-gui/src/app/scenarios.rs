@@ -7261,6 +7261,15 @@ fn the_switcher_creates_a_session_on_the_host_picked_or_named() {
     });
     h.type_text("box:prompted\n");
     wait_shown(&mut h, box_id, "prompted");
+
+    // A name the server on screen refuses is said, not dropped.
+    run_from_palette(&mut h, "new session", "Session: New Session");
+    h.wait_until("the new session prompt", |core, _| {
+        core.modal.as_ref().map(|_| ())
+    });
+    h.type_text("2024\n");
+    wait_toast_saying(&mut h, "Not switched", "numeric");
+    wait_shown(&mut h, box_id, "prompted");
     assert!(has_session(&remote, "prompted"));
     assert!(!has_session(&home, "prompted"));
 }

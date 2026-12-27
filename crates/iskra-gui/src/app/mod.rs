@@ -165,6 +165,8 @@ pub enum PendingRequest {
     Close(ServerId, CloseTarget),
     /// A request-correlated switch to a session on this server (ADR-0029, point 7).
     SwitchSession(ServerId),
+    /// A switch to another session of the server on screen, this one.
+    SwitchShown(ServerId),
     /// A command started in a new pane (`[commands.*]`, `[editor]`, `Popup: Run Command…`).
     SpawnCommand(ServerId),
     /// Pinning the session's root directory to the focused pane's cwd (`LocalAction::SetSessionCwd`).
@@ -2301,13 +2303,7 @@ impl AppCore {
         // Focus first so the session arrives already showing the target pane.
         self.send_focus_pane(pane);
         if session != self.session_name {
-            let viewport = self.viewport();
-            self.send(&ClientMsg::SwitchSession {
-                session: session.to_string(),
-                create_if_missing: false,
-                cwd: None,
-                viewport,
-            });
+            self.switch_shown_server(session.to_string(), false, None);
         }
         self.request_redraw();
     }
@@ -2405,6 +2401,7 @@ impl AppCore {
                     | PendingRequest::InboxAction(..)
                     | PendingRequest::Close(..)
                     | PendingRequest::SwitchSession(_)
+                    | PendingRequest::SwitchShown(_)
                     | PendingRequest::SpawnCommand(_)
                     | PendingRequest::SetSessionCwd(_)
                     | PendingRequest::SearchHistory(..)
@@ -2910,7 +2907,6 @@ impl AppCore {
     pub fn execute_sidebar_target(&mut self, target: SidebarTarget) {
         self.mouse_drag = None;
         self.copy_mode = None;
-        let viewport = self.viewport();
         // Another server, or the shown one while it shows nothing, is asked first.
         let (shown, showing_nothing) = (self.servers.shown, self.shown_notice.is_some());
         let elsewhere = |server: ServerId| server != shown || showing_nothing;
@@ -2952,12 +2948,7 @@ impl AppCore {
             }
             SidebarTarget::Session { name, .. } => {
                 if name != self.session_name {
-                    self.send(&ClientMsg::SwitchSession {
-                        session: name,
-                        create_if_missing: false,
-                        cwd: None,
-                        viewport,
-                    });
+                    self.switch_shown_server(name, false, None);
                 }
             }
             SidebarTarget::Tab {
@@ -2972,12 +2963,7 @@ impl AppCore {
                         session: Some(session_name.clone()),
                         tab: tab_id,
                     });
-                    self.send(&ClientMsg::SwitchSession {
-                        session: session_name,
-                        create_if_missing: false,
-                        cwd: None,
-                        viewport,
-                    });
+                    self.switch_shown_server(session_name, false, None);
                 } else {
                     self.send(&ClientMsg::SelectTabById {
                         session: None,
@@ -3640,6 +3626,7 @@ impl AppCore {
                             | PendingRequest::InboxAction(..)
                             | PendingRequest::Close(..)
                             | PendingRequest::SwitchSession(_)
+                            | PendingRequest::SwitchShown(_)
                             | PendingRequest::SearchHistory(..)
                             | PendingRequest::DeleteFromHistory(..)
                             | PendingRequest::Open(..)
@@ -4630,6 +4617,11 @@ impl AppCore {
                 }
             }
             PendingRequest::SwitchSession(server) => self.finish_switch_reply(id, server, reply),
+            PendingRequest::SwitchShown(_) => {
+                if let WireReply::Error { message } = reply {
+                    self.show_toast("Not switched", message, Duration::from_secs(4));
+                }
+            }
             PendingRequest::SpawnCommand(_) => {
                 if let WireReply::Error { message } = reply {
                     self.show_toast("Command not started", message, Duration::from_millis(2600));
