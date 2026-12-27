@@ -167,22 +167,13 @@ impl TextField {
     }
 
     pub fn insert_str(&mut self, text: &str, max_chars: usize) -> bool {
-        let mut changed = false;
-        let mut cur_len = self.char_len();
-        for ch in text.chars() {
-            if ch.is_control() {
-                continue;
-            }
-            if cur_len >= max_chars {
-                break;
-            }
-            let byte_idx = self.byte_index_for_char(self.cursor);
-            self.value.insert(byte_idx, ch);
-            self.cursor += 1;
-            cur_len += 1;
-            changed = true;
-        }
-        changed
+        let room = max_chars.saturating_sub(self.char_len());
+        let printable = text.chars().filter(|ch| !ch.is_control());
+        let text: String = printable.take(room).collect();
+        let at = self.byte_index_for_char(self.cursor);
+        self.value.insert_str(at, &text);
+        self.cursor += text.chars().count();
+        !text.is_empty()
     }
 
     pub fn backspace(&mut self) -> bool {
@@ -291,6 +282,9 @@ impl TextField {
         }
     }
 }
+
+/// The longest answer to a text prompt: enough for any token or key on one line.
+const MAX_ANSWER_CHARS: usize = 64 * 1024;
 
 #[derive(Debug, Clone)]
 pub struct InputModalState {
@@ -967,7 +961,7 @@ impl UiModal {
         let first_line = text.lines().next().unwrap_or("");
         match &mut self.kind {
             ModalKind::Input(st) => {
-                let changed = st.field.insert_str(first_line, 512);
+                let changed = st.field.insert_str(first_line, MAX_ANSWER_CHARS);
                 st.refused &= !changed;
                 changed
             }
@@ -1075,7 +1069,7 @@ impl UiModal {
                         indices: Vec::new(),
                     };
                 }
-                if handle_text_field_key(&mut st.field, key, utf8, mods, 512) {
+                if handle_text_field_key(&mut st.field, key, utf8, mods, MAX_ANSWER_CHARS) {
                     st.refused = false;
                     ModalOutcome::Redraw
                 } else {

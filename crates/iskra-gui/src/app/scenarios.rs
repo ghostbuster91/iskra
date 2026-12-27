@@ -10937,3 +10937,32 @@ fn a_tab_shows_its_stalled_agent_before_the_one_that_works() {
     works(panes[1]);
     assert!(tab_stalled());
 }
+
+#[test]
+fn a_long_token_pasted_into_a_prompt_comes_back_whole() {
+    let mut h = Harness::start("a_long_token_pasted_into_a_prompt_comes_back_whole");
+    let token = "0123456789abcdef".repeat(500);
+    let mut cli = h.cli_send(&ClientMsg::RequestUiPrompt {
+        session: None,
+        prompt: WireUiPromptKind::Input {
+            title: "Token".to_string(),
+            placeholder: None,
+            initial_value: String::new(),
+            confirm_label: None,
+            password: true,
+            required: true,
+        },
+    });
+    h.wait_until("the prompt", |core, _| core.modal.as_ref().map(|_| ()));
+    let modal = h.core_mut().modal.as_mut().expect("the prompt");
+    assert!(modal.paste_text(&token));
+    h.key("enter");
+    let ServerMsg::UiPromptResponse {
+        result: WireUiPromptResult::Submitted { values, .. },
+        ..
+    } = Harness::cli_reply(&mut cli)
+    else {
+        panic!("expected the answer");
+    };
+    assert_eq!(values, [token]);
+}
