@@ -99,7 +99,9 @@ function M.send_context(line1, line2)
   if not pane then
     return
   end
-  local rel = vim.fn.expand("%:.")
+  -- Absolute: the agent may work in another directory than Neovim.
+  local file = vim.api.nvim_buf_get_name(0)
+  local shown = vim.fn.expand("%:.")
   local lines = vim.api.nvim_buf_get_lines(0, line1 - 1, line2, false)
   local snippet = table.concat(lines, "\n")
   local max_ticks = 2
@@ -109,12 +111,15 @@ function M.send_context(line1, line2)
     end
   end
   local fence = string.rep("`", max_ticks + 1)
-  local payload = string.format("@%s:%d-%d\n%s\n%s\n%s\n", rel, line1, line2, fence, snippet, fence)
+  local payload = string.format("%s\n%s\n%s\n", fence, snippet, fence)
+  if file ~= "" then
+    payload = string.format("@%s:%d-%d\n%s", file, line1, line2, payload)
+  end
   local ok, out = iskra_exec({ "send", "--bracketed", tostring(pane), "--", payload })
   if not ok then
     vim.notify("iskra send failed: " .. out, vim.log.levels.WARN)
   else
-    vim.notify(string.format("Sent %s:%d-%d to iskra pane %d", rel, line1, line2, pane))
+    vim.notify(string.format("Sent %s:%d-%d to iskra pane %d", shown, line1, line2, pane))
   end
 end
 
