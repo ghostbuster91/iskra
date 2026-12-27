@@ -803,7 +803,7 @@ fn parse_serve_stdin_line(
             let Some(rpc_id) = obj.get("id").and_then(Value::as_u64) else {
                 return Err("RPC reply requires numeric `id`".to_string());
             };
-            let result = if let Some(err_val) = obj.get("error") {
+            let result = if let Some(err_val) = obj.get("error").filter(|e| !e.is_null()) {
                 let message = match err_val.as_str() {
                     Some(s) => s.to_string(),
                     None => serde_json::to_string(err_val).map_err(|e| e.to_string())?,
@@ -1523,6 +1523,20 @@ mod tests {
                 id: PaneRpcId(9),
                 result: WirePaneRpcResult::Ok {
                     result_json: r#"{"ok":true}"#.to_string(),
+                },
+            }
+        );
+        assert_eq!(
+            parse_serve_stdin_line(
+                PaneId(5),
+                &mut req_id,
+                r#"{"id":11,"result":7,"error":null}"#
+            )
+            .unwrap(),
+            ClientMsg::RespondPaneRpc {
+                id: PaneRpcId(11),
+                result: WirePaneRpcResult::Ok {
+                    result_json: "7".to_string(),
                 },
             }
         );
