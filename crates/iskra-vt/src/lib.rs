@@ -2197,15 +2197,55 @@ impl Terminal {
 
     /// Cursor row within the active area (0-based).
     pub fn cursor_active_row(&self) -> Option<u16> {
-        let mut y: u16 = 0;
-        let res = unsafe {
-            ffi::ghostty_terminal_get(
-                self.raw,
-                ffi::GHOSTTY_TERMINAL_DATA_CURSOR_Y,
-                (&mut y as *mut u16).cast(),
-            )
+        self.cursor_data(ffi::GHOSTTY_TERMINAL_DATA_CURSOR_Y)
+    }
+
+    fn cursor_data(&self, data: c_int) -> Option<u16> {
+        let mut at: u16 = 0;
+        let res =
+            unsafe { ffi::ghostty_terminal_get(self.raw, data, (&mut at as *mut u16).cast()) };
+        (res == ffi::GHOSTTY_SUCCESS).then_some(at)
+    }
+
+    /// Whether something is typed at the prompt the cursor is in. Only a shell that marks its
+    /// input (`OSC 133;B`) is known to have any.
+    pub fn has_input_at_prompt(&self) -> bool {
+        const MAX_ROWS: u64 = 32;
+        let (Some(x), Some(y)) = (
+            self.cursor_data(ffi::GHOSTTY_TERMINAL_DATA_CURSOR_X),
+            self.cursor_active_row(),
+        ) else {
+            return false;
         };
-        (res == ffi::GHOSTTY_SUCCESS).then_some(y)
+        let screen = self.scrollbar();
+        let cursor_row = screen.total.saturating_sub(screen.len) + u64::from(y);
+        let first = cursor_row.saturating_sub(MAX_ROWS);
+        let Some(prompt_row) = self.prev_prompt_row_bounded(cursor_row, first) else {
+            return false;
+        };
+        (prompt_row..=cursor_row).any(|row| {
+            let Some(mut gref) = self.row_grid_ref(row) else {
+                return false;
+            };
+            // What comes after the cursor may be a right prompt, which counts as input too. The
+            // cell under it is typed text that the cursor was moved back over.
+            let end = if row == cursor_row {
+                x
+            } else {
+                self.callbacks_ref().cols
+            };
+            let mut is_input = |x: u16| {
+                gref.x = x;
+                cell_semantic_content(&gref) == ffi::GHOSTTY_CELL_SEMANTIC_INPUT
+            };
+            (0..end).any(&mut is_input)
+                || (row == cursor_row
+                    && is_input(x)
+                    && self
+                        .read_screen_row_cells(row)
+                        .and_then(|cells| cells.into_iter().nth(x.into()))
+                        .is_some_and(|(text, _)| !text.as_str().trim().is_empty()))
+        })
     }
 
     /// Start tracking row `y` of the active area (see [`Self::mark_cursor_row`]).
@@ -5412,6 +5452,27 @@ mod tests {
             Some(&listed[1])
         );
         assert_eq!(term.command_output_at_prompt(sr1), None, "not a prompt row");
+    }
+
+    #[test]
+    fn tells_whether_something_is_typed_at_the_prompt() {
+        let mut term = Terminal::new(20, 6, 10, 20).expect("terminal init");
+        let mut typed_after = |bytes: &str| {
+            term.vt_write(bytes.as_bytes());
+            term.has_input_at_prompt()
+        };
+        assert!(!typed_after("text"), "no prompt");
+        assert!(!typed_after("\r\n\x1b]133;A\x07~/src\r\n$ \x1b]133;B\x07"));
+        assert!(
+            !typed_after("\x1b7\x1b[15Gright\x1b8"),
+            "a right prompt is not typed"
+        );
+        assert!(typed_after("rm -rf "));
+        assert!(typed_after("\x1b[7D"), "moved to the start of the line");
+        assert!(typed_after("\x1b[7Crun\r\n"), "wrapped or multi-line");
+        assert!(!typed_after(
+            "\x1b]133;C\x07out\r\n\x1b]133;D;0\x07\x1b]133;A\x07$ \x1b]133;B\x07"
+        ));
     }
 
     #[test]

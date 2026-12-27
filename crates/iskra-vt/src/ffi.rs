@@ -369,6 +369,7 @@ pub const GHOSTTY_TERMINAL_OPT_PROGRESS_REPORT: c_int = 30;
 // Terminal data (GhosttyTerminalData)
 pub const GHOSTTY_TERMINAL_DATA_COLS: c_int = 1;
 pub const GHOSTTY_TERMINAL_DATA_ROWS: c_int = 2;
+pub const GHOSTTY_TERMINAL_DATA_CURSOR_X: c_int = 3;
 pub const GHOSTTY_TERMINAL_DATA_CURSOR_Y: c_int = 4;
 pub const GHOSTTY_TERMINAL_DATA_ACTIVE_SCREEN: c_int = 6;
 pub const GHOSTTY_TERMINAL_SCREEN_PRIMARY: c_int = 0;

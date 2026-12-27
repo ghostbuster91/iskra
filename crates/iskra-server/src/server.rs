@@ -208,6 +208,18 @@ struct PanePerf {
     dirty_since: Option<Instant>,
 }
 
+/// What is known of the line at the shell's prompt from what clients typed.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TypedLine {
+    /// Enter or Ctrl+C was last.
+    Empty,
+    /// Something was typed since. It may have been deleted again, or gone to a program that ended.
+    Typed,
+    /// Something was typed before the shell marked a new prompt: into the program that ended, or
+    /// ahead for the shell. The screen tells.
+    BeforePrompt,
+}
+
 struct Pane {
     id: PaneId,
     session_id: SessionId,
@@ -259,6 +271,7 @@ struct Pane {
     reported: VecDeque<(String, String)>,
     /// When a client last typed into it.
     last_input: Option<Instant>,
+    typed_line: TypedLine,
     /// When the shell's commands ran, and on which rows.
     commands: PaneCommands,
     perf: PanePerf,
@@ -347,6 +360,26 @@ impl Pane {
                 .pty
                 .foreground_process()
                 .is_some_and(|comm| is_shell_name(&comm, self.pty.program_name()))
+    }
+
+    /// A client typed `bytes` into the pane.
+    fn note_input(&mut self, bytes: &[u8]) {
+        self.last_input = Some(Instant::now());
+        self.typed_line = match bytes.last() {
+            None => self.typed_line,
+            Some(b'\r' | b'\n' | 0x03) => TypedLine::Empty,
+            Some(_) => TypedLine::Typed,
+        };
+    }
+
+    /// Whether Enter at the shell's prompt would run only what is typed there now. False when
+    /// that is not known.
+    fn prompt_line_is_empty(&self) -> bool {
+        match self.typed_line {
+            TypedLine::Empty => true,
+            TypedLine::Typed => false,
+            TypedLine::BeforePrompt => !self.terminal.has_input_at_prompt(),
+        }
     }
 
     fn set_theme(&mut self, theme: &Theme) {
@@ -2208,7 +2241,7 @@ impl ServerState {
                     let encoded = p.terminal.encode_paste(&text);
                     if !encoded.is_empty() {
                         p.pty.queue_write(&encoded);
-                        p.last_input = Some(Instant::now());
+                        p.note_input(&encoded);
                         p.immediate_flush_requested = true;
                     }
                 }
@@ -3453,7 +3486,7 @@ impl ServerState {
                 }
                 let bytes = p.terminal.encode_key(&wire_to_key_input(&event));
                 if !bytes.is_empty() {
-                    p.last_input = Some(Instant::now());
+                    p.note_input(&bytes);
                     if !p.pty.queue_write(&bytes) {
                         self.send_to_client(
                             client_id,
@@ -4524,14 +4557,14 @@ impl ServerState {
                         reason: "bracketed_paste_disabled".to_string(),
                     };
                 }
-                p.last_input = Some(Instant::now());
-                let queued = if bracketed || require_bracketed {
+                let encoded = if bracketed || require_bracketed {
                     // Same encoding as a GUI paste: DEC 2004 markers when the app asked.
-                    let encoded = p.terminal.encode_paste(&text);
-                    p.pty.queue_write(&encoded)
+                    p.terminal.encode_paste(&text)
                 } else {
-                    p.pty.queue_write(text.as_bytes())
+                    text.into_bytes()
                 };
+                p.note_input(&encoded);
+                let queued = p.pty.queue_write(&encoded);
                 if !queued {
                     return WireReply::Error {
                         message: format!("pane {} input buffer is full", pane.0),
@@ -4649,7 +4682,7 @@ impl ServerState {
             return false;
         };
         let queued = p.pty.queue_write(&self.key_encode_scratch);
-        p.last_input = Some(Instant::now());
+        p.note_input(&self.key_encode_scratch);
         p.immediate_flush_requested = true;
         if self.debug_render {
             p.perf.key_inputs += 1;
@@ -4679,7 +4712,7 @@ impl ServerState {
             let queued = if let Some(queued) = self.press_named_key(client_id, pane, name) {
                 queued
             } else if let Some(p) = self.panes.get_mut(&pane) {
-                p.last_input = Some(Instant::now());
+                p.note_input(name.as_bytes());
                 p.immediate_flush_requested = true;
                 p.pty.queue_write(name.as_bytes())
             } else {
@@ -5474,6 +5507,7 @@ impl ServerState {
                 command_started: None,
                 reported: VecDeque::new(),
                 last_input: None,
+                typed_line: TypedLine::Empty,
                 commands: PaneCommands::default(),
                 perf: PanePerf::default(),
             },
@@ -6628,6 +6662,9 @@ impl ServerState {
                 }
                 TerminalEvent::PromptStarted { mark } => {
                     if let Some(p) = self.panes.get_mut(&pane_id) {
+                        if p.typed_line == TypedLine::Typed {
+                            p.typed_line = TypedLine::BeforePrompt;
+                        }
                         // Another shell took over (`exec bash`, `ssh`): the end it marks next is
                         // not that of the command which started it. Not a program on the
                         // alternate screen, which gets no mark.
@@ -7347,8 +7384,9 @@ impl ServerState {
         self.send_to_client(done.client_id, &msg);
     }
 
-    /// Type `cd <dir>` and Enter into `pane`, if a shell prompt is what reads its keys: anywhere
-    /// else the line would be some program's input.
+    /// Type `cd <dir>` and Enter into `pane`, if an empty shell prompt is what reads its keys:
+    /// anywhere else the line would be some program's input, or the end of the command somebody
+    /// is typing, which Enter would run.
     fn cd_pane(&mut self, pane: PaneId, dir: &Path) -> WireOpenOutcome {
         let Some(p) = self.panes.get_mut(&pane) else {
             return WireOpenOutcome::NotOpened;
@@ -7356,7 +7394,7 @@ impl ServerState {
         let Some(command) = crate::nvim::cd_command(dir) else {
             return WireOpenOutcome::NotOpened;
         };
-        if !p.shell_reads_keys() || p.terminal.is_alternate_screen() {
+        if !p.shell_reads_keys() || p.terminal.is_alternate_screen() || !p.prompt_line_is_empty() {
             return WireOpenOutcome::ShellBusy;
         }
         if !p.pty.queue_write(command.as_bytes()) {
@@ -10183,14 +10221,37 @@ mod tests {
 
         // The shell replaces itself with `cat`: same process, no longer a shell.
         let mut typist = srv.connect();
-        write_frame_blocking(
-            &mut typist,
-            &ClientMsg::Paste {
+        let mut half_typed = |text: &str| {
+            let request = WireRequest::SendText {
                 pane: shell,
-                text: "exec cat".into(),
-            },
-        )
-        .unwrap();
+                text: text.into(),
+                refuse_if_waiting: false,
+                bracketed: false,
+                require_bracketed: false,
+                require_agent: false,
+            };
+            let id = RequestId(1);
+            write_frame_blocking(&mut typist, &ClientMsg::Request { id, request }).unwrap();
+            assert!(matches!(
+                read_frame_blocking::<_, ServerMsg>(&mut typist).unwrap(),
+                Some(ServerMsg::Reply {
+                    reply: WireReply::Ok,
+                    ..
+                })
+            ));
+        };
+        half_typed("echo ");
+        assert_eq!(
+            open_dir_in(&mut rpc, shell),
+            WireOpenOutcome::ShellBusy,
+            "Enter would run what is on the line"
+        );
+        half_typed("\x03");
+        assert_eq!(
+            open_dir_in(&mut rpc, shell),
+            WireOpenOutcome::ChangedDir(shell)
+        );
+        half_typed("exec cat");
         write_frame_blocking(
             &mut typist,
             &ClientMsg::KeyInput {
