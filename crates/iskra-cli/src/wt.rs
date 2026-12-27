@@ -667,9 +667,15 @@ fn find_tab_for_handle(
         })
 }
 
+/// The worktree called `handle_or_branch`, else the one on that branch: a worktree can be on a
+/// branch that has the name of another one.
 fn find_worktree<'a>(wts: &'a [GitWorktree], handle_or_branch: &str) -> Option<&'a GitWorktree> {
     wts.iter()
-        .find(|w| w.handle() == handle_or_branch || w.branch.as_deref() == Some(handle_or_branch))
+        .find(|w| w.handle() == handle_or_branch)
+        .or_else(|| {
+            wts.iter()
+                .find(|w| w.branch.as_deref() == Some(handle_or_branch))
+        })
         .or_else(|| {
             let slug = slugify_branch(handle_or_branch);
             wts.iter().find(|w| w.handle() == slug)

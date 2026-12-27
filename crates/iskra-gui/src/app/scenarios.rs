@@ -9519,6 +9519,24 @@ fn a_wt_merge_that_fails_leaves_the_target_as_it_was() {
 }
 
 #[test]
+fn a_worktree_is_found_by_its_name_before_another_ones_branch() {
+    let repo = WtRepo::new("");
+    repo.ok("repo", &["add", "one", "--headless"]);
+    repo.ok("repo", &["add", "two", "--headless"]);
+    let [one, two] = ["one", "two"].map(|handle| repo.wt(handle));
+    repo.git(&two, &["switch", "-q", "-c", "elsewhere"]);
+    repo.git(&one, &["switch", "-q", "two"]);
+    std::fs::write(repo.at(&one).join("file"), "not committed\n").expect("write file");
+    repo.ok("repo", &["remove", "two", "--force"]);
+    assert!(!repo.at(&two).exists());
+    let kept = repo.read(&format!("{one}/file"));
+    assert_eq!(kept.as_deref(), Some("not committed\n"));
+    assert_eq!(repo.branches("repo"), ["main", "one", "two"]);
+    // Without one of that name, the branch says which.
+    assert!(repo.ok("repo", &["path", "two"]).trim().ends_with("/one"));
+}
+
+#[test]
 fn removing_a_worktree_closes_its_tab_and_no_other() {
     let repo = WtRepo::new("");
     repo.ok("repo", &["add", "feat", "--headless"]);
