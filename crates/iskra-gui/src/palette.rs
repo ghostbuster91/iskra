@@ -6,7 +6,7 @@
 use std::collections::HashSet;
 
 use iskra_config::theme_file::{ThemeEntry, ThemeSource};
-use iskra_config::{Config, ConfigAction, KeysConfig, ThemePalette};
+use iskra_config::{Config, ConfigAction, KeysConfig, LeaderKey, ThemePalette, parse_key_chord};
 use iskra_fuzzy::Pattern;
 use iskra_proto::{
     Direction, PaneId, SplitAxis, TabId, UiPromptId, WireJumpStop, WirePastOutput, WirePickOption,
@@ -17,7 +17,7 @@ use iskra_vt::Key;
 use crate::agent_cli::AgentCliKind;
 use crate::history_search::{Asker, HistoryCommand, HistoryKey, HistorySearch, SearchFrom};
 use crate::input::InputMods;
-use crate::keys::LocalAction;
+use crate::keys::{LocalAction, config_action_to_local};
 use crate::projects::{ProjectEntry, ProjectList, create_preview};
 use crate::servers::ServerId;
 
@@ -1223,7 +1223,17 @@ fn build_command_palette_entries(
     let mut options = Vec::new();
     let mut actions = Vec::new();
 
+    let keys = &config.keys;
+    // `detail` is the default key, unless the config binds the action to another.
     let mut push = |label: String, detail: Option<String>, act: PaletteAction| {
+        let local = match &act {
+            PaletteAction::Local(local) => Some(*local),
+            PaletteAction::RenameTabPrompt => Some(LocalAction::StartRenameTab),
+            _ => None,
+        };
+        let detail = local
+            .and_then(|local| configured_shortcut(leader, keys, local))
+            .or(detail);
         options.push(WirePickOption {
             value: label.clone(),
             label,
@@ -1232,58 +1242,62 @@ fn build_command_palette_entries(
         actions.push(act);
     };
 
-    let l = |suffix: &str| -> Option<String> {
-        if leader == "disabled" {
-            None
-        } else {
-            Some(format!("{leader} {suffix}"))
-        }
+    // The default keys, as long as the config gives them nothing else to do.
+    let l = |suffix: char| -> Option<String> {
+        let taken = |(key, _): &(LeaderKey, ConfigAction)| *key == LeaderKey::Typed(suffix);
+        let free = leader != "disabled" && !keys.leader_bindings.iter().any(taken);
+        free.then(|| format!("{leader} {suffix}"))
+    };
+    let d = |label: &str| -> Option<String> {
+        let chord = parse_key_chord(label).ok();
+        let taken = keys.direct.iter().any(|(c, _)| Some(c) == chord.as_ref());
+        (!taken).then(|| label.to_string())
     };
 
     // Panes
     push(
         "Pane: Split Horizontal (Left / Right)".to_string(),
-        l("%"),
+        l('%'),
         PaletteAction::Local(LocalAction::Split(SplitAxis::Horizontal)),
     );
     push(
         "Pane: Split Vertical (Top / Bottom)".to_string(),
-        l("\""),
+        l('"'),
         PaletteAction::Local(LocalAction::Split(SplitAxis::Vertical)),
     );
     push(
         "Pane: Toggle Zoom".to_string(),
-        l("z"),
+        l('z'),
         PaletteAction::Local(LocalAction::ToggleZoom),
     );
     push(
         "Pane: Close Active Pane".to_string(),
-        l("x"),
+        l('x'),
         PaletteAction::Local(LocalAction::ClosePane),
     );
     push(
         "Pane: Focus Left".to_string(),
-        Some("Alt+Left".to_string()),
+        d("Alt+Left"),
         PaletteAction::Local(LocalAction::FocusDir(Direction::Left)),
     );
     push(
         "Pane: Focus Right".to_string(),
-        Some("Alt+Right".to_string()),
+        d("Alt+Right"),
         PaletteAction::Local(LocalAction::FocusDir(Direction::Right)),
     );
     push(
         "Pane: Focus Up".to_string(),
-        Some("Alt+Up".to_string()),
+        d("Alt+Up"),
         PaletteAction::Local(LocalAction::FocusDir(Direction::Up)),
     );
     push(
         "Pane: Focus Down".to_string(),
-        Some("Alt+Down".to_string()),
+        d("Alt+Down"),
         PaletteAction::Local(LocalAction::FocusDir(Direction::Down)),
     );
     push(
         "Pane: Focus Last Pane".to_string(),
-        l(";"),
+        l(';'),
         PaletteAction::Local(LocalAction::LastPane),
     );
     push(
@@ -1308,17 +1322,17 @@ fn build_command_palette_entries(
     );
     push(
         "Pane: Swap With…".to_string(),
-        l("S"),
+        l('S'),
         PaletteAction::Local(LocalAction::SwapPick),
     );
     push(
         "Pane: Equalize Sizes".to_string(),
-        l("="),
+        l('='),
         PaletteAction::Local(LocalAction::Equalize),
     );
     push(
         "Pane: Toggle Floating Popup".to_string(),
-        l("f"),
+        l('f'),
         PaletteAction::Local(LocalAction::TogglePopup),
     );
     push(
@@ -1330,37 +1344,37 @@ fn build_command_palette_entries(
     // Tabs & Sessions
     push(
         "Tab: New Tab".to_string(),
-        l("c"),
+        l('c'),
         PaletteAction::Local(LocalAction::NewTab),
     );
     push(
         "Tab: Next Tab".to_string(),
-        l("n"),
+        l('n'),
         PaletteAction::Local(LocalAction::NextTab),
     );
     push(
         "Tab: Previous Tab".to_string(),
-        l("p"),
+        l('p'),
         PaletteAction::Local(LocalAction::PrevTab),
     );
     push(
         "Tab: Rename Tab…".to_string(),
-        l(","),
+        l(','),
         PaletteAction::RenameTabPrompt,
     );
     push(
         "Tab: Close Tab".to_string(),
-        l("&"),
+        l('&'),
         PaletteAction::Local(LocalAction::CloseTab),
     );
     push(
         "Session: Switch Workspace / Session".to_string(),
-        Some("Ctrl+Shift+S".to_string()),
+        d("Ctrl+Shift+S"),
         PaletteAction::Local(LocalAction::SessionSwitcher),
     );
     push(
         "Session: Open Project…".to_string(),
-        l("O"),
+        l('O'),
         PaletteAction::Local(LocalAction::OpenProject),
     );
     push(
@@ -1375,7 +1389,7 @@ fn build_command_palette_entries(
     );
     push(
         "Session: Detach".to_string(),
-        l("d"),
+        l('d'),
         PaletteAction::Local(LocalAction::Detach),
     );
     push(
@@ -1391,14 +1405,14 @@ fn build_command_palette_entries(
 
     push(
         "Pane: Toggle Time Marks".to_string(),
-        l("t"),
+        l('t'),
         PaletteAction::Local(LocalAction::ToggleTimeMarks),
     );
 
     // Agent Sidebar
     push(
         "Sidebar: Toggle Agent Sidebar".to_string(),
-        Some("Ctrl+Shift+B".to_string()),
+        d("Ctrl+Shift+B"),
         PaletteAction::Local(LocalAction::ToggleSidebar),
     );
     push(
@@ -1408,17 +1422,17 @@ fn build_command_palette_entries(
     );
     push(
         "Sidebar: Focus Agent Sidebar".to_string(),
-        l("B"),
+        l('B'),
         PaletteAction::Local(LocalAction::FocusSidebar),
     );
     push(
         "Agent: Open Inbox".to_string(),
-        l("i"),
+        l('i'),
         PaletteAction::Local(LocalAction::OpenInbox),
     );
     push(
         "Agent: Jump to Next Agent Needing Attention".to_string(),
-        Some("Ctrl+Shift+A".to_string()),
+        d("Ctrl+Shift+A"),
         PaletteAction::Local(LocalAction::NextAttention),
     );
     push(
@@ -1443,74 +1457,74 @@ fn build_command_palette_entries(
     );
     push(
         "Agent: Fork Session".to_string(),
-        l("F"),
+        l('F'),
         PaletteAction::Local(LocalAction::AgentCli(AgentCliKind::Fork)),
     );
     push(
         "Agent: Fork into Worktree…".to_string(),
-        l("W"),
+        l('W'),
         PaletteAction::Local(LocalAction::AgentCli(AgentCliKind::ForkWorktree)),
     );
     push(
         "Agent: New Worktree…".to_string(),
-        l("A"),
+        l('A'),
         PaletteAction::Local(LocalAction::AgentCli(AgentCliKind::NewWorktree)),
     );
     push(
         "Agent: Cross-Review Changes".to_string(),
-        l("V"),
+        l('V'),
         PaletteAction::Local(LocalAction::AgentCli(AgentCliKind::Review)),
     );
     push(
         "Agent: Hand Off…".to_string(),
-        l("X"),
+        l('X'),
         PaletteAction::Local(LocalAction::AgentCli(AgentCliKind::Handoff)),
     );
     push(
         "Agent: Merge Worktree (/iskra:merge)".to_string(),
-        l("M"),
+        l('M'),
         PaletteAction::Local(LocalAction::AgentCli(AgentCliKind::FinishWorktree)),
     );
 
     // Navigation, Copy & Hints
     push(
         "Copy: Enter Vi Copy Mode".to_string(),
-        Some("Ctrl+Shift+X".to_string()),
+        d("Ctrl+Shift+X"),
         PaletteAction::Local(LocalAction::EnterCopyMode),
     );
     push(
         "Jump: Flash Jump Labels".to_string(),
-        Some("Ctrl+Shift+Space".to_string()),
+        d("Ctrl+Shift+Space"),
         PaletteAction::Local(LocalAction::StartFlash),
     );
     push(
         "Search: Search Scrollback".to_string(),
-        Some("Ctrl+Shift+F".to_string()),
+        d("Ctrl+Shift+F"),
         PaletteAction::Local(LocalAction::StartSearch),
     );
     push(
         "Hints: Open / Yank Regex Hints".to_string(),
-        Some("Ctrl+Shift+H".to_string()),
+        d("Ctrl+Shift+H"),
         PaletteAction::Local(LocalAction::StartHints),
     );
     push(
         "Scroll: Jump to Top of Scrollback".to_string(),
-        Some("Shift+Home".to_string()),
+        d("Shift+Home"),
         PaletteAction::Local(LocalAction::ScrollTop),
     );
     push(
         "Scroll: Jump to Bottom of Scrollback".to_string(),
-        Some("Shift+End".to_string()),
+        d("Shift+End"),
         PaletteAction::Local(LocalAction::ScrollBottom),
     );
     push(
         "Prompt: Jump to Previous Shell Prompt / Agent Turn".to_string(),
-        Some("Ctrl+Shift+Up".to_string()),
+        d("Ctrl+Shift+Up"),
         PaletteAction::Local(LocalAction::JumpTo(WireJumpStop::Prompt, -1)),
     );
     push(
         "Prompt: Jump to Next Shell Prompt / Agent Turn".to_string(),
-        Some("Ctrl+Shift+Down".to_string()),
+        d("Ctrl+Shift+Down"),
         PaletteAction::Local(LocalAction::JumpTo(WireJumpStop::Prompt, 1)),
     );
     push(
@@ -1540,12 +1554,12 @@ fn build_command_palette_entries(
     );
     push(
         "Clipboard: Copy Selection".to_string(),
-        Some("Ctrl+Shift+C".to_string()),
+        d("Ctrl+Shift+C"),
         PaletteAction::Local(LocalAction::CopySelection),
     );
     push(
         "Clipboard: Paste".to_string(),
-        Some("Ctrl+Shift+V".to_string()),
+        d("Ctrl+Shift+V"),
         PaletteAction::Local(LocalAction::PasteClipboard),
     );
 
@@ -1557,22 +1571,22 @@ fn build_command_palette_entries(
     );
     push(
         "Font: Increase Size".to_string(),
-        Some("Ctrl+=".to_string()),
+        d("Ctrl+="),
         PaletteAction::Local(LocalAction::FontIncrease),
     );
     push(
         "Font: Decrease Size".to_string(),
-        Some("Ctrl+-".to_string()),
+        d("Ctrl+-"),
         PaletteAction::Local(LocalAction::FontDecrease),
     );
     push(
         "Font: Reset Size".to_string(),
-        Some("Ctrl+0".to_string()),
+        d("Ctrl+0"),
         PaletteAction::Local(LocalAction::FontReset),
     );
     push(
         "Config: Reload Configuration".to_string(),
-        Some("Ctrl+Shift+R".to_string()),
+        d("Ctrl+Shift+R"),
         PaletteAction::Local(LocalAction::ReloadConfig),
     );
     push(
@@ -1582,7 +1596,7 @@ fn build_command_palette_entries(
     );
     push(
         "Help: Show Diagnostics & Shortcuts".to_string(),
-        Some("Ctrl+Shift+O".to_string()),
+        d("Ctrl+Shift+O"),
         PaletteAction::Local(LocalAction::ToggleOverlay),
     );
 
@@ -1612,7 +1626,10 @@ fn build_command_palette_entries(
                 .title
                 .clone()
                 .unwrap_or_else(|| format!("Lua: {}", action.name)),
-            Some(lua_action_shortcut(leader, &config.keys, index).unwrap_or_else(|| "Lua".into())),
+            Some(
+                configured_shortcut(leader, keys, LocalAction::RunLuaAction(index))
+                    .unwrap_or_else(|| "Lua".into()),
+            ),
             PaletteAction::RunLuaAction(action.name.clone()),
         );
     }
@@ -1620,13 +1637,13 @@ fn build_command_palette_entries(
     (options, actions)
 }
 
-/// The key bound to the Lua action at `index`, as the palette shows keys: a direct chord first.
-fn lua_action_shortcut(leader: &str, keys: &KeysConfig, index: usize) -> Option<String> {
-    let bound = ConfigAction::LuaAction(index);
-    if let Some((chord, _)) = keys.direct.iter().find(|(_, a)| *a == bound) {
+/// The key the config binds to `action`, as the palette shows keys: a direct chord first.
+fn configured_shortcut(leader: &str, keys: &KeysConfig, action: LocalAction) -> Option<String> {
+    let bound = |a: ConfigAction| config_action_to_local(a) == Some(action);
+    if let Some((chord, _)) = keys.direct.iter().find(|(_, a)| bound(*a)) {
         return Some(chord.display_label());
     }
-    let (key, _) = keys.leader_bindings.iter().find(|(_, a)| *a == bound)?;
+    let (key, _) = keys.leader_bindings.iter().find(|(_, a)| bound(*a))?;
     (leader != "disabled").then(|| format!("{leader} {}", key.display_label()))
 }
 
@@ -1858,6 +1875,40 @@ mod tests {
             }
             other => panic!("expected command palette submit, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn command_palette_shows_the_configured_keys() {
+        let mut config = Config::default();
+        let chord = |spec: &str| iskra_config::parse_key_chord(spec).unwrap();
+        let typed = iskra_config::LeaderKey::Typed;
+        config.keys.direct = vec![
+            (chord("alt+h"), ConfigAction::FocusDir(Direction::Left)),
+            (chord("alt+right"), ConfigAction::None),
+        ];
+        config.keys.leader_bindings = vec![
+            (typed('v'), ConfigAction::Split(SplitAxis::Horizontal)),
+            (typed('z'), ConfigAction::ClosePane),
+            (typed('R'), ConfigAction::StartRenameTab),
+        ];
+        let pal = UiModal::command_palette("Ctrl+b", &config);
+        let ModalKind::Pick(pick) = &pal.kind else {
+            panic!("expected the command palette");
+        };
+        let shortcut = |label: &str| {
+            let option = pick.options.iter().find(|o| o.label.starts_with(label));
+            option.expect(label).detail.as_deref()
+        };
+        assert_eq!(shortcut("Pane: Focus Left"), Some("Alt+h"));
+        assert_eq!(shortcut("Pane: Focus Right"), None);
+        assert_eq!(shortcut("Pane: Split Horizontal"), Some("Ctrl+b v"));
+        assert_eq!(shortcut("Pane: Toggle Zoom"), None);
+        assert_eq!(shortcut("Pane: Close Active Pane"), Some("Ctrl+b z"));
+        assert_eq!(shortcut("Tab: Rename Tab"), Some("Ctrl+b R"));
+        // Not configured: the default.
+        assert_eq!(shortcut("Pane: Focus Up"), Some("Alt+Up"));
+        assert_eq!(shortcut("Pane: Split Vertical"), Some("Ctrl+b \""));
+        assert_eq!(shortcut("Copy: Enter Vi"), Some("Ctrl+Shift+X"));
     }
 
     #[test]
