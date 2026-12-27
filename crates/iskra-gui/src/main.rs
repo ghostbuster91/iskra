@@ -21,7 +21,7 @@ use iskra_gui::renderer::GpuRenderer;
 use iskra_gui::servers::{self, ServerId, TunnelError, TunnelReady};
 use iskra_gui::staging;
 use iskra_proto::remote::RemoteTarget;
-use iskra_proto::{PaneId, WireKeyAction, daemons, default_socket_dir, default_socket_path, logs};
+use iskra_proto::{PaneId, WireKeyAction, daemons, default_socket_dir, logs, own_socket_path};
 
 mod wayland;
 use wayland::keys::{input_mods, key_input, physical_key};
@@ -1287,7 +1287,7 @@ fn parse_args() -> (String, PathBuf, PathBuf, bool) {
     let explicit_config = config.is_some();
     (
         session,
-        socket.unwrap_or_else(default_socket_path),
+        socket.unwrap_or_else(own_socket_path),
         config.unwrap_or_else(default_config_path),
         explicit_config,
     )

@@ -1214,6 +1214,22 @@ impl AppCore {
 
     /// The server closed the connection without being asked to. The window is about to go,
     /// so the reason and where to read more go to a desktop notification as well as `stderr`.
+    /// The home server is of another version. It runs on, with its sessions; the window ends.
+    fn home_refused(&mut self, message: &str) {
+        eprintln!("iskra-gui: the server refused this window: {message}");
+        self.effects.push(PlatformEffect::Notify(Notification {
+            summary: "iskra cannot use the server that runs".to_string(),
+            body: format!(
+                "{message}. Its sessions are still there: `iskra daemons` says how to open them."
+            ),
+            actions: Vec::new(),
+            urgency: Urgency::Critical,
+            tag: None,
+        }));
+        self.exit_error = true;
+        self.exit = true;
+    }
+
     fn report_server_gone(&mut self, socket_path: &Path, err: Option<&io::Error>) {
         // Only a log that exists is worth sending someone to: a daemon started by hand logs
         // wherever it was told to.
@@ -4096,6 +4112,10 @@ impl AppCore {
                 // A server that answers `Hello` with an error speaks another protocol version.
                 if from != ServerId::HOME && !self.servers.get(from).is_some_and(|s| s.welcomed) {
                     self.server_refused(from, message);
+                    return;
+                }
+                if !self.servers.get(from).is_some_and(|s| s.welcomed) {
+                    self.home_refused(&message);
                     return;
                 }
                 if from != shown {

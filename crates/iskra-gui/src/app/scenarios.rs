@@ -4754,6 +4754,24 @@ fn project_sessions_and_new_tab_cwd() {
 }
 
 #[test]
+fn a_server_of_another_version_is_named_as_the_reason() {
+    let mut h = Harness::start("a_server_of_another_version_is_named_as_the_reason");
+    // What a daemon of another version answers `Hello` with.
+    let home = crate::servers::ServerId::HOME;
+    h.core_mut().servers.get_mut(home).expect("home").welcomed = false;
+    let message = "protocol mismatch: client v58, server v57".to_string();
+    h.core_mut()
+        .handle_server_msg(home, ServerMsg::Error { message });
+    h.wait_until("the reason, and where the sessions are", |core, effects| {
+        let told = effects.iter().any(|e| {
+            matches!(e, PlatformEffect::Notify(n)
+                if n.body.contains("server v57") && n.body.contains("iskra daemons"))
+        });
+        (told && core.exit).then_some(())
+    });
+}
+
+#[test]
 fn project_picker_says_how_to_configure_projects() {
     use crate::projects::{ProjectWorkerEvent, parse_project_list};
 

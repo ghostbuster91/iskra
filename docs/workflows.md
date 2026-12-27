@@ -468,7 +468,9 @@ iskra daemons prune           # remove socket files of daemons that are gone
 ```
 
 The attach line runs the old build's `iskra-gui` (found next to the daemon's `/proc/<pid>/exe`), which
-still speaks its protocol. See [ADR-0016](adr/0016-version-independent-daemon-discovery.md).
+still speaks its protocol. `iskra daemons` is about the machine it runs on, so a shell whose `iskra`
+talks to another host (§6) refuses it. `iskra-gui` started in a pane of an older daemon opens this
+version's own. See [ADR-0016](adr/0016-version-independent-daemon-discovery.md).
 
 ---
 

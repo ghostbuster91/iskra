@@ -26,7 +26,7 @@ pub mod remote;
 pub mod rows_blob;
 pub mod spawn;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
@@ -2930,6 +2930,27 @@ pub fn default_socket_path() -> PathBuf {
     default_socket_dir().join(daemons::socket_file_name(PROTOCOL_VERSION))
 }
 
+/// The socket for a program that starts the server when it is not running: as
+/// [`default_socket_path`], but a pane's `$ISKRA_SOCKET` that belongs to a daemon of another
+/// version, which this program cannot talk to, gives way to this version's own.
+pub fn own_socket_path() -> PathBuf {
+    let path = default_socket_path();
+    let dir = default_socket_dir();
+    if is_other_version_in(&path, &dir) {
+        dir.join(daemons::socket_file_name(PROTOCOL_VERSION))
+    } else {
+        path
+    }
+}
+
+fn is_other_version_in(socket: &Path, dir: &Path) -> bool {
+    socket.parent() == Some(dir)
+        && socket
+            .file_name()
+            .and_then(|name| daemons::parse_socket_file_name(name.to_str()?))
+            .is_some_and(|version| version != PROTOCOL_VERSION)
+}
+
 /// Directory holding every version's `server-v{N}.sock`; ignores `ISKRA_SOCKET`.
 pub fn default_socket_dir() -> PathBuf {
     if let Ok(runtime_dir) = std::env::var("XDG_RUNTIME_DIR")
@@ -2968,6 +2989,20 @@ mod tests {
     /// The frozen prefix of `ClientMsg`/`ServerMsg` is how clients and daemons of different
     /// versions still talk (ADR-0016). These bytes must never change; a failure here means a
     /// frozen variant moved or changed shape.
+    #[test]
+    fn a_pane_of_an_older_daemon_starts_this_version_beside_it() {
+        let dir = Path::new("/run/user/1000/iskra");
+        let other = |name: &str| is_other_version_in(&dir.join(name), dir);
+        assert!(other("server-v28.sock"));
+        assert!(!other(&daemons::socket_file_name(PROTOCOL_VERSION)));
+        assert!(!other("my.sock"));
+        // A server somebody put elsewhere is meant.
+        assert!(!is_other_version_in(
+            Path::new("/tmp/t/server-v28.sock"),
+            dir
+        ));
+    }
+
     #[test]
     fn stable_wire_prefix_never_changes() {
         fn bytes<T: serde::Serialize>(msg: &T) -> Vec<u8> {

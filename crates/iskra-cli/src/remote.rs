@@ -21,7 +21,7 @@ use iskra_proto::remote::{
     self, ENV_REMOTE, ENV_REMOTE_CONTROL, ENV_REMOTE_HOST_BIN, ENV_SSH, EnsuredServer, RemoteTarget,
 };
 use iskra_proto::spawn::SpawnServer;
-use iskra_proto::{ClientMsg, PROTOCOL_VERSION, ServerMsg, WireHostOp, default_socket_path};
+use iskra_proto::{ClientMsg, PROTOCOL_VERSION, ServerMsg, WireHostOp, own_socket_path};
 
 use crate::{connect_handshake, fail, fail_code, find_sibling_binary, rpc_with_timeout};
 
@@ -299,7 +299,7 @@ impl Tunnel {
 /// `iskra ensure-server`: start the daemon if it isn't running and print `socket=… protocol=…`.
 /// `iskra remote` runs this on the remote host over ssh.
 pub(crate) fn ensure_server_main() -> ! {
-    let socket = default_socket_path();
+    let socket = own_socket_path();
     match ensure_server(&socket, &find_sibling_binary("iskra-server")) {
         Ok(ensured) => {
             println!("{}", ensured.to_line());
