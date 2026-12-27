@@ -469,8 +469,26 @@ pub struct GpuRenderer {
 /// What one wgpu backend offers for the window.
 struct BackendProbe {
     instance: wgpu::Instance,
-    /// The surface and the adapter chosen to present to it.
-    opened: Option<(wgpu::Surface<'static>, wgpu::Adapter)>,
+    opened: Option<Opened>,
+    /// Why the adapter found cannot be used.
+    refused: Option<String>,
+}
+
+/// A surface, the adapter chosen to present to it, and its device.
+struct Opened {
+    surface: wgpu::Surface<'static>,
+    adapter: wgpu::Adapter,
+    device: wgpu::Device,
+    queue: wgpu::Queue,
+}
+
+/// Every device an instance lists, and why the one chosen was refused.
+fn found(probe: &BackendProbe) -> String {
+    let devices = devices(&probe.instance);
+    match &probe.refused {
+        Some(why) => format!("{devices}, refused: {why}"),
+        None => devices,
+    }
 }
 
 /// Every device `instance` lists, for the message when none of them is a hardware GPU.
@@ -527,6 +545,7 @@ impl GpuRenderer {
                 backends,
                 ..Default::default()
             });
+            let mut refused = None;
             let opened = unsafe {
                 instance.create_surface_unsafe(wgpu::SurfaceTargetUnsafe::RawHandle {
                     raw_display_handle,
@@ -542,23 +561,52 @@ impl GpuRenderer {
                 }))
                 .ok()
                 .map(|adapter| (surface, adapter))
+            })
+            .and_then(|(surface, adapter)| {
+                // What the renderer needs is less than the default limits, which a Raspberry Pi
+                // or GL ES 3.0 does not have.
+                let limits =
+                    wgpu::Limits::downlevel_webgl2_defaults().using_resolution(adapter.limits());
+                match pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+                    label: Some("iskra-device"),
+                    required_limits: limits,
+                    ..Default::default()
+                })) {
+                    Ok((device, queue)) => Some(Opened {
+                        surface,
+                        adapter,
+                        device,
+                        queue,
+                    }),
+                    Err(err) => {
+                        refused = Some(err.to_string());
+                        None
+                    }
+                }
             });
-            BackendProbe { instance, opened }
+            BackendProbe {
+                instance,
+                opened,
+                refused,
+            }
         };
-        let is_software = |(_, adapter): &(wgpu::Surface<'static>, wgpu::Adapter)| {
-            adapter.get_info().device_type == wgpu::DeviceType::Cpu
-        };
+        let is_software =
+            |opened: &Opened| opened.adapter.get_info().device_type == wgpu::DeviceType::Cpu;
         let vulkan = open(wgpu::Backends::VULKAN);
-        let (surface, adapter) = match vulkan.opened {
+        let vulkan_found = found(&vulkan);
+        let Opened {
+            surface,
+            adapter,
+            device,
+            queue,
+        } = match vulkan.opened {
             Some(opened) if !is_software(&opened) => opened,
             // Software Vulkan (lavapipe) gives way to GL on real hardware, and to nothing else.
             software => {
                 let gl = catch_quietly(|| open(wgpu::Backends::GL));
                 let found = format!(
-                    "Vulkan: {}; GL: {}",
-                    devices(&vulkan.instance),
-                    gl.as_ref()
-                        .map_or("no EGL driver".to_string(), |gl| devices(&gl.instance)),
+                    "Vulkan: {vulkan_found}; GL: {}",
+                    gl.as_ref().map_or("no EGL driver".to_string(), found),
                 );
                 let opened = gl
                     .and_then(|gl| gl.opened)
@@ -572,11 +620,6 @@ impl GpuRenderer {
             }
         };
 
-        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-            label: Some("iskra-device"),
-            ..Default::default()
-        }))
-        .map_err(|e| format!("cannot create a GPU device: {e}"))?;
         let lost = Arc::new(AtomicBool::new(false));
         device.set_device_lost_callback({
             let lost = Arc::clone(&lost);
