@@ -16,7 +16,7 @@ local M = {
   iskra = "iskra",
   agent = "claude",
   split_ratio = 0.60,
-  agent_pane = nil,
+  opened_pane = nil,
 }
 
 local function in_iskra()
@@ -34,6 +34,17 @@ local function iskra_exec(args)
   return vim.v.shell_error == 0, vim.trim(out)
 end
 
+-- How sure it is that an agent runs in `pane`: 2 for the configured one, 1 for one that reports its
+-- status under a name, nil for anything else, such as the status of a build.
+local function agent_in(pane)
+  local proc = (type(pane.process) == "string" and pane.process or ""):lower()
+  if proc:find(vim.fs.basename(M.agent):lower(), 1, true) then
+    return 2
+  end
+  local status = type(pane.agent) == "table" and pane.agent or {}
+  return type(status.app) == "string" and 1 or nil
+end
+
 local function find_live_agent_pane()
   local ok, raw = iskra_exec({ "layout", "--json" })
   if not ok or raw == "" then
@@ -44,25 +55,18 @@ local function find_live_agent_pane()
     return nil
   end
   local my_pane = tonumber(vim.env.ISKRA_PANE)
-  if M.agent_pane then
-    for _, p in ipairs(layout.panes) do
-      if p.id == M.agent_pane then
-        return M.agent_pane
-      end
-    end
-    M.agent_pane = nil
-  end
+  local best, best_fit = nil, 0
   for _, p in ipairs(layout.panes) do
-    if p.id ~= my_pane then
-      local proc = (type(p.process) == "string" and p.process or ""):lower()
-      local has_agent = p.agent ~= nil and p.agent ~= vim.NIL
-      if proc:find(M.agent:lower(), 1, true) or has_agent then
-        M.agent_pane = p.id
-        return p.id
-      end
+    -- The pane opened here closes with its agent.
+    if p.id == M.opened_pane then
+      return p.id
+    end
+    local fit = p.id ~= my_pane and agent_in(p) or 0
+    if fit > best_fit then
+      best, best_fit = p.id, fit
     end
   end
-  return nil
+  return best
 end
 
 function M.open_or_focus_split()
@@ -79,8 +83,8 @@ function M.open_or_focus_split()
     "split", "-h", "--ratio", tostring(M.split_ratio), "--", M.agent,
   })
   if ok then
-    M.agent_pane = tonumber(out)
-    return M.agent_pane
+    M.opened_pane = tonumber(out)
+    return M.opened_pane
   end
   vim.notify("iskra split failed: " .. out, vim.log.levels.ERROR)
   return nil

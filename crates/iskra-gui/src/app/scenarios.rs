@@ -11175,3 +11175,76 @@ fn a_clicked_notification_shows_its_pane_without_the_inbox_over_it() {
     });
     assert!(h.core().inbox.is_none() && !h.core().show_overlay);
 }
+
+#[test]
+fn neovim_sends_a_selection_to_the_agent_that_runs_now() {
+    let mut h = Harness::start("neovim_sends_a_selection_to_the_agent_that_runs_now");
+    let dir = h.server_dir().to_path_buf();
+    std::fs::write(dir.join("lib.rs"), "one\ntwo\nthree\n").expect("write lib.rs");
+    let agent = dir.join("fake-agent");
+    // Without `exec`: the process keeps the name it is found by.
+    write_script(&agent, "#!/bin/sh\nprintf '\\033[?2004hhello\\n'\ncat\n");
+    let shim = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../contrib/nvim/claudecode-iskra.lua");
+    let init_lua = dir.join("init-agent.lua");
+    let setup = format!(
+        "dofile({:?}).setup({{ agent = {:?}, iskra = {:?} }})\n",
+        shim.to_string_lossy(),
+        agent.to_string_lossy(),
+        workspace_cli().to_string_lossy(),
+    );
+    std::fs::write(&init_lua, setup).expect("write init lua");
+
+    // Before the agent's pane there is one with the status of a build.
+    let build = h.core().focused_pane.expect("attached");
+    h.type_text("printf '\\033]7501;state=working\\033\\\\'; exec cat\n");
+    h.wait_until("the status of the build", |core, _| {
+        let pane = core
+            .layout
+            .as_ref()?
+            .panes
+            .iter()
+            .find(|p| p.pane == build)?;
+        pane.agent.as_ref().map(|_| ())
+    });
+    let new_split = |h: &mut Harness| {
+        let known = h.core().focused_pane;
+        h.key("ctrl+b");
+        h.key("%");
+        h.wait_until("a new pane with focus", |core, _| {
+            core.focused_pane.filter(|pane| Some(*pane) != known)
+        })
+    };
+    let shell = new_split(&mut h);
+    h.type_text(&format!("cd {}; ./fake-agent\n", dir.display()));
+    h.wait_pane(shell, "the agent", |screen| screen.contains("hello"));
+    let editor = new_split(&mut h);
+    let argv: Vec<String> = clean_nvim(&h)
+        .iter()
+        .chain(&["-S".to_string(), init_lua.display().to_string()])
+        .map(|arg| iskra_proto::remote::shell_quote(arg).to_string())
+        .collect();
+    let (dir, argv) = (dir.display(), argv.join(" "));
+    h.type_text(&format!("cd {dir}; {argv} lib.rs\n"));
+    h.wait_screen("the file in Neovim", |screen| screen.contains("three"));
+    h.type_in_program(":2IskraSendSelection\n");
+    h.wait_pane(shell, "the selection", |screen| screen.contains("two"));
+
+    // That agent ends, and its shell is no agent.
+    h.cli_send(&ClientMsg::FocusPane { pane: shell });
+    h.wait_until("focus on the agent", |core, _| {
+        (core.focused_pane == Some(shell)).then_some(())
+    });
+    h.key("ctrl+c");
+    h.wait_prompt();
+    h.cli_send(&ClientMsg::FocusPane { pane: editor });
+    h.wait_until("focus on Neovim", |core, _| {
+        (core.focused_pane == Some(editor)).then_some(())
+    });
+    h.type_in_program(":3IskraSendSelection\n");
+    let opened = h.wait_until("a pane for a new agent", |core, _| {
+        core.focused_pane
+            .filter(|p| ![build, shell, editor].contains(p))
+    });
+    h.wait_pane(opened, "the selection", |screen| screen.contains("three"));
+}
