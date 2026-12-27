@@ -238,9 +238,16 @@ fn forward(
     if let Ok(connected) = connect_handshake(local) {
         return Ok(connected);
     }
+    let spec = format!("{}:{}", local.display(), remote_socket.display());
+    // A master that has this forward already would answer OK and make no socket.
+    let _ = ssh(target)
+        .args(target.control_args(&["-O", "cancel", "-L", &spec]))
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
     // A stale socket left by a master that died.
     let _ = std::fs::remove_file(local);
-    let spec = format!("{}:{}", local.display(), remote_socket.display());
     let status = ssh(target)
         .args(target.control_args(&["-O", "forward", "-L", &spec]))
         .stdin(Stdio::null())
@@ -636,8 +643,15 @@ while [ $# -gt 0 ]; do
 done
 case "$op" in
   check) [ -f "$ctl" ] && kill -0 "$(cat "$ctl")" 2>/dev/null; exit $? ;;
-  forward) ln -s "${fwd#*:}" "${fwd%%:*}"; exit $? ;;
-  exit) kill "$(cat "$ctl")"; rm -f "$ctl"; exit 0 ;;
+  forward)
+    # As OpenSSH does: a forward it has is granted, and nothing is made.
+    grep -qxF "$fwd" "$ctl.fwd" 2>/dev/null && exit 0
+    echo "$fwd" >> "$ctl.fwd"
+    ln -s "${fwd#*:}" "${fwd%%:*}"; exit $? ;;
+  cancel)
+    grep -qxF "$fwd" "$ctl.fwd" 2>/dev/null || exit 255
+    rm -f "$ctl.fwd" "${fwd%%:*}"; exit 0 ;;
+  exit) kill "$(cat "$ctl")"; rm -f "$ctl" "$ctl.fwd"; exit 0 ;;
 esac
 if [ "$master" = 1 ]; then
   nohup sleep 600 >/dev/null 2>&1 &
@@ -738,6 +752,17 @@ exec sh -c "$*"
         close_master(&fx.target(), &fx.local());
         assert!(!master_alive(&fx.target()));
         assert!(!fx.local().exists());
+    }
+
+    #[test]
+    fn a_forward_whose_socket_is_gone_is_made_again() {
+        let fx = Fixture::new("again", PROTOCOL_VERSION);
+        let open = || Tunnel::open(fx.target(), fx.local(), MasterMode::Terminal);
+        drop(open().expect("open"));
+        std::fs::remove_file(fx.local()).unwrap();
+        let again = open();
+        close_master(&fx.target(), &fx.local());
+        again.expect("open again");
     }
 
     #[test]
