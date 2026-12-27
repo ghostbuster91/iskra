@@ -8,7 +8,7 @@
 // With no arguments it tests the whole workspace. cargo's own output goes to FEED.log, and a line
 // with the totals is printed at the end. It exits with cargo's exit code. In an iskra pane it also
 // reports the progress to the sidebar, as the `tests` record of $ISKRA_PANE.
-import { spawn } from "node:child_process";
+import { type ChildProcess, spawn } from "node:child_process";
 import { appendFileSync, createWriteStream, writeFileSync } from "node:fs";
 import { createInterface } from "node:readline";
 
@@ -138,18 +138,21 @@ function flush(): void {
   }
 }
 
+// One after another, or the last `working` could arrive after `clear` and stay for good.
+let sidebarCalls = Promise.resolve();
 function sidebar(args: string[]): void {
   if (!process.env.ISKRA_PANE) {
     return;
   }
-  try {
-    spawn(process.env.ISKRA_BIN ?? "iskra", ["set-status", ...args, "--id", "tests"], { stdio: "ignore" }).on(
-      "error",
-      () => {},
-    );
-  } catch {
-    // The sidebar is extra: the run goes on without it.
-  }
+  sidebarCalls = sidebarCalls.then(
+    () =>
+      new Promise((done) => {
+        // The sidebar is extra: the run goes on without it.
+        spawn(process.env.ISKRA_BIN ?? "iskra", ["set-status", ...args, "--id", "tests"], { stdio: "ignore" })
+          .on("error", () => done())
+          .on("exit", () => done());
+      }),
+  );
 }
 
 const timers = [
@@ -176,6 +179,36 @@ const timers = [
   }, 2000),
 ];
 
+let running: ChildProcess | null = null;
+let stopped = false;
+for (const [signal, number] of [
+  ["SIGHUP", 1],
+  ["SIGINT", 2],
+  ["SIGTERM", 15],
+] as const) {
+  process.on(signal, async () => {
+    if (stopped) {
+      return;
+    }
+    stopped = true;
+    timers.forEach(clearInterval);
+    if (running?.pid) {
+      try {
+        // cargo and the test binary it runs.
+        process.kill(-running.pid, "SIGTERM");
+      } catch {
+        // It has just ended.
+      }
+    }
+    phase = "Stopped";
+    bad = true;
+    flush();
+    sidebar(["clear"]);
+    await sidebarCalls;
+    process.exit(128 + number);
+  });
+}
+
 // Runs cargo and calls `onLine` with each line it and the test binaries print. stdout and stderr
 // share one pipe, so cargo's "Running ..." lines (stderr) stay in order with the tests' results
 // (stdout).
@@ -186,7 +219,10 @@ function cargo(args: string[], onLine: (line: string) => void): Promise<number> 
     const child = spawn("sh", ["-c", `exec cargo ${quoted} 2>&1`], {
       stdio: ["ignore", "pipe", "inherit"],
       env: { ...process.env, CARGO_TERM_COLOR: "never" },
+      // A process group of its own, to stop all of it.
+      detached: true,
     });
+    running = child;
     const lines = createInterface({ input: child.stdout });
     lines.on("line", (line) => {
       rawLog.write(`${line}\n`);
@@ -348,14 +384,20 @@ async function run(): Promise<number> {
   });
 }
 
-let code = await build();
+// A run that was stopped is ended by the handler of the signal.
+async function unlessStopped(code: Promise<number>): Promise<number> {
+  const got = await code;
+  return stopped ? new Promise(() => {}) : got;
+}
+
+let code = await unlessStopped(build());
 if (code !== 0) {
   phase = "Build failed";
   detail = `cargo exited with ${code}`;
   bad = true;
 } else {
   await list();
-  code = await run();
+  code = await unlessStopped(run());
   for (const t of targets.values()) {
     if (t.state === "running") {
       // cargo ended without this target's result line: its binary crashed or was killed.
@@ -374,6 +416,7 @@ if (code !== 0) {
 timers.forEach(clearInterval);
 flush();
 sidebar(["clear"]);
+await sidebarCalls;
 process.stdout.write(
   `${JSON.stringify({ phase, detail, exitCode: code, ...totals(), elapsed: clock(Date.now() - startedAt), failedTests, log: rawLogPath })}\n`,
 );
