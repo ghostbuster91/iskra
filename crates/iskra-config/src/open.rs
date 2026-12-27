@@ -619,6 +619,29 @@ impl OpenConfig {
         }
     }
 
+    /// Whether the rules or the default say what to do with `address`, other than handing it to the
+    /// desktop, which takes only some schemes.
+    pub fn takes_address(&self, address: &str) -> bool {
+        let Some(scheme) = uri_scheme(address) else {
+            return false;
+        };
+        let target = ResolvedTarget::uri(address, &scheme);
+        let to_desktop = |action: &OpenAction| {
+            matches!(
+                action,
+                OpenAction::Use {
+                    builtin: Builtin::Desktop,
+                    ..
+                }
+            )
+        };
+        !to_desktop(&self.default_uri)
+            || self
+                .rules
+                .iter()
+                .any(|r| !to_desktop(&r.action) && r.takes(&target))
+    }
+
     pub fn default_for(&self, kind: TargetKind) -> &OpenAction {
         match kind {
             TargetKind::File => &self.default_file,
@@ -1799,6 +1822,13 @@ use = "desktop"
         assert_eq!(route("mailto:a@work.example").as_deref(), Some("work"));
         assert_eq!(route("mailto:a@b.example"), None);
         assert_eq!(route("https://x.org/pdf"), None);
+
+        // What a click may offer: the desktop takes no scheme but its own.
+        assert!(open.takes_address("mailto:a@work.example"));
+        assert!(open.takes_address("s3://b/report.pdf"));
+        assert!(!open.takes_address("s3://b/key"));
+        assert!(!open.takes_address("vscode://file/x"));
+        assert!(!open.takes_address("not an address"));
     }
 
     #[test]

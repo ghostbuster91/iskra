@@ -2015,7 +2015,7 @@ impl AppCore {
                 self.frames.get(&pane).and_then(|f| {
                     let mouse = &self.config.mouse;
                     let url = link_held
-                        .then(|| flash::plain_url_at(f, row, col))
+                        .then(|| flash::plain_url_at(f, row, col, &self.config.open))
                         .flatten()
                         .map(|url| (url, mouse.link_modifier));
                     url.or_else(|| {
@@ -8258,7 +8258,7 @@ impl AppCore {
                     if let Some((_, _, url)) = self
                         .frames
                         .get(&pane)
-                        .and_then(|f| flash::plain_url_at(f, row, col))
+                        .and_then(|f| flash::plain_url_at(f, row, col, &self.config.open))
                     {
                         self.open_clicked_link(pane, url);
                         return;

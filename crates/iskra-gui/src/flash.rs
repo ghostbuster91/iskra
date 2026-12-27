@@ -15,10 +15,11 @@
 use std::collections::HashSet;
 
 use iskra_config::FlashScope;
+use iskra_config::open::OpenConfig;
 use iskra_proto::PaneId;
 use iskra_vt::{Cell, CellWidth, Frame, ROW_DECOR_LINE};
 
-use crate::links::{PANE_LINK_PREFIX, is_openable_url, linked_pane};
+use crate::links::{is_openable_url, linked_pane};
 
 /// Home-row prioritized single-key label alphabet (lowercase first, uppercase overflow).
 const FLASH_LABELS: &[char] = &[
@@ -734,15 +735,20 @@ fn scan_row_osc8_spans(frame: &Frame, row: u16) -> Vec<(u16, u16, String)> {
 }
 
 /// Return `(start_col, end_col, url)` for a plain-text URL covering `(row, col)` on `frame` that a
-/// click opens: one for the desktop, or a link to a pane. The URL is whole even when a soft wrap
-/// splits it over rows; the columns are the part of it on `row`.
-pub fn plain_url_at(frame: &Frame, row: u16, col: u16) -> Option<(u16, u16, String)> {
+/// click opens: one for the desktop, a link to a pane, or one that `rules` take. The URL is whole
+/// even when a soft wrap splits it over rows; the columns are the part of it on `row`.
+pub fn plain_url_at(
+    frame: &Frame,
+    row: u16,
+    col: u16,
+    rules: &OpenConfig,
+) -> Option<(u16, u16, String)> {
     token_at(frame, row, col, |text| {
         scan_row_urls(text)
             .into_iter()
             .filter(|&(b0, b1)| {
                 let url = &text[b0..b1];
-                is_openable_url(url) || linked_pane(url).is_some()
+                is_openable_url(url) || linked_pane(url).is_some() || rules.takes_address(url)
             })
             .collect()
     })
@@ -911,33 +917,46 @@ fn assign_hint_labels(targets: &mut [FlashTarget], shown: &[FlashTarget]) {
     }
 }
 
-/// What a URL in plain text starts with.
-const URL_SCHEMES: &[&str] = &[
-    "https://",
-    "http://",
-    "ftps://",
-    "ftp://",
-    "file://",
-    "ssh://",
-    "mailto:",
-    PANE_LINK_PREFIX,
-];
+/// Where the addresses in `line` start, and where what follows their scheme does.
+fn url_starts(line: &str) -> Vec<(usize, usize)> {
+    let in_scheme = |c: char| c.is_ascii_alphanumeric() || matches!(c, '+' | '.' | '-');
+    let mailto = line
+        .match_indices("mailto:")
+        .map(|(at, s)| (at, at + s.len()));
+    line.match_indices("://")
+        .filter_map(|(at, s)| {
+            let scheme = &line[..at];
+            let start = scheme.trim_end_matches(in_scheme).len();
+            // `\nhttps://`, as in a quoted string.
+            let start = start + usize::from(scheme[..start].ends_with('\\'));
+            let scheme = scheme.get(start..).unwrap_or_default();
+            // One we know may have something in front: `url.https://`, `git+https://`.
+            let known = KNOWN_SCHEMES.iter().find(|known| {
+                scheme
+                    .strip_suffix(*known)
+                    .is_some_and(|before| !before.ends_with(|c: char| c.is_ascii_alphanumeric()))
+            });
+            let scheme = match known {
+                Some(known) => known,
+                None => scheme.trim_start_matches(|c: char| !c.is_ascii_alphabetic()),
+            };
+            (scheme.len() >= 2).then(|| (at - scheme.len(), at + s.len()))
+        })
+        .chain(mailto)
+        .collect()
+}
+
+/// Schemes that are found behind a `.`, `+` or `-`, which could be part of a scheme.
+const KNOWN_SCHEMES: &[&str] = &["https", "http", "ftps", "ftp", "file", "ssh"];
 
 /// Scan a single line for non-overlapping URLs, preferring longer spans.
 fn scan_row_urls(line: &str) -> Vec<(usize, usize)> {
-    let bytes = line.as_bytes();
     let mut raw: Vec<(usize, usize)> = Vec::new();
-    for scheme in URL_SCHEMES {
-        let mut search_from = 0usize;
-        while let Some(rel) = line[search_from..].find(scheme) {
-            let start = search_from + rel;
-            let end = trim_url_tail(line, start, url_end(bytes, start + scheme.len()));
-            if end > start + scheme.len()
-                && (*scheme != PANE_LINK_PREFIX || linked_pane(&line[start..end]).is_some())
-            {
-                raw.push((start, end));
-            }
-            search_from = end.max(start + 1);
+    for (start, from) in url_starts(line) {
+        let end = trim_url_tail(line, start, url_end(line.as_bytes(), from));
+        let url = &line[start..end];
+        if end > from && (!url.starts_with("iskra://") || linked_pane(url).is_some()) {
+            raw.push((start, end));
         }
     }
     raw.sort_by(|a, b| (b.1 - b.0).cmp(&(a.1 - a.0)).then_with(|| a.0.cmp(&b.0)));
@@ -1251,6 +1270,7 @@ fn is_git_sha(s: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use iskra_config::open::{Builtin, OpenAction};
     use iskra_vt::{CellText, Rgb};
 
     #[test]
@@ -1292,7 +1312,9 @@ mod tests {
         let urls = |line: &str| -> Vec<String> {
             let frame = frame_from_lines(&[line], 120);
             let mut found: Vec<String> = (0..120)
-                .filter_map(|col| plain_url_at(&frame, 0, col).map(|(_, _, url)| url))
+                .filter_map(|col| {
+                    plain_url_at(&frame, 0, col, &OpenConfig::default()).map(|(_, _, url)| url)
+                })
                 .collect();
             found.dedup();
             found
@@ -1323,6 +1345,39 @@ mod tests {
             .map(|t| t.text)
             .collect();
         assert_eq!(hinted_urls, ["iskra://pane/42", "ssh://host"]);
+    }
+
+    #[test]
+    fn an_address_of_any_scheme_is_found_and_clicked_when_a_rule_takes_it() {
+        let found = |line: &str| -> Vec<String> {
+            scan_row_urls(line)
+                .into_iter()
+                .map(|(start, end)| line[start..end].to_string())
+                .collect()
+        };
+        assert_eq!(
+            found("s3://b/k sftp://h/x (postgres://u@h/db), 1.https://a.io mailto:a@b.io"),
+            [
+                "s3://b/k",
+                "sftp://h/x",
+                "postgres://u@h/db",
+                "https://a.io",
+                "mailto:a@b.io"
+            ]
+        );
+        assert_eq!(
+            found(r#"url.https://a.io "x\nhttps://b.io" git+https://c.io c://d ://e f://"#),
+            ["https://a.io", "https://b.io", "https://c.io"]
+        );
+
+        let frame = frame_from_lines(&["get s3://b/k"], 20);
+        let mut rules = OpenConfig::default();
+        assert_eq!(plain_url_at(&frame, 0, 6, &rules), None);
+        rules.default_uri = OpenAction::builtin(Builtin::Yank);
+        assert_eq!(
+            plain_url_at(&frame, 0, 6, &rules),
+            Some((4, 11, "s3://b/k".to_string()))
+        );
     }
 
     #[test]
@@ -1499,20 +1554,21 @@ mod tests {
             90,
         );
         // Inside first URL (balanced parens kept, outer closing paren trimmed).
-        let (s, e, u) = plain_url_at(&frame, 0, 10).expect("first url");
+        let (s, e, u) = plain_url_at(&frame, 0, 10, &OpenConfig::default()).expect("first url");
         assert_eq!(u, "https://example.org/a_(b)");
         assert_eq!((s, e), (5, 29));
         // Outer closing paren is outside the URL.
-        assert_eq!(plain_url_at(&frame, 0, 30), None);
+        assert_eq!(plain_url_at(&frame, 0, 30, &OpenConfig::default()), None);
         // Hovering over the nested `http://b.com` query value resolves the full outer URL.
-        let (_, _, nested) = plain_url_at(&frame, 0, 62).expect("outer url");
+        let (_, _, nested) =
+            plain_url_at(&frame, 0, 62, &OpenConfig::default()).expect("outer url");
         assert_eq!(nested, "https://a.com/?next=http://b.com");
         // Non-openable scheme `ssh://` is not advertised for Ctrl+click.
-        assert_eq!(plain_url_at(&frame, 0, 74), None);
+        assert_eq!(plain_url_at(&frame, 0, 74, &OpenConfig::default()), None);
         // IPv6 bracketed URL and mailto.
-        let (_, _, ipv6) = plain_url_at(&frame, 1, 10).expect("ipv6 url");
+        let (_, _, ipv6) = plain_url_at(&frame, 1, 10, &OpenConfig::default()).expect("ipv6 url");
         assert_eq!(ipv6, "http://[::1]:8080/healthz");
-        let (_, _, mail) = plain_url_at(&frame, 1, 40).expect("mailto");
+        let (_, _, mail) = plain_url_at(&frame, 1, 40, &OpenConfig::default()).expect("mailto");
         assert_eq!(mail, "mailto:hi@example.org");
     }
 
@@ -1693,10 +1749,16 @@ mod tests {
     fn a_plain_url_under_the_pointer_is_whole_on_either_row_of_a_soft_wrap() {
         let frame = wrapped_frame(&["see https://example.", "org/docs/a and more"], 20, &[1]);
         let url = "https://example.org/docs/a".to_string();
-        assert_eq!(plain_url_at(&frame, 0, 10), Some((4, 19, url.clone())));
-        assert_eq!(plain_url_at(&frame, 1, 2), Some((0, 9, url)));
-        assert_eq!(plain_url_at(&frame, 0, 1), None);
-        assert_eq!(plain_url_at(&frame, 1, 12), None);
+        assert_eq!(
+            plain_url_at(&frame, 0, 10, &OpenConfig::default()),
+            Some((4, 19, url.clone()))
+        );
+        assert_eq!(
+            plain_url_at(&frame, 1, 2, &OpenConfig::default()),
+            Some((0, 9, url))
+        );
+        assert_eq!(plain_url_at(&frame, 0, 1, &OpenConfig::default()), None);
+        assert_eq!(plain_url_at(&frame, 1, 12, &OpenConfig::default()), None);
     }
 
     #[test]
