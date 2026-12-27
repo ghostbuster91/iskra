@@ -1459,6 +1459,53 @@ fn copy_mode_yanks_a_line_from_the_keyboard() {
 }
 
 #[test]
+fn a_selection_stays_on_its_text_when_old_scrollback_is_dropped() {
+    let mut h = Harness::start_with_server_config(
+        "a_selection_stays_on_its_text_when_old_scrollback_is_dropped",
+        "[terminal]\nscrollback_lines = 1500\n",
+    );
+    // The scrollback is full, so more output drops some of it, but not the marked lines.
+    h.type_text(&format!(
+        "clear; seq 1 3000; echo first-line; echo second-line; \
+         until [ -e '{}/go' ]; do sleep 0.05; done; seq 5001 6000\n",
+        h.server_dir().display()
+    ));
+    h.wait_line("second-line");
+    let total = |core: &super::AppCore| {
+        let pane = core.focused_pane?;
+        Some(core.pane_scrollbars.get(&pane)?.total)
+    };
+    h.key("ctrl+shift+x");
+    h.wait_until("copy mode", |core, _| core.copy_mode.as_ref().map(|_| ()));
+    h.type_text("kVk");
+    let selected = |core: &super::AppCore| {
+        let cm = core.copy_mode.as_ref()?;
+        Some((cm.visual.as_ref()?.anchor.0, cm.cursor.0))
+    };
+    let (anchor, cursor) = selected(h.core()).expect("a selection");
+    assert_eq!(anchor, cursor + 1);
+    let before = total(h.core()).expect("a scrollbar");
+
+    std::fs::write(h.server_dir().join("go"), "").expect("write");
+    h.wait_until("rows to be dropped", |core, _| {
+        let (anchor_now, cursor_now) = selected(core)?;
+        (anchor_now < anchor && cursor_now + 1 == anchor_now).then_some(())
+    });
+    h.wait_until("all of the output", |core, _| {
+        // 1000 lines came, and the total did not grow by as many.
+        let grown = total(core)?.checked_add(anchor)? - before - selected(core)?.0;
+        (grown >= 1000).then_some(())
+    });
+    h.type_text("y");
+    h.wait_until("the selected lines on the clipboard", |_, effects| {
+        let copied = clipboard_sets(effects);
+        let copied = copied.last()?;
+        assert_eq!(copied.trim(), "first-line\nsecond-line");
+        Some(())
+    });
+}
+
+#[test]
 fn the_leader_key_then_an_arrow_enters_copy_mode_moving_that_way() {
     let mut h = Harness::start("the_leader_key_then_an_arrow_enters_copy_mode_moving_that_way");
     // Split, so that a focus move would show, and put the cursor away from every edge.

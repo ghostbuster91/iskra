@@ -556,6 +556,20 @@ impl CopyMode {
         self.ensure_cursor_visible_cmd(frame, sb)
     }
 
+    /// The pane's rows are `by` rows further down now (up when negative): old ones above them were
+    /// dropped. Everything that names a row stays on its text.
+    pub fn rows_moved(&mut self, by: i64) {
+        let selections = [&mut self.visual, &mut self.last_mouse_selection];
+        let anchors = selections.into_iter().flatten().map(|v| &mut v.anchor.0);
+        let matches = self.search.matches.iter_mut().map(|m| &mut m.row);
+        for row in anchors
+            .chain(matches)
+            .chain([&mut self.cursor.0, &mut self.search.origin.0])
+        {
+            *row = row.saturating_add_signed(by);
+        }
+    }
+
     /// Clamp cursor/selection to this pane's current dimensions and refresh active Flash targets.
     pub fn on_frame_updated(&mut self, frame: &Frame, sb: WireScrollbar, peers: &[FlashView<'_>]) {
         let max_row = sb.total.saturating_sub(1);

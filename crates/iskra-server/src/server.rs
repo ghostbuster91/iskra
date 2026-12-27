@@ -2128,6 +2128,9 @@ impl ServerState {
                 around,
             } => {
                 const MAX_SEARCH_MATCHES: usize = 4096;
+                let around = (self.row_of_client(client_id, pane, around.0), around.1);
+                // The rows in the answer count from where the client then knows them to be.
+                self.refresh_client_view(client_id, pane);
                 if let Some(p) = self.panes.get(&pane) {
                     let (matches, truncated) = p.terminal.search_scrollback(
                         &query,
@@ -2269,6 +2272,8 @@ impl ServerState {
                 yank,
                 source,
             } => {
+                let at_row = at_row.map(|row| self.row_of_client(client_id, pane, row));
+                self.refresh_client_view(client_id, pane);
                 if let Some(p) = self.panes.get(&pane) {
                     let (range, text, turn) = resolve_block(p, at_row, yank, source);
                     if self.debug_osc {
@@ -4341,9 +4346,9 @@ impl ServerState {
             } => match self.panes.get(&pane) {
                 Some(p) => {
                     let text = p.terminal.extract_screen_range(
-                        start_row,
+                        self.row_of_client(client_id, pane, start_row),
                         start_col,
-                        end_row,
+                        self.row_of_client(client_id, pane, end_row),
                         end_col,
                         wire_selection_mode_to_extract(mode),
                     );
@@ -4547,7 +4552,9 @@ impl ServerState {
             ScrollTo::Delta(delta) => from.saturating_add_signed(delta as i64),
             ScrollTo::Top => 0,
             ScrollTo::Bottom => bottom,
-            ScrollTo::Row(row) => row,
+            ScrollTo::Row(row) => view.as_ref().map_or(row, |v| {
+                row.saturating_add_signed(v.unseen_move(&pane.terminal))
+            }),
             ScrollTo::Stop(stop, delta) => pane
                 .terminal
                 .jump_target_among(from, delta, |row| pane.stop_from(stop, row, delta))
@@ -4813,7 +4820,7 @@ impl ServerState {
         let kitty_flags = pane.terminal.kitty_keyboard_flags();
         let mouse_tracking = pane.terminal.mouse_tracking_enabled();
         let title = (!pane.title.is_empty()).then(|| pane.title.clone());
-        let update = if rows_changed {
+        let mut update = if rows_changed {
             let forced = refresh == ViewRefresh::Forced;
             view.sends_rows(&pane.terminal);
             let top = view.top(&pane.terminal);
@@ -4872,6 +4879,7 @@ impl ServerState {
                 None,
             )
         };
+        update.rows_moved = view.take_moved();
         self.send_pane_frame_to_client(client_id, update);
         ViewOutcome::Sent
     }
@@ -4962,6 +4970,18 @@ impl ServerState {
                 == ViewOutcome::Follows
         {
             self.send_full_frame_to_viewers(pane_id);
+        }
+    }
+
+    /// Absolute screen row of what `client_id` knows as row `row` of `pane_id`.
+    fn row_of_client(&self, client_id: ClientId, pane_id: PaneId, row: u64) -> u64 {
+        let view = self
+            .clients
+            .get(&client_id)
+            .and_then(|c| c.scrolled.get(&pane_id));
+        match (view, self.panes.get(&pane_id)) {
+            (Some(view), Some(pane)) => row.saturating_add_signed(view.unseen_move(&pane.terminal)),
+            _ => row,
         }
     }
 

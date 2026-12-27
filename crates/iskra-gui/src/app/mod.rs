@@ -3953,6 +3953,9 @@ impl AppCore {
                 }
                 let sb = upd.scrollbar;
                 self.pane_scrollbars.insert(pane_id, sb);
+                if upd.rows_moved != 0 {
+                    self.rows_moved(pane_id, upd.rows_moved);
+                }
                 self.pane_mouse_tracking.insert(pane_id, upd.mouse_tracking);
                 if self.focused_pane == Some(pane_id) {
                     self.kitty_flags = upd.kitty_flags;
@@ -4109,6 +4112,23 @@ impl AppCore {
                     self.request_redraw();
                 }
             }
+        }
+    }
+
+    /// The rows of the scrolled view of `pane` have other numbers now
+    /// (`WireFrameUpdate::rows_moved`).
+    fn rows_moved(&mut self, pane: PaneId, by: i64) {
+        if let Some(cm) = self.copy_mode.as_mut().filter(|cm| cm.pane == pane) {
+            cm.rows_moved(by);
+        }
+        if let Some(drag) = self.mouse_drag.as_mut().filter(|d| d.pane == pane) {
+            drag.anchor.0 = drag.anchor.0.saturating_add_signed(by);
+        }
+        if let Some((lines, _)) = self.yank_highlight.as_mut()
+            && lines.pane == pane
+        {
+            lines.start_row = lines.start_row.saturating_add_signed(by);
+            lines.end_row = lines.end_row.saturating_add_signed(by);
         }
     }
 

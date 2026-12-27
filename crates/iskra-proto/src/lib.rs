@@ -32,7 +32,7 @@ use serde::{Deserialize, Serialize};
 
 /// Wire protocol version. Bump on any change to the encoding of `ClientMsg`/`ServerMsg` (outside
 /// the frozen prefix described on [`ClientMsg`]); the socket filename embeds it.
-pub const PROTOCOL_VERSION: u32 = 74;
+pub const PROTOCOL_VERSION: u32 = 75;
 
 /// Reason a program is in the `Waiting`/`blocked` state (OSC 7501 `kind=` parameter).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -1345,6 +1345,10 @@ pub struct WireFrameUpdate {
     /// When the shell commands visible in this pane's viewport ran, newest first, as far as the
     /// shell marks them (`OSC 133`). `None` and `Some(vec![])` as for `placements`.
     pub command_times: Option<Vec<WireCommandTime>>,
+    /// How far the rows of the client's own scrolled view have moved since the last update for it:
+    /// negative when rows above them were dropped. Absolute rows the client remembers (a cursor, a
+    /// selection) have moved as far. `0` for a client that follows the pane.
+    pub rows_moved: i64,
 }
 
 /// When a shell command ran, for the row its prompt starts on.
@@ -3155,6 +3159,7 @@ mod tests {
                     exit_code: Some(-1),
                 },
             }]),
+            rows_moved: -3,
         });
         let mut wire = Vec::new();
         encode_frame(&msg, &mut wire).unwrap();

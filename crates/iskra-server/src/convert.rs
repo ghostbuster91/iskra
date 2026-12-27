@@ -386,6 +386,7 @@ pub fn dirty_frame_to_wire(
         rows_blob,
         placements,
         command_times: None,
+        rows_moved: 0,
     }
 }
 

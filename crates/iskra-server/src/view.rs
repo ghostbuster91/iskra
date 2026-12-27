@@ -62,6 +62,9 @@ pub(crate) struct ScrolledView {
     mark: Option<MarkId>,
     /// Absolute screen row of the view's top when it was last placed.
     top_row: u64,
+    /// How far the rows have moved that the client was not told of
+    /// (`WireFrameUpdate::rows_moved`).
+    moved: i64,
     /// Whether the rows the client was last sent reached into the active area. Those can have
     /// changed after that and before they became history.
     sent_live_rows: bool,
@@ -91,6 +94,7 @@ impl ScrolledView {
         Self {
             mark: term.mark_screen_row(top),
             top_row: top,
+            moved: 0,
             sent_live_rows: true,
             alternate: term.is_alternate_screen(),
             shadow,
@@ -103,6 +107,7 @@ impl ScrolledView {
 
     /// Put the view's top on the absolute screen row `top`.
     pub(crate) fn set_top(&mut self, term: &mut Terminal, top: u64) {
+        self.moved = self.unseen_move(term);
         self.release(term);
         self.mark = term.mark_screen_row(top);
         self.top_row = top;
@@ -114,6 +119,17 @@ impl ScrolledView {
         if let Some(mark) = self.mark.take() {
             term.release_mark(mark);
         }
+    }
+
+    /// How far the rows have moved from where the client knows them.
+    pub(crate) fn unseen_move(&self, term: &Terminal) -> i64 {
+        let row = self.mark.and_then(|m| term.mark_row(m));
+        self.moved + row.map_or(0, |row| row.wrapping_sub(self.top_row) as i64)
+    }
+
+    /// [`Self::unseen_move`] as of the last [`Self::place`], for a frame about to be sent.
+    pub(crate) fn take_moved(&mut self) -> i64 {
+        std::mem::take(&mut self.moved)
     }
 
     /// The rows under the view, placed just now, are about to be sent.
@@ -152,7 +168,10 @@ impl ScrolledView {
             moved = true;
         } else if let Some(mark) = self.mark {
             match term.mark_row(mark) {
-                Some(row) => self.top_row = row,
+                Some(row) => {
+                    self.moved = self.unseen_move(term);
+                    self.top_row = row;
+                }
                 None => {
                     self.release(term);
                     // Rows discarded from under the view leave it at the top of what is left.
@@ -190,7 +209,8 @@ impl ScrolledView {
         title: &str,
     ) -> bool {
         self.sent.as_ref().is_some_and(|sent| {
-            sent.cols == frame.cols
+            self.moved == 0
+                && sent.cols == frame.cols
                 && sent.rows == frame.rows
                 && sent.default_fg == frame.default_fg
                 && sent.default_bg == frame.default_bg
@@ -239,7 +259,8 @@ impl ScrolledView {
     ) -> Option<(DirtyFrame, Scrollbar)> {
         let top = self.top_row;
         let sent = self.sent.as_mut()?;
-        if sent.top == top
+        if self.moved == 0
+            && sent.top == top
             && sent.total == total
             && sent.kitty_flags == kitty_flags
             && sent.mouse_tracking == mouse_tracking
