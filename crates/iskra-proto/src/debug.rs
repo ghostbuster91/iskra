@@ -131,6 +131,7 @@ impl ClientMsg {
             Self::HostRequestDone { .. } => "HostRequestDone",
             Self::ResendImages => "ResendImages",
             Self::RespondPaneRpc { .. } => "RespondPaneRpc",
+            Self::SendKeys { .. } => "SendKeys",
         }
     }
 

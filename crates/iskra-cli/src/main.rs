@@ -350,68 +350,6 @@ fn with_return(mut text: String) -> String {
     text
 }
 
-/// Translate tmux-style key names (`Enter`, `Tab`, `Esc`, `C-c`, `Up`, etc.) into terminal bytes.
-pub(crate) fn encode_named_key(token: &str) -> Vec<u8> {
-    match token {
-        "Enter" | "Return" | "CR" => b"\r".to_vec(),
-        "Tab" => b"\t".to_vec(),
-        "BTab" | "S-Tab" => b"\x1b[Z".to_vec(),
-        "Escape" | "Esc" => b"\x1b".to_vec(),
-        "BSpace" | "Backspace" => vec![0x7f],
-        "Space" => b" ".to_vec(),
-        "Up" => b"\x1b[A".to_vec(),
-        "Down" => b"\x1b[B".to_vec(),
-        "Right" => b"\x1b[C".to_vec(),
-        "Left" => b"\x1b[D".to_vec(),
-        "Home" => b"\x1b[H".to_vec(),
-        "End" => b"\x1b[F".to_vec(),
-        "DC" | "Delete" => b"\x1b[3~".to_vec(),
-        "PPage" | "PageUp" => b"\x1b[5~".to_vec(),
-        "NPage" | "PageDown" => b"\x1b[6~".to_vec(),
-        "IC" | "Insert" => b"\x1b[2~".to_vec(),
-        "F1" => b"\x1bOP".to_vec(),
-        "F2" => b"\x1bOQ".to_vec(),
-        "F3" => b"\x1bOR".to_vec(),
-        "F4" => b"\x1bOS".to_vec(),
-        "F5" => b"\x1b[15~".to_vec(),
-        "F6" => b"\x1b[17~".to_vec(),
-        "F7" => b"\x1b[18~".to_vec(),
-        "F8" => b"\x1b[19~".to_vec(),
-        "F9" => b"\x1b[20~".to_vec(),
-        "F10" => b"\x1b[21~".to_vec(),
-        "F11" => b"\x1b[23~".to_vec(),
-        "F12" => b"\x1b[24~".to_vec(),
-        other => {
-            if let Some(rest) = other
-                .strip_prefix("C-")
-                .or_else(|| other.strip_prefix("c-"))
-                && rest.len() == 1
-            {
-                let b = rest.as_bytes()[0].to_ascii_lowercase();
-                if b.is_ascii_lowercase() {
-                    return vec![b - b'a' + 1];
-                }
-                if b == b'[' {
-                    return vec![0x1b];
-                }
-                if b == b']' {
-                    return vec![0x1d];
-                }
-            }
-            if let Some(rest) = other
-                .strip_prefix("M-")
-                .or_else(|| other.strip_prefix("m-"))
-                && !rest.is_empty()
-            {
-                let mut out = vec![0x1b];
-                out.extend_from_slice(rest.as_bytes());
-                return out;
-            }
-            other.as_bytes().to_vec()
-        }
-    }
-}
-
 /// What the layout's `<agent>` pane runs.
 pub(crate) enum AgentLaunch<'a> {
     /// A fresh agent: `<agent>` expands to this command (shell words); `prompt` is appended.
@@ -2591,20 +2529,11 @@ fn main() {
             let overview = get_overview_or_fail(&socket);
             let pane = resolve_single_pane(&overview, &target)
                 .unwrap_or_else(|(code, msg)| fail_code(code, msg));
-            let mut raw = Vec::new();
-            for tok in &args[2..] {
-                raw.extend_from_slice(&encode_named_key(tok));
-            }
-            let text = String::from_utf8_lossy(&raw).into_owned();
             match rpc(
                 &socket,
-                ClientMsg::SendText {
+                ClientMsg::SendKeys {
                     pane,
-                    text,
-                    refuse_if_waiting: false,
-                    bracketed: false,
-                    require_bracketed: false,
-                    require_agent: false,
+                    keys: args[2..].to_vec(),
                 },
             ) {
                 Ok(ServerMsg::Ok) => {}
@@ -3088,16 +3017,6 @@ mod tests {
         assert_eq!(with_return("a\nb\n".to_string()), "a\nb\r");
         assert_eq!(with_return("a\r\n".to_string()), "a\r");
         assert_eq!(with_return(String::new()), "\r");
-    }
-
-    #[test]
-    fn encodes_named_keys_and_ctrl_chords() {
-        assert_eq!(encode_named_key("Enter"), b"\r");
-        assert_eq!(encode_named_key("Escape"), b"\x1b");
-        assert_eq!(encode_named_key("C-c"), vec![0x03]);
-        assert_eq!(encode_named_key("C-d"), vec![0x04]);
-        assert_eq!(encode_named_key("Up"), b"\x1b[A");
-        assert_eq!(encode_named_key("hello"), b"hello");
     }
 
     #[test]

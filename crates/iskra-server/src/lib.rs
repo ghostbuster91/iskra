@@ -18,6 +18,7 @@ pub mod convert;
 mod history;
 pub mod inbox;
 mod kept;
+mod key_names;
 pub mod kitty;
 pub mod layout;
 pub mod nvim;

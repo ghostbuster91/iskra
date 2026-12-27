@@ -29,14 +29,14 @@ use iskra_proto::{
     SessionId, SessionInfo, SessionOverview, SplitAxis, TabId, TabInfo, TabOverview, UiPromptId,
     WireAgentReport, WireAgentSession, WireAgentState, WireAgentStatus, WireBlockSource,
     WireBlockedKind, WireEditorCandidate, WireEvent, WireEventKind, WireHistoryEntry, WireHostOp,
-    WireInboxSnapshot, WireJumpStop, WireKeyAction, WireKeyEvent, WireMailDelivery, WireMailKind,
-    WireMailMessage, WireNote, WireOpenOutcome, WirePaneRpcResult, WirePassthrough, WireReply,
-    WireRequest, WireRunOutput, WireSessionCwd, WireTurnMeta, WireTurnOp, WireUiPromptKind,
-    WireUiPromptResult, WireViewport, check_pane_env,
+    WireInboxSnapshot, WireJumpStop, WireMailDelivery, WireMailKind, WireMailMessage, WireNote,
+    WireOpenOutcome, WirePaneRpcResult, WirePassthrough, WireReply, WireRequest, WireRunOutput,
+    WireSessionCwd, WireTurnMeta, WireTurnOp, WireUiPromptKind, WireUiPromptResult, WireViewport,
+    check_pane_env,
 };
 use iskra_vt::{
-    DirtyFrame, ExtractMode, KittyGraphicsOptions, MarkId, Terminal, TerminalEvent, Theme,
-    TurnMessage,
+    DirtyFrame, ExtractMode, KeyAction, KeyInput, KittyGraphicsOptions, MarkId, Terminal,
+    TerminalEvent, Theme, TurnMessage,
 };
 
 use crate::commands::{PaneCommands, SentTimes};
@@ -49,6 +49,7 @@ use crate::convert::{
 use crate::history::{Asker, FromThread, Recorder, Report, ShellAnswer, ShellId, ShellSearch};
 use crate::inbox::{InboxStore, NewMail, NewQuestion, format_mail_pty_payload};
 use crate::kept::{KeptPanes, SessionLayout, TabLayout};
+use crate::key_names::NamedKey;
 use crate::kitty::{ClientImages, PaneKitty, graphics_options};
 use crate::layout::{RemoveOutcome, SplitNode, centered_popup_rect};
 use crate::outputs::{self, ListedOutputs};
@@ -2050,7 +2051,16 @@ impl ServerState {
                     self.broadcast_layout_and_frames(sid, true);
                 }
             }
-            ClientMsg::KeyInput { pane, event } => self.write_key(client_id, pane, &event),
+            ClientMsg::KeyInput { pane, event } => {
+                self.write_key(client_id, pane, &wire_to_key_input(&event));
+            }
+            ClientMsg::SendKeys { pane, keys } => {
+                let reply = match self.send_keys(client_id, pane, &keys) {
+                    Ok(()) => ServerMsg::Ok,
+                    Err(message) => ServerMsg::Error { message },
+                };
+                self.send_to_client(client_id, &reply);
+            }
             ClientMsg::MouseInput { pane, event } => {
                 if let Some(p) = self.panes.get_mut(&pane) {
                     let input = wire_to_mouse_input(&event);
@@ -4495,31 +4505,60 @@ impl ServerState {
     /// Encode `event` with `pane`'s live keyboard modes and write it to the PTY. `client_id`,
     /// who pressed the key, is taken back to the bottom of the pane; nobody else is. A key the
     /// pane is not sent, such as a lone Ctrl that starts a binding, moves nobody.
-    fn write_key(&mut self, client_id: ClientId, pane: PaneId, event: &WireKeyEvent) {
+    /// Whether the pane took it. A key that means nothing to its program counts as taken.
+    fn write_key(&mut self, client_id: ClientId, pane: PaneId, input: &KeyInput<'_>) -> bool {
         let Some(p) = self.panes.get_mut(&pane) else {
-            return;
+            return false;
         };
-        let input = wire_to_key_input(event);
         p.terminal
-            .encode_key_into(&input, &mut self.key_encode_scratch);
+            .encode_key_into(input, &mut self.key_encode_scratch);
         if self.key_encode_scratch.is_empty() {
-            return;
+            return true;
         }
         // Before the write: the way back sends a frame, which would clear the flush request
         // that echoes this key at once.
-        if self.scrolled_views > 0
-            && matches!(event.action, WireKeyAction::Press | WireKeyAction::Repeat)
-        {
+        if self.scrolled_views > 0 && matches!(input.action, KeyAction::Press | KeyAction::Repeat) {
             self.scroll_client_view(client_id, pane, ScrollTo::Bottom);
         }
-        if let Some(p) = self.panes.get_mut(&pane) {
-            p.pty.queue_write(&self.key_encode_scratch);
-            p.last_input = Some(Instant::now());
-            p.immediate_flush_requested = true;
-            if self.debug_render {
-                p.perf.key_inputs += 1;
+        let Some(p) = self.panes.get_mut(&pane) else {
+            return false;
+        };
+        let queued = p.pty.queue_write(&self.key_encode_scratch);
+        p.last_input = Some(Instant::now());
+        p.immediate_flush_requested = true;
+        if self.debug_render {
+            p.perf.key_inputs += 1;
+        }
+        queued
+    }
+
+    /// `iskra send-keys`: press the named keys, and type what names none.
+    fn send_keys(
+        &mut self,
+        client_id: ClientId,
+        pane: PaneId,
+        keys: &[String],
+    ) -> Result<(), String> {
+        for name in keys {
+            let queued = if let Some(key) = NamedKey::parse(name) {
+                // The release is for programs that asked to be told of it.
+                self.write_key(client_id, pane, &key.input(KeyAction::Press))
+                    && self.write_key(client_id, pane, &key.input(KeyAction::Release))
+            } else if let Some(p) = self.panes.get_mut(&pane) {
+                p.last_input = Some(Instant::now());
+                p.immediate_flush_requested = true;
+                p.pty.queue_write(name.as_bytes())
+            } else {
+                false
+            };
+            if !self.panes.contains_key(&pane) {
+                return Err(format!("pane {} not found", pane.0));
+            }
+            if !queued {
+                return Err(format!("pane {} input buffer is full", pane.0));
             }
         }
+        Ok(())
     }
 
     /// Move `client_id`'s view of `pane_id`, and send that client what the view now shows.
@@ -5014,7 +5053,7 @@ impl ServerState {
             .and_then(|p| p.pty.foreground_process())
             .is_some_and(|comm| runs_program(&comm, &pt.programs));
         if wants_key {
-            self.write_key(client_id, pane, &pt.key);
+            self.write_key(client_id, pane, &wire_to_key_input(&pt.key));
         }
         wants_key
     }
@@ -13509,6 +13548,32 @@ mod tests {
         );
         type_line(&mut ctl, pane, "");
         watcher.pump_until("the finished update", |w| w.shows("HALF WHOLE"));
+    }
+
+    #[test]
+    fn named_keys_are_pressed_in_the_mode_the_program_asked_for() {
+        let srv = TestServer::start();
+        let mut ctl = srv.connect();
+        // Application cursor keys, as ncurses asks for.
+        let script = "stty -echo -icanon; printf '\\033[?1hREADY\\n'; \
+            dd bs=1 count=6 2>/dev/null | od -An -c; read _";
+        let mut watcher = watched_script(&srv, &mut ctl, script);
+        let keys = ["Up", "ab", "Enter"].map(str::to_string).to_vec();
+        let pane = watcher.pane;
+        assert_eq!(
+            rpc(&mut ctl, &ClientMsg::SendKeys { pane, keys }),
+            ServerMsg::Ok
+        );
+        watcher.pump_until("the bytes", |w| {
+            w.rows
+                .iter()
+                .any(|r| r.split_whitespace().eq(["033", "O", "A", "a", "b", "\\n"]))
+        });
+        let gone = ClientMsg::SendKeys {
+            pane: PaneId(9999),
+            keys: vec!["Up".to_string()],
+        };
+        assert!(matches!(rpc(&mut ctl, &gone), ServerMsg::Error { .. }));
     }
 
     #[test]

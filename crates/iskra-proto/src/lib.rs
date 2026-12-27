@@ -2162,6 +2162,12 @@ pub enum ClientMsg {
     /// This client no longer has the Kitty images it was sent (a GPU reset took its textures):
     /// send them again. No reply.
     ResendImages,
+    /// Press keys in the pane one after the other, by their tmux names (`Enter`, `C-c`, `M-Up`).
+    /// Anything that names no key is typed as text. Answered with [`ServerMsg::Ok`].
+    SendKeys {
+        pane: PaneId,
+        keys: Vec<String>,
+    },
 }
 
 /// What `iskra connect-host` / `disconnect-host` ask a window to do with a host.

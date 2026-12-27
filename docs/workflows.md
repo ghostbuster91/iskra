@@ -526,8 +526,9 @@ iskra resize-session t 60x20                          # then check how the TUI r
   50 ms until it contains `TEXT` (plain substring) and, with `--stable`, hasn't changed for `MS`.
   `--stable` alone waits for the screen to go quiet. Exit codes: `0` matched, `124` timeout, `7` pane gone.
 - **`send-keys`** accepts tmux-style names (`Enter`, `Esc`, `Tab`, `C-c`, `M-x`, arrows, `Home`/`End`,
-  `PageUp`/`PageDown`, `Insert`/`Delete`, `F1`–`F12`); anything else is sent as text. Keys use legacy
-  xterm encodings.
+  `PageUp`/`PageDown`, `Insert`/`Delete`, `F1`–`F12`); anything else is sent as text. `C-`,
+  `M-` and `S-` go in front of any of them (`C-Space`, `M-Enter`, `C-Up`). The program gets each key as
+  if it was pressed in the pane: application cursor keys and the Kitty keyboard protocol are followed.
 - Target the session's first tab as `t:1`, or use the pane id printed by `new-session` (`%7`).
 
 ---
