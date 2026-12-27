@@ -34,6 +34,8 @@ pub trait ScriptHost {
     fn wait(&mut self, wait: WaitRequest) -> Result<WaitOutcome, String>;
     fn open_events(&mut self, sub: EventSub) -> Result<u64, String>;
     fn next_event(&mut self, sub_id: u64) -> Result<Option<WireEvent>, String>;
+    /// The script is done with a stream, which may have ended by itself.
+    fn close_events(&mut self, sub_id: u64);
     /// `iskra.open(...)`: route a target through `[open]`.
     fn open(&mut self, req: OpenRequest) -> Result<OpenReport, String>;
     /// What a config's Lua asked of a window there is not (`iskra.window.*` in an opener run by
@@ -82,6 +84,10 @@ pub fn drive(
             }
             HostRequest::NextEvent { sub_id } => {
                 host.next_event(sub_id).map_or_else(failed, Resume::Event)
+            }
+            HostRequest::CloseEvents { sub_id } => {
+                host.close_events(sub_id);
+                Resume::Reply(WireReply::Ok)
             }
             HostRequest::Open(req) => host.open(req).map_or_else(failed, Resume::Opened),
         };

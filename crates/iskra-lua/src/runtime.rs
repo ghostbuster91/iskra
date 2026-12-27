@@ -288,7 +288,12 @@ pub enum HostRequest {
     /// Open a filtered event stream (`iskra do` only); resume with [`Resume::EventSub`].
     OpenEvents(EventSub),
     /// Read the next event from an open stream (`iskra do` only); resume with [`Resume::Event`].
-    NextEvent { sub_id: u64 },
+    NextEvent {
+        sub_id: u64,
+    },
+    CloseEvents {
+        sub_id: u64,
+    },
     /// Open a target through `[open]`; resume with [`Resume::Opened`].
     Open(OpenRequest),
 }
@@ -1310,6 +1315,7 @@ fn host_table(lua: &Lua, shared: &Rc<Shared>) -> mlua::Result<Table> {
     add("wait", build_wait)?;
     add("open_events", build_open_events)?;
     add("next_event", build_next_event)?;
+    add("close_events", build_close_events)?;
     add("input", |_, args| build_input(args))?;
     add("pick", |_, args| build_pick(args))?;
     add("open", |_, args| build_open(args))?;
@@ -2025,13 +2031,26 @@ fn build_next_event(shared: &Shared, args: MultiValue) -> Result<Pending, String
     if !shared.script_mode {
         return Err("only available in `iskra do`".into());
     }
-    let Some(sub_id) = args.into_iter().next().and_then(|v| positive_id(&v)) else {
-        return Err("invalid event subscription handle".into());
-    };
     Ok(Pending {
-        request: HostRequest::NextEvent { sub_id },
+        request: HostRequest::NextEvent {
+            sub_id: event_subscription(args)?,
+        },
         answer: Answer::Event,
     })
+}
+
+fn build_close_events(_: &Shared, args: MultiValue) -> Result<Pending, String> {
+    Ok(Pending {
+        request: HostRequest::CloseEvents {
+            sub_id: event_subscription(args)?,
+        },
+        answer: Answer::Nothing,
+    })
+}
+
+fn event_subscription(args: MultiValue) -> Result<u64, String> {
+    let handle = args.into_iter().next().and_then(|v| positive_id(&v));
+    handle.ok_or_else(|| "invalid event subscription handle".into())
 }
 
 fn build_input(args: MultiValue) -> Result<Pending, String> {

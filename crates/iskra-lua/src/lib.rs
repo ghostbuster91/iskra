@@ -1327,6 +1327,7 @@ return {}
             fn next_event(&mut self, _: u64) -> Result<Option<iskra_proto::WireEvent>, String> {
                 Ok(self.events.pop_front())
             }
+            fn close_events(&mut self, _: u64) {}
             fn open(&mut self, _: OpenRequest) -> Result<OpenReport, String> {
                 Err("unused".into())
             }
@@ -1464,6 +1465,7 @@ return {}
             fn next_event(&mut self, _: u64) -> Result<Option<iskra_proto::WireEvent>, String> {
                 Ok(None)
             }
+            fn close_events(&mut self, _: u64) {}
             fn open(&mut self, _: OpenRequest) -> Result<OpenReport, String> {
                 Err("unused".into())
             }

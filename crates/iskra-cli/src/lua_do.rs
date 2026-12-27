@@ -182,6 +182,10 @@ impl ScriptHost for SocketScriptHost {
         Ok(sub_id)
     }
 
+    fn close_events(&mut self, sub_id: u64) {
+        self.event_subs.remove(&sub_id);
+    }
+
     fn next_event(&mut self, sub_id: u64) -> Result<Option<WireEvent>, String> {
         let Some(es) = self.event_subs.get_mut(&sub_id) else {
             return Ok(None);
@@ -373,6 +377,35 @@ assert(found, "expected ROLE=reviewer-READY in captured output")
             .find(|t| t.name == "agents")
             .expect("agents tab");
         assert_eq!(agents.panes.len(), 2);
+    }
+
+    #[test]
+    fn leaving_a_loop_over_events_closes_its_stream() {
+        let server = TestServer::start();
+        create_session(&server, "ev");
+        let code = r#"
+local iskra = require("iskra")
+local tab = iskra.new_tab({ name = "a" })
+for i = 1, 40 do
+  local next, _, _, closing = iskra.events({ session = "ev", timeout = 5 })
+  tab:rename("n" .. i)
+  local seen = false
+  local ran = pcall(function()
+    for ev in next, nil, nil, closing do
+      seen = true
+      if i % 2 == 0 then error("stop") end
+      break
+    end
+  end)
+  assert(seen and ran == (i % 2 == 1))
+end
+"#;
+        let env = ScriptEnv {
+            session: Some("ev".to_string()),
+            ..ScriptEnv::default()
+        };
+        run_with_env(server.socket(), &["-e".to_string(), code.to_string()], env)
+            .expect("40 streams in turn");
     }
 
     #[test]

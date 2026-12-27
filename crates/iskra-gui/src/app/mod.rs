@@ -7556,7 +7556,10 @@ impl AppCore {
                 }
             }
             Step::Waiting(
-                HostRequest::Wait(_) | HostRequest::OpenEvents(_) | HostRequest::NextEvent { .. },
+                HostRequest::Wait(_)
+                | HostRequest::OpenEvents(_)
+                | HostRequest::NextEvent { .. }
+                | HostRequest::CloseEvents { .. },
             ) => {
                 self.lua_task_server.remove(&task);
                 if let Some(lua) = self.lua.as_mut() {

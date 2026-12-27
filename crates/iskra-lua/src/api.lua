@@ -7,6 +7,7 @@
 -- of these.
 local host, iskra, Pane, Tab, yield, isyieldable = ...
 local error, tostring, pack, unpack = error, tostring, table.pack, table.unpack
+local setmetatable = setmetatable
 
 local function wait(name, build)
   return function(...)
@@ -64,11 +65,18 @@ iskra.set_session_cwd = wait("iskra.set_session_cwd", host.set_session_cwd)
 iskra.wait = wait("iskra.wait", host.wait)
 local open_events = wait("iskra.events", host.open_events)
 local next_event = wait("iskra.events", host.next_event)
+local close_events = wait("iskra.events", host.close_events)
 iskra.events = function(opts)
   local sub_id = open_events(opts)
+  -- The fourth value of a generic `for` is closed when the loop ends, by `break` too.
+  local on_leave = setmetatable({}, {
+    __close = function()
+      close_events(sub_id)
+    end,
+  })
   return function()
     return next_event(sub_id)
-  end
+  end, nil, nil, on_leave
 end
 iskra.open = wait("iskra.open", host.open)
 iskra.ui = {

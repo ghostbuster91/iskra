@@ -927,6 +927,10 @@ impl ScriptHost for Opener {
         self.host.open_events(sub)
     }
 
+    fn close_events(&mut self, sub_id: u64) {
+        self.host.close_events(sub_id);
+    }
+
     fn next_event(&mut self, sub_id: u64) -> Result<Option<WireEvent>, String> {
         self.host.next_event(sub_id)
     }
