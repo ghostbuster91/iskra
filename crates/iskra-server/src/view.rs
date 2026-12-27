@@ -14,9 +14,9 @@ use crate::rowcopy::RowShadow;
 /// Where a view is after the terminal changed under it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ViewPlace {
-    /// On the rows it was on. History rows do not change, so the view shows what it showed
-    /// unless it reaches into the active area (`shows_live_rows`).
-    Kept { shows_live_rows: bool },
+    /// On the rows it was on. History rows do not change, so the client has them unless the view
+    /// reaches into the active area, or did when they were sent (`rows_can_differ`).
+    Kept { rows_can_differ: bool },
     /// Its rows were discarded with the scrollback above them: it is at the top of what is
     /// left, on other rows.
     Moved,
@@ -62,6 +62,9 @@ pub(crate) struct ScrolledView {
     mark: Option<MarkId>,
     /// Absolute screen row of the view's top when it was last placed.
     top_row: u64,
+    /// Whether the rows the client was last sent reached into the active area. Those can have
+    /// changed after that and before they became history.
+    sent_live_rows: bool,
     /// Whether `mark` is on the alternate screen. A mark is lost when the terminal switches
     /// screens as well as when its row is discarded.
     alternate: bool,
@@ -88,6 +91,7 @@ impl ScrolledView {
         Self {
             mark: term.mark_screen_row(top),
             top_row: top,
+            sent_live_rows: true,
             alternate: term.is_alternate_screen(),
             shadow,
             kitty,
@@ -110,6 +114,12 @@ impl ScrolledView {
         if let Some(mark) = self.mark.take() {
             term.release_mark(mark);
         }
+    }
+
+    /// The rows under the view, placed just now, are about to be sent.
+    pub(crate) fn sends_rows(&mut self, term: &Terminal) {
+        let sb = term.scrollbar();
+        self.sent_live_rows = self.top_row + sb.len > sb.total.saturating_sub(sb.len);
     }
 
     /// Absolute screen row of the view's top right now.
@@ -166,7 +176,7 @@ impl ScrolledView {
             return ViewPlace::Moved;
         }
         ViewPlace::Kept {
-            shows_live_rows: self.top_row + sb.len > bottom,
+            rows_can_differ: self.sent_live_rows || self.top_row + sb.len > bottom,
         }
     }
 

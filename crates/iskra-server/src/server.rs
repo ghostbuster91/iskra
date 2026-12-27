@@ -4803,8 +4803,8 @@ impl ServerState {
                 return ViewOutcome::Follows;
             }
             ViewPlace::Moved => true,
-            ViewPlace::Kept { shows_live_rows } => {
-                shows_live_rows
+            ViewPlace::Kept { rows_can_differ } => {
+                rows_can_differ
                     || refresh != ViewRefresh::PaneChanged
                     || view.kitty.generation_changed(&pane.terminal)
                     || view.times.outdated(&pane.commands)
@@ -4815,6 +4815,7 @@ impl ServerState {
         let title = (!pane.title.is_empty()).then(|| pane.title.clone());
         let update = if rows_changed {
             let forced = refresh == ViewRefresh::Forced;
+            view.sends_rows(&pane.terminal);
             let top = view.top(&pane.terminal);
             let kitty = &mut view.kitty;
             let commands = &pane.commands;
@@ -13487,6 +13488,25 @@ mod tests {
         );
         type_line(&mut ctl, pane, "");
         watcher.pump_until("the finished update", |w| w.shows("HALF WHOLE"));
+    }
+
+    #[test]
+    fn a_held_view_is_sent_the_rows_that_changed_before_they_became_history() {
+        let srv = TestServer::start();
+        let mut ctl = srv.connect();
+        let script = "stty -echo; printf 'READY\\nhalf'; read _; \
+            { printf 'WHOLE\\n'; seq 1 200; } | dd bs=64k iflag=fullblock 2>/dev/null; read _";
+        let mut watcher = watched_script(&srv, &mut ctl, script);
+        let pane = watcher.pane;
+        watcher.pump_until("the half line", |w| w.shows("half"));
+        watcher.send(&ClientMsg::HoldView { pane, hold: true });
+        watcher.send(&ClientMsg::ListSessions);
+        while !matches!(watcher.step("the hold"), Some(ServerMsg::Sessions(_))) {}
+
+        // More than a screen in one read: the line ends and is history in the same frame.
+        type_line(&mut ctl, pane, "");
+        watcher.pump_until("the new row count", |w| w.total > 200);
+        assert!(watcher.shows("halfWHOLE"), "{:?}", watcher.rows);
     }
 
     #[test]
