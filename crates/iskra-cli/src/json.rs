@@ -1,10 +1,10 @@
 //! JSON formatting for `iskra --json` CLI output, backed by `serde_json`.
 
 use iskra_proto::{
-    AttentionItem, LayoutSnapshot, PaneId, PaneOverview, PanePlacement, QuestionId, SessionInfo,
-    SessionOverview, TabInfo, TabOverview, WireAgentSession, WireAgentStatus, WireEvent,
-    WireEventKind, WireHumanAnswer, WireHumanQuestion, WireInboxSnapshot, WireMailDelivery,
-    WireMailMessage, WireTurnMeta, WireUiPromptResult,
+    AttentionItem, LayoutSnapshot, PaneId, PaneOverview, PanePlacement, QuestionId, SessionId,
+    SessionInfo, SessionOverview, TabId, TabInfo, TabOverview, WireAgentSession, WireAgentStatus,
+    WireEvent, WireEventKind, WireHumanAnswer, WireHumanQuestion, WireInboxSnapshot,
+    WireMailDelivery, WireMailMessage, WireTurnMeta, WireUiPromptResult,
 };
 use serde_json::{Map, Value, json};
 
@@ -29,6 +29,42 @@ fn turn_meta_val(t: &WireTurnMeta) -> Value {
         "truncated": t.truncated,
         "finished_at_ms": t.finished_at_ms,
     })
+}
+
+/// What `split`, `new-tab`, `popup` and `layout-apply` opened.
+pub fn created(session: SessionId, tab: TabId, pane: PaneId) -> String {
+    json!({ "session": session.0, "tab": tab.0, "pane": pane.0 }).to_string()
+}
+
+/// `iskra focus --json`: where the focus is, and whether it moved.
+pub fn focused(moved: bool, pane: PaneId) -> String {
+    json!({ "moved": moved, "pane": pane.0 }).to_string()
+}
+
+/// `iskra wait --json`: the panes in a state that was waited for, and those that exited.
+pub fn wait_result(matched: &[(PaneId, WireAgentStatus)], gone: &[PaneId]) -> String {
+    let matched: Vec<Value> = matched
+        .iter()
+        .map(|(pane, st)| {
+            json!({
+                "pane": pane.0,
+                "state": st.display_state(),
+                "status": agent_status_val(Some(st)),
+            })
+        })
+        .collect();
+    let gone: Vec<u64> = gone.iter().map(|p| p.0).collect();
+    json!({ "matched": matched, "gone": gone }).to_string()
+}
+
+/// `iskra wait --screen-contains --json`; a screen that never matches is an error.
+pub fn screen_matched(pane: PaneId) -> String {
+    json!({ "pane": pane.0, "matched": true }).to_string()
+}
+
+/// `iskra capture --json`: the screen, or the output of the last command.
+pub fn captured(pane: PaneId, text: &str) -> String {
+    json!({ "pane": pane.0, "text": text }).to_string()
 }
 
 /// `iskra capture --last-turn --json`: the turn's metadata plus its text.

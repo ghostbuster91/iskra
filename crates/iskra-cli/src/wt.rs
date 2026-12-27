@@ -20,7 +20,9 @@ use crate::git::{
     branch_exists, current_branch, git_bytes, git_dir, git_ok, git_output, is_ignored,
     local_branch, merge_conflicts, merge_target, record_merge_target, toplevel,
 };
-use crate::{AgentLaunch, env_session, is_agent_command, pane_option, rpc, spawn_layout_tab};
+use crate::{
+    AgentLaunch, LayoutTab, env_session, is_agent_command, pane_option, rpc, spawn_layout_tab,
+};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GitWorktree {
@@ -877,7 +879,7 @@ fn cmd_wt_add(socket: &Path, cwd: &Path, args: &[String]) -> Result<(), crate::a
     let mut created_pane: Option<PaneId> = None;
     if !headless {
         let agent = agent_override.unwrap_or_else(|| wt.cfg.worktree.default_agent.clone());
-        let (tab, pane) = open_worktree_tab(
+        let LayoutTab { tab, pane, .. } = open_worktree_tab(
             socket,
             &wt,
             layout_name.as_deref(),
@@ -1179,7 +1181,7 @@ pub(crate) fn open_worktree_tab(
     session: Option<&str>,
     launch: &AgentLaunch,
     focus: bool,
-) -> Result<(TabId, PaneId), String> {
+) -> Result<LayoutTab, String> {
     let layout = worktree_layout(&wt.cfg, layout_name)?;
     let session_target = session.map(str::to_string).or_else(env_session);
     spawn_layout_tab(
@@ -1335,7 +1337,7 @@ fn cmd_wt_open(socket: &Path, cwd: &Path, args: &[String]) -> Result<(), String>
     let layout = worktree_layout(&cfg, layout_name.as_deref())?;
     let agent = agent_override.unwrap_or_else(|| cfg.worktree.default_agent.clone());
     let session_target = session_override.or_else(env_session);
-    let (tab, pane) = spawn_layout_tab(
+    let opened = spawn_layout_tab(
         socket,
         session_target.as_deref(),
         &handle,
@@ -1347,7 +1349,10 @@ fn cmd_wt_open(socket: &Path, cwd: &Path, args: &[String]) -> Result<(), String>
         },
         !background,
     )?;
-    println!("opened `{handle}` tab={} pane={}", tab.0, pane.0);
+    println!(
+        "opened `{handle}` tab={} pane={}",
+        opened.tab.0, opened.pane.0
+    );
     Ok(())
 }
 

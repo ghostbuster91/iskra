@@ -15,7 +15,7 @@ Traditional `tmux` endured for decades because its core model was simple and scr
 - Modern terminal protocols work natively without passthrough hacks: Kitty keyboard protocol, `OSC 7` (CWD), `OSC 8` (hyperlinks), `OSC 9`/`777` (notifications & progress), `OSC 52` (clipboard), `OSC 133` (semantic prompts), DEC mode 2026 (synchronized output), standard **`OSC 7501`** (Program Status Protocol), and Kitty graphics rendering.
 
 ### Pillar 2: Symmetric Control Plane — Commands In + Event Stream Out
-- **Commands In (`iskra <verb> --json`):** Every layout, pane, tab, session, status, capture, and send operation is addressable over structured RPC with deterministic `--json` output.
+- **Commands In (`iskra <verb> --json`):** Every layout, pane, tab, session, status, capture, and send operation is addressable over structured RPC, with deterministic `--json` output from every verb that returns something.
 - **Events Out (`iskra events --json`):** Every meaningful server lifecycle and terminal transition (`session.*`, `client.*`, `tab.*`, `pane.*`, `layout.*`, `status.*`, `agent.*`, `config.*`) streams in real time as newline-delimited JSON ([ADR-0005](adr/0005-event-stream-and-foundational-primitives.md)).
 - **Why symmetry matters:** Instead of embedding every workflow or desktop integration inside `iskra-server`'s single-threaded `calloop` loop, users and tools compose external scripts in **any language** (`jq` + shell, Rust, Python, Lua, Neovim). When nobody subscribes to events, the daemon pays zero allocation and zero syscall overhead.
 

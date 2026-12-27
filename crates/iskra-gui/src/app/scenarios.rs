@@ -10622,6 +10622,123 @@ fn panes_of(server: &TestServer, session: &str) -> (Vec<Vec<PaneId>>, Option<Pan
 }
 
 #[test]
+fn iskra_commands_that_return_something_print_it_as_json() {
+    let server = TestServer::start();
+    let env = [("ISKRA_SESSION", "work".to_string())];
+    let run = |args: &[&str]| {
+        let (code, out) = run_cli_in(&server, server.dir(), &env, args);
+        let json: serde_json::Value =
+            serde_json::from_str(&out).unwrap_or_else(|e| panic!("{args:?}: {e}: {out}"));
+        (code, json)
+    };
+    let ok = |args: &[&str]| {
+        let (code, json) = run(args);
+        assert_eq!(code, Some(0), "{args:?}: {json}");
+        json
+    };
+    let id = |json: &serde_json::Value, key: &str| {
+        let id = json[key].as_u64();
+        id.unwrap_or_else(|| panic!("no {key} in {json}"))
+    };
+    let first = ok(&["new-session", "work", "--json"]);
+    let (session, tab, left) = (id(&first, "session"), id(&first, "tab"), id(&first, "pane"));
+
+    // What follows `--` is the command's.
+    let split = ok(&[
+        "split",
+        "--json",
+        "--",
+        "sh",
+        "-c",
+        "echo \"[$1]\"; cat",
+        "sh",
+        "--json",
+    ]);
+    assert_eq!((id(&split, "session"), id(&split, "tab")), (session, tab));
+    let right = id(&split, "pane");
+    let target = right.to_string();
+    let seen = ok(&[
+        "wait",
+        &target,
+        "--screen-contains",
+        "[--json]",
+        "--timeout",
+        "10",
+        "--json",
+    ]);
+    assert_eq!(seen, serde_json::json!({ "pane": right, "matched": true }));
+    let screen = ok(&["capture", &target, "--json"]);
+    assert_eq!(id(&screen, "pane"), right);
+    let text = screen["text"].as_str().expect("the screen");
+    assert!(text.contains("[--json]"), "{text}");
+
+    assert_eq!(
+        ok(&["focus", "left", "--json"]),
+        serde_json::json!({ "moved": true, "pane": left })
+    );
+    // Nothing there: exit code 1, as without `--json`.
+    let edge = serde_json::json!({ "moved": false, "pane": left });
+    assert_eq!(run(&["focus", "left", "--json"]), (Some(1), edge));
+    let back = ok(&["focus", &target, "--json"]);
+    assert_eq!((id(&back, "pane"), &back["moved"]), (right, &true.into()));
+
+    let popup = ok(&["popup", "--json", "--", "cat"]);
+    assert_eq!(id(&popup, "session"), session);
+    assert_eq!(
+        Some(PaneId(id(&popup, "pane"))),
+        panes_of(&server, "work").1
+    );
+
+    let opened = ok(&["new-tab", "--json", "--", "cat"]);
+    assert_eq!(id(&opened, "session"), session);
+    let (tabs, _) = panes_of(&server, "work");
+    assert_eq!(tabs[1], [PaneId(id(&opened, "pane"))]);
+    assert_ne!(id(&opened, "tab"), tab);
+
+    std::fs::write(
+        server.config_path(),
+        "[layouts.two]\npanes = [{ focus = true }, { split = \"vertical\" }]\n",
+    )
+    .expect("write a layout");
+    let laid_out = ok(&["layout-apply", "two", "--json"]);
+    let (tabs, _) = panes_of(&server, "work");
+    assert_eq!(id(&laid_out, "session"), session);
+    assert_eq!((tabs[2].len(), tabs[2][0].0), (2, id(&laid_out, "pane")));
+
+    ok_status(&server, &env, &target);
+    let done = ok(&[
+        "wait",
+        &target,
+        "--status",
+        "done",
+        "--timeout",
+        "10",
+        "--json",
+    ]);
+    assert_eq!(done["gone"], serde_json::json!([]));
+    let matched = &done["matched"][0];
+    assert_eq!(
+        (id(matched, "pane"), &matched["state"]),
+        (right, &"done".into())
+    );
+    assert_eq!(matched["status"]["message"], "all good");
+}
+
+/// Report the agent in `pane` as done.
+fn ok_status(server: &TestServer, env: &[(&str, String)], pane: &str) {
+    let args = [
+        "set-status",
+        "done",
+        "--pane",
+        pane,
+        "--message",
+        "all good",
+    ];
+    let (code, out) = run_cli_in(server, server.dir(), env, &args);
+    assert_eq!(code, Some(0), "{out}");
+}
+
+#[test]
 fn iskra_new_session_has_a_root_only_with_cwd() {
     let server = TestServer::start();
     let base = server.dir().canonicalize().expect("a real path");

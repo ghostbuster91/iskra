@@ -41,10 +41,10 @@ use iskra_config::{
 use iskra_proto::framing::{read_frame_blocking, write_frame_blocking};
 use iskra_proto::peer::connect_own;
 use iskra_proto::{
-    ClientMsg, Direction, PROTOCOL_VERSION, PaneId, ServerMsg, SessionOverview, SplitAxis, TabId,
-    WireAgentState, WireAgentStatus, WireBlockSource, WireBlockedKind, WireEvent, WireEventKind,
-    WireHostOp, WirePickOption, WireSessionCwd, WireTheme, WireTurnMeta, WireUiPromptKind,
-    WireUiPromptResult, default_socket_path, own_socket_path, visible,
+    ClientMsg, Direction, PROTOCOL_VERSION, PaneId, ServerMsg, SessionId, SessionOverview,
+    SplitAxis, TabId, WireAgentState, WireAgentStatus, WireBlockSource, WireBlockedKind, WireEvent,
+    WireEventKind, WireHostOp, WirePickOption, WireSessionCwd, WireTheme, WireTurnMeta,
+    WireUiPromptKind, WireUiPromptResult, default_socket_path, own_socket_path, visible,
 };
 
 use args::Args;
@@ -428,7 +428,14 @@ fn resolve_pane_command(raw_cmd: Option<&str>, launch: &AgentLaunch) -> Option<V
     }
 }
 
-/// Spawn a multi-pane tab matching `layout` on `iskra-server`, returning `(tab_id, focused_pane)`.
+/// A tab opened with a layout, and the pane of it that has the focus.
+pub(crate) struct LayoutTab {
+    pub session: SessionId,
+    pub tab: TabId,
+    pub pane: PaneId,
+}
+
+/// Spawn a multi-pane tab matching `layout` on `iskra-server`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn spawn_layout_tab(
     socket: &Path,
@@ -438,11 +445,11 @@ pub(crate) fn spawn_layout_tab(
     layout: &LayoutSpec,
     launch: &AgentLaunch,
     focus_tab: bool,
-) -> Result<(TabId, PaneId), String> {
+) -> Result<LayoutTab, String> {
     let first = layout.panes.first();
     let first_cmd = resolve_pane_command(first.and_then(|p| p.command.as_deref()), launch);
 
-    let (tab_id, first_pane) = match rpc(
+    let (session_id, tab, first_pane) = match rpc(
         socket,
         ClientMsg::NewTab {
             session: session.map(str::to_string),
@@ -452,7 +459,7 @@ pub(crate) fn spawn_layout_tab(
             focus: focus_tab,
         },
     )? {
-        ServerMsg::PaneCreated { tab, pane, .. } => (tab, pane),
+        ServerMsg::PaneCreated { session, tab, pane } => (session, tab, pane),
         ServerMsg::Error { message } => return Err(message),
         other => return Err(format!("unexpected reply: {other:?}")),
     };
@@ -491,11 +498,15 @@ pub(crate) fn spawn_layout_tab(
         }
     }
 
-    let final_pane = wanted_focus.unwrap_or(first_pane);
+    let pane = wanted_focus.unwrap_or(first_pane);
     if focus_tab {
-        let _ = rpc(socket, ClientMsg::FocusPane { pane: final_pane });
+        let _ = rpc(socket, ClientMsg::FocusPane { pane });
     }
-    Ok((tab_id, final_pane))
+    Ok(LayoutTab {
+        session: session_id,
+        tab,
+        pane,
+    })
 }
 
 /// Start of the AGE column: time in state, or since the last report for a stalled agent.
@@ -641,8 +652,8 @@ pub(crate) const USAGE: &str = "Usage:\n  \
            iskra ask-human <question> [--option TEXT]... [--title T] [--app A] [--pane ID] [--allow-custom] [--timeout SEC] [--json]  Queue a question in the Inbox and wait for a verified human answer\n  \
            iskra mail <send|ask|reply|list|read|dismiss> ...  Server-side agent mailbox (safe delivery; queues while target pane is waiting)\n  \
            iskra pane <state|set-state|clear-state|caps|call|serve> ...  Structured pane JSON state and proxied RPC methods for agents\n  \
-           iskra wait <target...> [--status S] [--stalled] [--any] [--timeout SEC]  Event-driven wait on agent status\n  \
-           iskra wait <target> --screen-contains TEXT [--stable MS] [--timeout SEC]  Wait for screen content (polls)\n  \
+           iskra wait <target...> [--status S] [--stalled] [--any] [--timeout SEC] [--json]  Event-driven wait on agent status\n  \
+           iskra wait <target> --screen-contains TEXT [--stable MS] [--timeout SEC] [--json]  Wait for screen content (polls)\n  \
            iskra events [--json] [--session S] [--filter TYPE[,TYPE...]] [--count N] [--timeout SEC] [--list-types]  Stream real-time server events\n  \
            iskra input [--title T] [--placeholder P] [--value V] [--confirm C] [--password] [--session S] [--timeout SEC] [--json]  Prompt for text in GUI\n  \
            iskra pick [--title T] [--placeholder P] [--query Q] [--multi] [--allow-custom] [-d DELIM] [--session S] [--timeout SEC] [--json] [ITEM...]  Fuzzy picker in GUI\n  \
@@ -654,25 +665,25 @@ pub(crate) const USAGE: &str = "Usage:\n  \
            iskra history import <file> [--json]     Take over a .zsh_history or a zsh-histdb database\n  \
            iskra history delete <command> [--json]  Delete every run of exactly this command\n  \
            iskra resize-session <session> <COLSxROWS>  Resize a session without a window (pinned ones too)\n  \
-           iskra new-tab [--session S] [--name N] [--cwd D] [-b] [-- cmd...]   Create a new tab\n  \
+           iskra new-tab [--session S] [--name N] [--cwd D] [-b] [--json] [-- cmd...]   Create a new tab\n  \
            iskra select-tab <slot|name> [--session S]  Switch to tab by 1-based slot or name\n  \
            iskra rename-tab <name>                  Rename this pane's tab (outside a pane: the active one)\n  \
            iskra close-tab [slot|name | --tab ID] [--session S]  Close a tab and all its panes (default: this pane's tab, outside a pane the active one)\n  \
            iskra move-tab <new_slot> [--tab ID] [--session S]  Move a tab (default: as for close-tab) to a different slot\n  \
-           iskra split [-h|-v] [--ratio R] [--pane ID | --session S] [--cwd D] [-b] [-- cmd...]  Split pane\n  \
+           iskra split [-h|-v] [--ratio R] [--pane ID | --session S] [--cwd D] [-b] [--json] [-- cmd...]  Split pane\n  \
            iskra swap <left|right|up|down|pane_id>  Swap active pane with a neighbor or any pane in its tab\n  \
            iskra equalize                           Give all panes in this pane's tab (outside a pane: the active one) equal space\n  \
            iskra zoom                               Toggle zoom on active pane\n  \
-           iskra focus <left|right|up|down|pane_id> Move focus directionally or to pane ID\n  \
+           iskra focus <left|right|up|down|pane_id> [--json]  Move focus directionally or to pane ID\n  \
            iskra resize <left|right|up|down> [0.05] Resize pane boundary\n  \
            iskra close-pane [pane_id]               Close pane\n  \
-           iskra popup [--width W] [--height H] [--cwd D] [-- cmd...] Open floating PTY popup\n  \
+           iskra popup [--width W] [--height H] [--cwd D] [--json] [-- cmd...] Open floating PTY popup\n  \
            iskra close-popup                        Close active floating popup\n  \
            iskra send <target> [<text> | -f FILE | --from-last-output PANE | --from-last-turn PANE] [--bracketed] [--enter] [--require-agent] [--force] [--wait] [--until S] [--timeout SEC]\n  \
            iskra send-keys <target> <key>...        Send named keys (Enter, C-c, Esc, Up, ...) or text\n  \
-           iskra capture <target> [-n LINES | --last-output | --last-turn [--json]]  Capture viewport, scrollback tail, last OSC 133 output or last agent reply\n  \
+           iskra capture <target> [-n LINES | --last-output | --last-turn] [--json]  Capture viewport, scrollback tail, last OSC 133 output or last agent reply\n  \
            iskra turns <target> [--json]             List the agent replies a pane keeps, newest first (--json adds each reply's text)\n  \
-           iskra layout-apply <name> [--session S] [--name TAB] [--cwd D] [--agent A] [-p TEXT] [-b]\n  \
+           iskra layout-apply <name> [--session S] [--name TAB] [--cwd D] [--agent A] [-p TEXT] [-b] [--json]\n  \
            iskra wt <add|list|open|close|remove|merge|finish|path> ...  Native git worktree manager\n  \
            iskra skill print                        Print the agent skill (SKILL.md), e.g. for agents without the plugin\n  \
            iskra theme <name|reset|list> [--session S]  Switch active theme live (globally or per session), reset session override, or list themes\n  \
@@ -1757,6 +1768,7 @@ fn main() {
             ];
             let mut stalled = false;
             let mut any = false;
+            let mut as_json = false;
             let mut timeout_secs: Option<u64> = None;
             let mut screen_contains: Option<String> = None;
             let mut stable_ms: Option<u64> = None;
@@ -1790,6 +1802,7 @@ fn main() {
                     }
                     "--stalled" => stalled = true,
                     "--any" => any = true,
+                    "--json" => as_json = true,
                     "--timeout" | "-t" => {
                         i += 1;
                         timeout_secs = Some(
@@ -1805,7 +1818,7 @@ fn main() {
             }
             if targets_raw.is_empty() {
                 fail(
-                    "usage: iskra wait <target...> [--status done|waiting|working|error|stalled] [--stalled] [--any] [--timeout SEC]\n       iskra wait <target> --screen-contains TEXT [--stable MS] [--timeout SEC]",
+                    "usage: iskra wait <target...> [--status done|waiting|working|error|stalled] [--stalled] [--any] [--timeout SEC] [--json]\n       iskra wait <target> --screen-contains TEXT [--stable MS] [--timeout SEC] [--json]",
                 );
             }
             if screen_contains.is_some() || stable_ms.is_some() {
@@ -1821,6 +1834,9 @@ fn main() {
                     harness::ScreenWait::new(screen_contains, stable_ms.map(Duration::from_millis)),
                     timeout_secs.map(Duration::from_secs),
                 );
+                if as_json {
+                    println!("{}", json::screen_matched(pane));
+                }
                 return;
             }
             let overview = get_overview_or_fail(&socket);
@@ -1849,7 +1865,10 @@ fn main() {
                 timeout_secs.map(Duration::from_secs),
             ) {
                 Ok(ServerMsg::WaitResult { matched, gone }) => {
-                    for (pid, st) in &matched {
+                    if as_json {
+                        println!("{}", json::wait_result(&matched, &gone));
+                    }
+                    for (pid, st) in matched.iter().filter(|_| !as_json) {
                         if st.message.is_empty() {
                             println!("pane={}\t{}", pid.0, st.display_state());
                         } else {
@@ -2020,6 +2039,7 @@ fn main() {
             let mut cwd = None;
             let mut focus = true;
             let mut command = None;
+            let mut as_json = false;
             let mut args = Args::new(&args);
             while let Some(arg) = args.next() {
                 match arg {
@@ -2027,6 +2047,7 @@ fn main() {
                     "--name" => name = Some(args.value(arg)),
                     "--cwd" => cwd = Some(args.dir(arg)),
                     "-b" | "--background" => focus = false,
+                    "--json" => as_json = true,
                     "--" => command = Some(args.rest()),
                     other => args.reject(other),
                 }
@@ -2041,8 +2062,12 @@ fn main() {
                     focus,
                 },
             ) {
-                Ok(ServerMsg::PaneCreated { tab, pane, .. }) => {
-                    println!("tab={} pane={}", tab.0, pane.0);
+                Ok(ServerMsg::PaneCreated { session, tab, pane }) => {
+                    if as_json {
+                        println!("{}", json::created(session, tab, pane));
+                    } else {
+                        println!("tab={} pane={}", tab.0, pane.0);
+                    }
                 }
                 Ok(ServerMsg::Error { message }) => fail(message),
                 Ok(other) => fail(format!("unexpected reply: {other:?}")),
@@ -2184,6 +2209,7 @@ fn main() {
             let mut pane = None;
             let mut focus = true;
             let mut command = None;
+            let mut as_json = false;
             let mut args = Args::new(&args);
             while let Some(arg) = args.next() {
                 match arg {
@@ -2204,6 +2230,7 @@ fn main() {
                     }
                     "--cwd" => cwd = Some(args.dir(arg)),
                     "-b" | "--background" => focus = false,
+                    "--json" => as_json = true,
                     "--" => command = Some(args.rest()),
                     other => args.reject(other),
                 }
@@ -2221,6 +2248,9 @@ fn main() {
                     focus,
                 },
             ) {
+                Ok(ServerMsg::PaneCreated { session, tab, pane }) if as_json => {
+                    println!("{}", json::created(session, tab, pane));
+                }
                 Ok(ServerMsg::PaneCreated { pane, .. }) => println!("{}", pane.0),
                 Ok(ServerMsg::Error { message }) => fail(message),
                 Ok(other) => fail(format!("unexpected reply: {other:?}")),
@@ -2256,15 +2286,30 @@ fn main() {
             done_or_fail(rpc(&socket, ClientMsg::EqualizePanes { session, tab }));
         }
         Some("focus") => {
-            let [target] = Args::new(&args).words();
-            let target =
-                target.unwrap_or_else(|| fail("usage: iskra focus <left|right|up|down|pane_id>"));
+            let mut target = None;
+            let mut as_json = false;
+            let mut args = Args::new(&args);
+            while let Some(arg) = args.next() {
+                match arg {
+                    "--json" => as_json = true,
+                    other if !other.starts_with('-') && target.is_none() => target = Some(other),
+                    other => args.reject(other),
+                }
+            }
+            let target = target.unwrap_or_else(|| {
+                fail("usage: iskra focus <left|right|up|down|pane_id> [--json]")
+            });
+            let tell = |moved: bool, pane: PaneId| {
+                if as_json {
+                    println!("{}", json::focused(moved, pane));
+                } else {
+                    println!("moved={moved} pane={}", pane.0);
+                }
+            };
             let pane = pane_arg(&socket, target).unwrap_or_else(|e| fail_code(e.code, e.message));
             if let Some(pane) = pane {
                 match rpc(&socket, ClientMsg::FocusPane { pane }) {
-                    Ok(ServerMsg::FocusMoved { moved, pane, .. }) => {
-                        println!("moved={moved} pane={}", pane.0);
-                    }
+                    Ok(ServerMsg::FocusMoved { moved, pane, .. }) => tell(moved, pane),
                     Ok(ServerMsg::Error { message }) => fail(message),
                     Ok(other) => fail(format!("unexpected reply: {other:?}")),
                     Err(e) => fail(e),
@@ -2280,7 +2325,7 @@ fn main() {
                     },
                 ) {
                     Ok(ServerMsg::FocusMoved { moved, pane, .. }) => {
-                        println!("moved={moved} pane={}", pane.0);
+                        tell(moved, pane);
                         if !moved {
                             std::process::exit(1);
                         }
@@ -2345,12 +2390,14 @@ fn main() {
             let mut height_pct = 80u8;
             let mut cwd = None;
             let mut command = None;
+            let mut as_json = false;
             let mut args = Args::new(&args);
             while let Some(arg) = args.next() {
                 match arg {
                     "--width" => width_pct = args.parsed(arg, "percentage"),
                     "--height" => height_pct = args.parsed(arg, "percentage"),
                     "--cwd" => cwd = Some(args.dir(arg)),
+                    "--json" => as_json = true,
                     "--" => command = Some(args.rest()),
                     other => args.reject(other),
                 }
@@ -2365,6 +2412,9 @@ fn main() {
                     command,
                 },
             ) {
+                Ok(ServerMsg::PaneCreated { session, tab, pane }) if as_json => {
+                    println!("{}", json::created(session, tab, pane));
+                }
                 Ok(ServerMsg::PaneCreated { pane, .. }) => println!("{}", pane.0),
                 Ok(ServerMsg::Error { message }) => fail(message),
                 Ok(other) => fail(format!("unexpected reply: {other:?}")),
@@ -2615,9 +2665,9 @@ fn main() {
                 i += 1;
             }
             const CAPTURE_USAGE: &str =
-                "usage: iskra capture <target> [-n LINES | --last-output | --last-turn [--json]]";
+                "usage: iskra capture <target> [-n LINES | --last-output | --last-turn] [--json]";
             let target = target.unwrap_or_else(|| fail(CAPTURE_USAGE));
-            if (last_output && last_turn) || (as_json && !last_turn) {
+            if last_output && last_turn {
                 fail(CAPTURE_USAGE);
             }
             let overview = get_overview_or_fail(&socket);
@@ -2636,9 +2686,16 @@ fn main() {
                 }
             } else if last_output {
                 let (text, _) = last_block(&socket, pane, false);
-                println!("{text}");
+                if as_json {
+                    println!("{}", json::captured(pane, &text));
+                } else {
+                    println!("{text}");
+                }
             } else {
                 match rpc(&socket, ClientMsg::CapturePane { pane, lines }) {
+                    Ok(ServerMsg::CapturedText { text, .. }) if as_json => {
+                        println!("{}", json::captured(pane, &text));
+                    }
                     Ok(ServerMsg::CapturedText { text, .. }) => println!("{text}"),
                     Ok(ServerMsg::Error { message }) => fail(message),
                     Ok(other) => fail(format!("unexpected reply: {other:?}")),
@@ -2655,6 +2712,7 @@ fn main() {
             let mut prompt = None;
             let mut focus = true;
             let mut flags = true;
+            let mut as_json = false;
             let mut args = Args::new(&args);
             while let Some(arg) = args.next() {
                 match arg {
@@ -2664,6 +2722,7 @@ fn main() {
                     "--agent" | "-a" if flags => agent = Some(args.value(arg)),
                     "-p" | "--prompt" if flags => prompt = Some(args.value(arg)),
                     "-b" | "--background" if flags => focus = false,
+                    "--json" if flags => as_json = true,
                     "--" if flags => flags = false,
                     name if layout_name.is_none() && !(flags && name.starts_with('-')) => {
                         layout_name = Some(name.to_string());
@@ -2699,7 +2758,10 @@ fn main() {
                 },
                 focus,
             ) {
-                Ok((tab, pane)) => println!("tab={} pane={}", tab.0, pane.0),
+                Ok(made) if as_json => {
+                    println!("{}", json::created(made.session, made.tab, made.pane));
+                }
+                Ok(made) => println!("tab={} pane={}", made.tab.0, made.pane.0),
                 Err(e) => fail(e),
             }
         }

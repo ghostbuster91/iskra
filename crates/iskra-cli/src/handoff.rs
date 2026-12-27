@@ -749,7 +749,7 @@ pub fn run_handoff(socket: &Path, args: &[String]) -> Result<(), CliError> {
             &b.base[..b.base.len().min(12)]
         );
         let argv = expand_argv(&template, None, Some(&text))?;
-        let (tab, pane) = wt::open_worktree_tab(
+        let crate::LayoutTab { tab, pane, .. } = wt::open_worktree_tab(
             socket,
             &b.created,
             None,

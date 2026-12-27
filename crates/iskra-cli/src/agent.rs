@@ -1147,7 +1147,7 @@ pub fn fork_into_worktree(
         opts.prompt,
     );
     let argv = fork_argv(&adapter, src, Some(&first_prompt))?;
-    let (tab, pane) = wt::open_worktree_tab(
+    let crate::LayoutTab { tab, pane, .. } = wt::open_worktree_tab(
         socket,
         &created,
         opts.layout,
@@ -1232,7 +1232,7 @@ pub(crate) fn new_worktree_from_pane(
         .agent
         .map(str::to_string)
         .unwrap_or_else(|| b.created.cfg.worktree.default_agent.clone());
-    let (tab, pane) = wt::open_worktree_tab(
+    let crate::LayoutTab { tab, pane, .. } = wt::open_worktree_tab(
         socket,
         &b.created,
         opts.layout,

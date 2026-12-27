@@ -62,7 +62,8 @@ iskra split -v -b -- npm run dev                             # pane below
 iskra new-tab --name logs -b -- journalctl -f                # a new tab
 ```
 
-`split` prints the new pane's id and `new-tab` prints `tab=<id> pane=<id>`; use the pane id with
+`split` prints the new pane's id and `new-tab` prints `tab=<id> pane=<id>` (`--json` before the `--`
+gives both as an object, as it does for `focus`, `wait` and `capture`); use the pane id with
 `capture` and `wait` below. Prefer your own Bash tool
 for short commands whose output only you need; use a pane when the user benefits from seeing it,
 or when it runs long or interactively.
