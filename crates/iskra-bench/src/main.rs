@@ -16,7 +16,7 @@ use std::fs;
 use std::hint::black_box;
 use std::io::{self, Write};
 use std::os::unix::net::UnixStream;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
@@ -1778,6 +1778,13 @@ fn parse_baseline_json(input: &str) -> Result<BTreeMap<String, f64>, String> {
         .collect()
 }
 
+/// The p50 of each benchmark in the baseline at `path`.
+fn read_baseline(path: &Path) -> Result<BTreeMap<String, f64>, String> {
+    let raw = fs::read_to_string(path)
+        .map_err(|e| format!("failed to read baseline {}: {e}", path.display()))?;
+    parse_baseline_json(&raw).map_err(|e| format!("invalid baseline {}: {e}", path.display()))
+}
+
 fn check_regressions(
     results: &[BenchResult],
     baseline: &BTreeMap<String, f64>,
@@ -1993,6 +2000,15 @@ fn main() -> ExitCode {
         return run_external_in_iskra(cfg.cols, cfg.rows, cfg.no_shape, cfg.dump_screen, cmd);
     }
 
+    // Before `--save`, which can name the same file, and before minutes of work.
+    let baseline = match cfg.check.as_deref().map(read_baseline).transpose() {
+        Ok(b) => b,
+        Err(e) => {
+            eprintln!("iskra-bench: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+
     let want = |name: &str| cfg.filter.as_deref().is_none_or(|sub| name.contains(sub));
 
     let mut results = Vec::new();
@@ -2116,24 +2132,7 @@ fn main() -> ExitCode {
         println!("\nSaved baseline to {}", path.display());
     }
 
-    if let Some(ref base_path) = cfg.check {
-        let raw = match fs::read_to_string(base_path) {
-            Ok(s) => s,
-            Err(e) => {
-                eprintln!(
-                    "iskra-bench: failed to read baseline {}: {e}",
-                    base_path.display()
-                );
-                return ExitCode::FAILURE;
-            }
-        };
-        let baseline = match parse_baseline_json(&raw) {
-            Ok(b) => b,
-            Err(e) => {
-                eprintln!("iskra-bench: invalid baseline {}: {e}", base_path.display());
-                return ExitCode::FAILURE;
-            }
-        };
+    if let (Some(base_path), Some(baseline)) = (&cfg.check, &baseline) {
         println!(
             "\nComparison vs {} (limit +{:.1}%):",
             base_path.display(),
@@ -2159,7 +2158,7 @@ fn main() -> ExitCode {
             );
             return ExitCode::FAILURE;
         }
-        let failures = check_regressions(&results, &baseline, cfg.max_regression_pct);
+        let failures = check_regressions(&results, baseline, cfg.max_regression_pct);
         if !failures.is_empty() {
             eprintln!("\nPERFORMANCE REGRESSION DETECTED:");
             for f in failures {
