@@ -36,6 +36,11 @@ message or a self-recursive `Box<ClientMsg>` / `Box<ServerMsg>`:
   Unsupported requests are unrepresentable on the wire, and because `WireRequest`/`WireReply` are
   non-recursive, nested frames cannot overflow the daemon's stack during `postcard` deserialization.
 - Bare messages behave as before. The CLI keeps one request per connection and doesn't wrap.
+  *(Amended 2026-12-28: `WireRequest` has grown to cover most of what a client can ask, and the CLI
+  sends requests, too. `answer_request` answers those that the event loop can answer at once.
+  `LocatePath` and `OpenInEditor` wait for a worker thread, `SearchHistory`, `ImportHistory` and
+  `DeleteFromHistory` for the history thread, and `CallPaneMethod` for the client that serves the
+  method. So replies can come in another order than their requests: only the id says which is which.)*
 - The GUI keeps `pending_requests: HashMap<RequestId, PendingRequest>` saying what each request was
   for, and finishes it when its reply arrives. A pane exiting or a session switch drops pending
   text requests; pastes always finish.
