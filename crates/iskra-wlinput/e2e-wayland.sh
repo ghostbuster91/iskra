@@ -4,7 +4,7 @@
 # Covers what the headless AppCore harness fakes: the Wayland keyboard path, the window title, the
 # Wayland clipboard both ways (text, and a list of copied files), xdg-open, pointer input, hint
 # labels drawn on the pane next door, the custom shader pass on a real GPU (ADR-0019), live config
-# reload, detach on close, the log files of a window started with nobody reading its stderr and of
+# reload, drawing at the device's pixels on an output scaled by a fraction (ADR-0003), detach on close, the log files of a window started with nobody reading its stderr and of
 # the daemon it starts (ADR-0021), attaching through `iskra remote` over a real loopback sshd
 # (ADR-0014), a window that shows another host's session beside its own, added by its config or
 # by `iskra connect-host` (ADR-0029), and the search of the command history that Ctrl+R opens in
@@ -455,6 +455,46 @@ write_config gruvbox-light
 sleep 1
 shot 08-reloaded
 check "theme change on disk is picked up live" differs 07-before-reload 08-reloaded
+
+log "fractional scale"
+# Over the whole window, in the top-left corner:
+#   (0..12, 0..12)   green when the window is drawn in as many pixels as the output has; red if not
+#   (12..24, 0..12)  columns of black and white one pixel wide. A window the compositor scales
+#                    has greys there, as every edge of a letter would.
+cat > "$RUN/pixels.glsl" <<'GLSL'
+void mainImage(out vec4 fragColor, in vec2 fragCoord) {
+    fragColor = texture(iChannel0, fragCoord / iResolution.xy);
+    if (fragCoord.y < 12.0 && fragCoord.x < 12.0) {
+        fragColor = iResolution.xy == vec2(1200.0, 900.0) ? vec4(0.0, 1.0, 0.0, 1.0) : vec4(1.0, 0.0, 0.0, 1.0);
+    } else if (fragCoord.y < 12.0 && fragCoord.x < 24.0) {
+        fragColor = vec4(vec3(mod(floor(fragCoord.x), 2.0)), 1.0);
+    }
+}
+GLSL
+# The first 24 pixels of the seventh row of the whole output, as it is on the device.
+corner() { grim -t ppm - 2>/dev/null | tail -c $((1200 * 900 * 3)) | tail -c +$((6 * 1200 * 3 + 1)) | head -c 72 | od -An -v -tu1 | tr -s ' \n' ' '; }
+drawn_1_to_1() {
+  local want i
+  want=
+  for i in $(seq 12); do want="$want 0 255 0"; done
+  for i in $(seq 6); do want="$want 0 0 0 255 255 255"; done
+  [ "$(corner | sed 's/ *$//')" = "$want" ]
+}
+write_config nord "$RUN/pixels.glsl" 1 'scope = "window"'
+for scale in 1.5 1.25 2 1; do
+  swaymsg "output HEADLESS-1 resolution 1200x900 scale $scale" > /dev/null
+  check "at scale $scale the window has the output's own pixels" until_true drawn_1_to_1
+  H=900
+  word=scaled$(echo "$scale" | tr -d .)word
+  fill_screen "$word"
+  wl-copy --clear
+  K ptr:move:100,450 ptr:click ptr:click
+  check "and the pointer finds the word under it" until_true clipboard_is "$word"
+  shot "08-scale-$scale"
+  K key:escape
+done
+H=800
+swaymsg "output HEADLESS-1 resolution ${W}x${H} scale 1" > /dev/null
 
 log "a session larger than the window"
 # As a second, larger window leaves it: the panes reach past this window's edges.

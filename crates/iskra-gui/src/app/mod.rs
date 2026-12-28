@@ -65,7 +65,7 @@ use crate::palette::{
 use crate::pane_geom::{PaneGeom, local_viewport};
 use crate::pane_pick::{PanePick, PickUnavailable};
 use crate::pasted::Pasted;
-use crate::platform::{CursorIcon, PasteTarget, PlatformEffect, WindowInfo, WindowOp};
+use crate::platform::{CursorIcon, PasteTarget, PlatformEffect, Scale, WindowInfo, WindowOp};
 use crate::projects::{ProjectEntry, ProjectWorkerEvent};
 use crate::renderer::{
     CURSOR_ALPHA_FOCUSED, CURSOR_ALPHA_UNFOCUSED, GpuRenderer, HoveredLink, SceneChrome,
@@ -671,7 +671,8 @@ pub struct AppCore {
     /// Last non-maximized/non-fullscreen logical size, restored if the compositor configures
     /// `(None, None)` when unmaximizing.
     pub floating_size: Option<(u32, u32)>,
-    pub scale_factor: i32,
+    /// Set with [`AppCore::set_scale`].
+    pub scale: Scale,
     pub configured: bool,
     pub focused: bool,
     pub show_overlay: bool,
@@ -1014,7 +1015,7 @@ impl AppCore {
             logical_width: init_w,
             logical_height: init_h,
             floating_size: Some((init_w, init_h)),
-            scale_factor: 1,
+            scale: Scale::ONE,
             configured: false,
             focused: true,
             show_overlay: false,
@@ -1282,11 +1283,31 @@ impl AppCore {
     }
 
     pub fn physical_size(&self) -> (u32, u32) {
-        let s = self.scale_factor.max(1) as u32;
         (
-            (self.logical_width * s).max(1),
-            (self.logical_height * s).max(1),
+            self.scale.to_device(self.logical_width),
+            self.scale.to_device(self.logical_height),
         )
+    }
+
+    /// The output the window is on has this scale now.
+    pub fn set_scale(&mut self, scale: Scale) {
+        if self.scale == scale {
+            return;
+        }
+        self.scale = scale;
+        let eff_pt = self.effective_font_size_pt();
+        self.text.reconfigure(
+            self.config.font.family.as_deref(),
+            eff_pt,
+            self.config.font.line_height,
+            scale.factor(),
+        );
+        let (pw, ph) = self.physical_size();
+        if let Some(renderer) = self.renderer.as_mut() {
+            renderer.resize(pw, ph);
+        }
+        self.send_resize();
+        self.request_redraw();
     }
 
     pub fn effective_font_size_pt(&self) -> f32 {
@@ -1335,7 +1356,7 @@ impl AppCore {
             self.config.font.family.as_deref(),
             clamped_size,
             self.config.font.line_height,
-            self.scale_factor as f32,
+            self.scale.factor(),
         );
         if changed {
             self.mouse_drag = None;
@@ -1422,7 +1443,7 @@ impl AppCore {
                     self.config.font.family.as_deref(),
                     eff_pt,
                     self.config.font.line_height,
-                    self.scale_factor as f32,
+                    self.scale.factor(),
                 );
                 if font_changed
                     || pad_changed
@@ -1725,7 +1746,7 @@ impl AppCore {
     }
 
     pub fn padding_px(&self) -> f32 {
-        (self.config.window.padding * self.scale_factor.max(1) as f32).round()
+        (self.config.window.padding * self.scale.factor()).round()
     }
 
     pub fn sidebar_width_px(&self) -> f32 {
@@ -1796,7 +1817,7 @@ impl AppCore {
     /// draws decorations; the title bar is also dropped when hidden or fullscreen.
     pub fn decorations(&self) -> Decorations {
         let (pw, ph) = self.physical_size();
-        let scale = self.scale_factor.max(1) as f32;
+        let scale = self.scale.factor();
         let info = self.window_info;
         if !info.client_decorations || info.fullscreen {
             return Decorations::none(pw as f32, ph as f32, scale);
@@ -8137,7 +8158,7 @@ impl AppCore {
         if !self.has_live_session() {
             return;
         }
-        let scale = self.scale_factor.max(1) as f32;
+        let scale = self.scale.factor();
         let px = x as f32 * scale;
         let py = y as f32 * scale - self.decorations().titlebar_h;
         let Some(pane) = self.pane_at_physical(px, py).or(self.focused_pane) else {
@@ -8152,7 +8173,7 @@ impl AppCore {
 
     /// One pointer event. Positions arrive in logical surface coordinates.
     pub fn on_pointer(&mut self, ev: &PointerInput) {
-        let scale = self.scale_factor.max(1) as f32;
+        let scale = self.scale.factor();
         let mods_bits = translate_mods(&self.modifiers).0;
         let px = ev.x as f32 * scale;
         let surface_y = ev.y as f32 * scale;

@@ -22,7 +22,7 @@ use crate::input::InputMods;
 use crate::notify::Urgency;
 use crate::palette::{ModalKind, ModalOrigin};
 use crate::pasted::{Pasted, PastedImage};
-use crate::platform::{PlatformEffect, WindowOp};
+use crate::platform::{PlatformEffect, Scale, WindowInfo, WindowOp};
 use crate::servers::ServerId;
 use crate::sidebar::{SidebarRow, SidebarTarget};
 
@@ -1188,6 +1188,51 @@ fn double_click_and_drag_copy_what_they_select() {
     h.wait_until("the dragged text on the clipboard", |_, effects| {
         clipboard_sets(effects).contains(&"alphaword").then_some(())
     });
+}
+
+#[test]
+fn an_output_scaled_by_a_fraction_gets_its_own_pixels_and_the_pointer_finds_the_text() {
+    let mut h = Harness::start("an_output_scaled_by_a_fraction_gets_its_own_pixels");
+    h.wait_prompt();
+    // The title bar is ours, so it is scaled too. Odd sizes, for the rounding.
+    h.core_mut()
+        .on_configure(Some(1101), Some(701), WindowInfo::INITIAL);
+    h.core_mut().after_configure();
+    let cell_at_one = h.core().text.metrics().width;
+    let padding = h.core().config.window.padding;
+    for (in_120ths, size, word) in [
+        (150, (1376, 876), "quarter"),
+        (180, (1652, 1052), "half"),
+        (210, (1927, 1227), "threequarters"),
+        (240, (2202, 1402), "double"),
+    ] {
+        let factor = in_120ths as f32 / 120.0;
+        let scale = Scale::from_120ths(in_120ths).expect("a scale");
+        h.core_mut().set_scale(scale);
+        assert_eq!(h.core().physical_size(), size, "{word}");
+        assert_eq!(h.core().padding_px(), (padding * factor).round(), "{word}");
+        let titlebar = h.core().decorations().titlebar_h;
+        assert!(titlebar >= (30.0 * factor).round(), "{word}: {titlebar}");
+        assert_eq!(titlebar.fract(), 0.0, "{word}: on a pixel's edge");
+        // Fonts and cells have whole sizes, so not the exact factor.
+        let grown = h.core().text.metrics().width / cell_at_one;
+        assert!((grown - factor).abs() < 0.12, "{word}: {grown}");
+        // The server lays the panes out in those pixels.
+        h.wait_until("the panes to be laid out again", |core, _| {
+            (core.layout.as_ref()?.viewport == core.viewport()).then_some(())
+        });
+
+        h.type_text(&format!("clear; echo before {word} after\n"));
+        let line = format!("before {word} after");
+        h.wait_line(&line);
+        let (row, col) = h.locate_line(&line);
+        // Not the third click of the round before.
+        h.core_mut().last_click = None;
+        h.click(row, col + 8, 2, InputMods::default());
+        h.wait_until("the double-clicked word on the clipboard", |_, effects| {
+            clipboard_sets(effects).contains(&word).then_some(())
+        });
+    }
 }
 
 #[test]

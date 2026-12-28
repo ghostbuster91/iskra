@@ -15,7 +15,7 @@ use iskra_gui::client::{ServerClient, find_sibling_binary};
 use iskra_gui::links;
 use iskra_gui::notify::NotifierEvent;
 use iskra_gui::pasted::{self, Pasted, PastedKind};
-use iskra_gui::platform::{PasteTarget, PlatformEffect, WindowOp};
+use iskra_gui::platform::{PasteTarget, PlatformEffect, Scale, WindowOp};
 use iskra_gui::projects::{self, ProjectWorkerEvent};
 use iskra_gui::renderer::GpuRenderer;
 use iskra_gui::servers::{self, ServerId, TunnelError, TunnelReady};
@@ -28,6 +28,7 @@ use wayland::keys::{input_mods, key_input, physical_key};
 use wayland::notifier::DesktopNotifier;
 use wayland::pointer::pointer_input;
 use wayland::repeat::KeyRepeat;
+use wayland::scale::FractionalScale;
 use wayland::watch::ConfigWatcher;
 use wayland::window::{window_info, xdg_resize_edge};
 
@@ -95,6 +96,8 @@ struct App {
     drag: Option<IncomingDrag>,
     qh: QueueHandle<App>,
     last_serial: u32,
+    /// Goes before `window`, whose surface it is for.
+    fractional_scale: Option<FractionalScale>,
     window: Window,
     compositor: CompositorState,
     keyboard: Option<wl_keyboard::WlKeyboard>,
@@ -179,6 +182,13 @@ impl App {
             let surface = self.window.wl_surface();
             surface.frame(&self.qh, surface.clone());
             self.frame_callback_pending = true;
+        }
+    }
+
+    /// Have the buffers drawn from now on, of whatever scale, cover the window at its present size.
+    fn cover_window(&self) {
+        if let Some(fractional) = &self.fractional_scale {
+            fractional.cover(self.core.logical_width, self.core.logical_height);
         }
     }
 
@@ -643,24 +653,13 @@ impl CompositorHandler for App {
             self.cursor_icon = None;
             return;
         }
-        let new_factor = new_factor.max(1);
-        if self.core.scale_factor != new_factor {
-            self.core.scale_factor = new_factor;
-            self.window.wl_surface().set_buffer_scale(new_factor);
-            let eff_pt = self.core.effective_font_size_pt();
-            self.core.text.reconfigure(
-                self.core.config.font.family.as_deref(),
-                eff_pt,
-                self.core.config.font.line_height,
-                new_factor as f32,
-            );
-            let (pw, ph) = self.core.physical_size();
-            if let Some(renderer) = self.core.renderer.as_mut() {
-                renderer.resize(pw, ph);
-            }
-            self.core.send_resize();
-            self.core.request_redraw();
+        match &self.fractional_scale {
+            // This is the scale rounded up.
+            Some(fractional) if fractional.told => return,
+            Some(_) => {}
+            None => self.window.wl_surface().set_buffer_scale(new_factor.max(1)),
         }
+        self.core.set_scale(Scale::whole(new_factor));
     }
 
     fn transform_changed(
@@ -756,6 +755,7 @@ impl WindowHandler for App {
             configure.new_size.1.map(|h| h.get()),
             window_info(&configure),
         );
+        self.cover_window();
         if self.next_renderer.is_none()
             && let Err(err) = self.make_renderer()
         {
@@ -1415,6 +1415,7 @@ fn main() -> std::process::ExitCode {
         WindowDecorations::RequestClient
     };
     let window = xdg_shell.create_window(surface, decorations, &qh);
+    let fractional_scale = FractionalScale::new(&globals, &qh, window.wl_surface());
     let remote = RemoteTarget::from_env();
     window.set_title(initial_window_title(
         &session_name,
@@ -1538,6 +1539,7 @@ fn main() -> std::process::ExitCode {
         drag: None,
         qh,
         last_serial: 0,
+        fractional_scale,
         window,
         compositor,
         keyboard: None,
@@ -1602,7 +1604,7 @@ fn main() -> std::process::ExitCode {
     // Unregister `BorrowedFd` sources (`watch_source`) before `app` drops and closes their
     // underlying fds!
     drop(event_loop);
-    // Drop GPU surface before wl_surface/window!
+    // Drop GPU surface before wl_surface/window (and the viewport of the surface)!
     app.core.renderer.take();
     if app.core.exit_error {
         std::process::ExitCode::FAILURE

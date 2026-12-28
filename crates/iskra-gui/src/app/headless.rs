@@ -873,7 +873,7 @@ impl Harness {
         let core = &self.state.core;
         let (x0, y0, _, _) = core.pane_origin_and_size(pane).expect("pane geometry");
         let m = core.text.metrics();
-        let scale = f64::from(core.scale_factor.max(1));
+        let scale = f64::from(core.scale.factor());
         let x = f64::from(x0) + (f64::from(col) + 0.5) * f64::from(m.width);
         // Scene space starts under the title bar; surface space includes it.
         let y = f64::from(y0)
@@ -893,7 +893,7 @@ impl Harness {
     pub fn click_scene_px(&mut self, x: f32, y: f32) {
         let _ = writeln!(self.transcript, "click at scene ({x}, {y}) px");
         let core = &self.state.core;
-        let scale = f64::from(core.scale_factor.max(1));
+        let scale = f64::from(core.scale.factor());
         let x = f64::from(x) / scale;
         let y = (f64::from(y) + f64::from(core.decorations().titlebar_h)) / scale;
         for kind in [

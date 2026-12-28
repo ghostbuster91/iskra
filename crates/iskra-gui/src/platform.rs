@@ -156,3 +156,57 @@ impl WindowInfo {
         can_window_menu: true,
     };
 }
+
+/// How many device pixels a logical pixel of the window is, in the 120ths in which Wayland's
+/// `wp_fractional_scale_v1` gives it: 180 is 150 %.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Scale(u32);
+
+impl Scale {
+    pub const ONE: Scale = Scale(120);
+
+    /// `None` for 0, which is no scale.
+    pub fn from_120ths(scale: u32) -> Option<Self> {
+        (scale > 0).then_some(Self(scale))
+    }
+
+    /// A whole number, 1 for anything smaller.
+    pub fn whole(scale: i32) -> Self {
+        Self(u32::try_from(scale).unwrap_or(0).max(1).saturating_mul(120))
+    }
+
+    pub fn factor(self) -> f32 {
+        self.0 as f32 / 120.0
+    }
+
+    /// The device pixels `logical` ones take, at least one. Halves are rounded up, as the
+    /// protocol asks: a buffer that is a pixel off is scaled, and blurred, by the compositor.
+    pub fn to_device(self, logical: u32) -> u32 {
+        let device = (u64::from(logical) * u64::from(self.0) + 60) / 120;
+        u32::try_from(device).unwrap_or(u32::MAX).max(1)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_scale_gives_whole_device_pixels() {
+        let at = |scale, logical| {
+            Scale::from_120ths(scale)
+                .expect("a scale")
+                .to_device(logical)
+        };
+        assert_eq!(at(120, 801), 801);
+        assert_eq!(at(150, 1001), 1251, "1251.25");
+        assert_eq!(at(180, 801), 1202, "1201.5, a half");
+        assert_eq!(at(210, 1001), 1752, "1751.75");
+        assert_eq!(at(150, 0), 1);
+        assert_eq!(at(u32::MAX, u32::MAX), u32::MAX);
+        assert_eq!(Scale::from_120ths(0), None);
+        assert_eq!(Scale::whole(2).to_device(801), 1602);
+        assert_eq!(Scale::whole(0), Scale::ONE);
+        assert_eq!(Scale::from_120ths(150).expect("a scale").factor(), 1.25);
+    }
+}
