@@ -14146,6 +14146,101 @@ mod tests {
         assert!(split.shows("in /dev"), "{:?}", split.rows);
     }
 
+    /// A second viewer of the pane `follower` follows, scrolled `up` rows from the bottom.
+    fn scrolled_beside(srv: &TestServer, follower: &PaneMirror, up: u64) -> PaneMirror {
+        let pane = follower.pane;
+        let mut view = PaneMirror::new(srv.connect(), pane);
+        view.send(&ClientMsg::WatchPane {
+            pane,
+            enabled: true,
+        });
+        assert_eq!(view.reply("watch reply"), ServerMsg::Ok);
+        let delta = -isize::try_from(up).expect("a few rows");
+        view.send(&ClientMsg::Scroll { pane, delta });
+        view.pump_until("the scrolled view", |v| {
+            v.total > 0 && v.top + up + u64::from(v.size.1) == v.total
+        });
+        view
+    }
+
+    #[test]
+    fn a_scrolled_view_stays_on_its_line_when_the_pane_gets_narrower_and_wider() {
+        let srv = TestServer::start();
+        let mut ctl = srv.connect();
+        // Lines of 60 columns: one row each at 80, two at 40.
+        let script = "i=100; while [ $i -lt 160 ]; do i=$((i+1)); \
+            printf 'line %s %051d\\n' $i 0; done; printf READY; read _";
+        let mut follower = watched_script(&srv, &mut ctl, script);
+        let mut view = scrolled_beside(&srv, &follower, 30);
+        let reading = view.rows.clone();
+        let first_line = reading[0][..8].to_string();
+        assert!(first_line.starts_with("line 1"), "{reading:?}");
+
+        let mut resize = |cols: u16| {
+            let msg = ClientMsg::ResizeSession {
+                session: "script".to_string(),
+                viewport: WireViewport::for_grid(cols, 10, 8, 16),
+            };
+            assert_eq!(rpc(&mut ctl, &msg), ServerMsg::Ok);
+        };
+        resize(40);
+        view.pump_until("the narrow view", |v| v.size == (40, 10));
+        follower.pump_until("the narrow pane", |v| v.size == (40, 10));
+        assert!(view.rows[0].starts_with(&first_line), "{:?}", view.rows);
+        assert!(view.rows[2].starts_with("line "), "{:?}", view.rows);
+        resize(80);
+        view.pump_until("the wide view", |v| v.size == (80, 10));
+        follower.pump_until("the wide pane", |v| v.size == (80, 10));
+        assert_eq!(view.rows, reading);
+        pump_until_mirror_matches_terminal(&mut view, &mut ctl, "the view");
+        pump_until_mirror_matches_terminal(&mut follower, &mut ctl, "the live screen");
+        assert!(follower.shows("READY"));
+    }
+
+    #[test]
+    fn a_scrolled_view_whose_rows_are_dropped_is_at_the_top_of_what_is_left() {
+        let srv = TestServer::start_with_config("[terminal]\nscrollback_lines = 1000\n");
+        let mut ctl = srv.connect();
+        let script = "stty -echo; i=0; while [ $i -lt 40 ]; do i=$((i+1)); echo old $i; done; \
+            printf READY; read _; seq 1 30000; printf DONE; read _";
+        let mut follower = watched_script(&srv, &mut ctl, script);
+        let mut view = scrolled_beside(&srv, &follower, 25);
+        assert!(view.shows("old "), "{:?}", view.rows);
+
+        type_line(&mut ctl, follower.pane, "");
+        follower.pump_until("the end of the output", |v| v.shows("DONE"));
+        let total = follower.total;
+        assert!(total < 30_000, "nothing was dropped: {total} rows");
+        view.pump_until("the last row count", |v| v.total == total);
+        assert_eq!(view.top, 0);
+        assert!(!view.shows("old "), "{:?}", view.rows);
+        assert_mirror_matches_terminal(&view, &mut ctl, "the oldest rows left");
+        assert_mirror_matches_terminal(&follower, &mut ctl, "the live screen");
+    }
+
+    #[test]
+    fn a_scrolled_view_follows_the_pane_once_its_scrollback_is_cleared() {
+        let srv = TestServer::start();
+        let mut ctl = srv.connect();
+        let script = "stty -echo; seq 1 60; printf READY; read _; printf '\\033[3J'; read _; \
+            printf '\\nAFTER'; read _";
+        let mut follower = watched_script(&srv, &mut ctl, script);
+        let mut view = scrolled_beside(&srv, &follower, 25);
+        assert!(!view.shows("READY"));
+
+        type_line(&mut ctl, follower.pane, "");
+        view.pump_until("the live screen", |v| v.shows("READY") && v.total == 10);
+        follower.pump_until("no history", |v| v.total == 10);
+        assert_mirror_matches_terminal(&view, &mut ctl, "the view");
+        assert_mirror_matches_terminal(&follower, &mut ctl, "the follower");
+
+        type_line(&mut ctl, follower.pane, "");
+        for viewer in [&mut view, &mut follower] {
+            viewer.pump_until("what is printed next", |v| v.shows("AFTER"));
+            assert_mirror_matches_terminal(viewer, &mut ctl, "both follow");
+        }
+    }
+
     #[test]
     fn a_held_view_is_sent_the_rows_that_changed_before_they_became_history() {
         let srv = TestServer::start();
