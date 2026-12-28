@@ -9374,6 +9374,24 @@ fn run_cli_in(
 }
 
 #[test]
+fn a_wait_with_no_time_says_whether_it_is_so_now() {
+    let server = TestServer::start();
+    let run = |args: &[&str]| run_cli(&server, None, args);
+    let (code, pane) = run(&["new-session", "work", "--", "cat"]);
+    assert_eq!(code, Some(0), "{pane}");
+    let (_, status) = run(&["status", "--json"]);
+    let status: serde_json::Value = serde_json::from_str(&status).expect("JSON");
+    let pane = status[0]["tabs"][0]["panes"][0]["id"].to_string();
+
+    let wait = ["wait", &pane, "--status", "done", "--timeout", "0"];
+    assert_eq!(run(&wait), (Some(124), "error: timeout\n".to_string()));
+    let (code, out) = run(&["set-status", "done", "--pane", &pane]);
+    assert_eq!(code, Some(0), "{out}");
+    let (code, out) = run(&wait);
+    assert_eq!(code, Some(0), "{out}");
+}
+
+#[test]
 fn a_new_worktree_is_reported_as_json_whatever_its_hooks_print() {
     let server = TestServer::start();
     let repo = server.dir().join("repo");

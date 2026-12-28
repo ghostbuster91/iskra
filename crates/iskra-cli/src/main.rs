@@ -178,8 +178,9 @@ fn rpc_with_timeout(
 ) -> Result<ServerMsg, (i32, String)> {
     let mut stream = connect_handshake(socket).map_err(|e| (1, e))?;
     if let Some(dur) = timeout {
+        // Zero is "is it so now?", and that answer takes a moment, too.
         stream
-            .set_read_timeout(Some(dur))
+            .set_read_timeout(Some(dur.max(Duration::from_millis(200))))
             .map_err(|e| (1, e.to_string()))?;
     }
     write_frame_blocking(&mut stream, &msg).map_err(|e| (1, e.to_string()))?;
