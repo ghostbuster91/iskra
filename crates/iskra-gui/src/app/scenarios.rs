@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use iskra_proto::{
     ClientMsg, Direction, PaneId, ServerMsg, SessionOverview, TabId, WireAgentState, WireHostOp,
-    WireTurnOp, WireUiPromptKind, WireUiPromptResult,
+    WireKeyAction, WireTurnOp, WireUiPromptKind, WireUiPromptResult,
 };
 use iskra_server::testing::write_script;
 
@@ -19,6 +19,7 @@ use crate::flash::{FlashMode, HintAction};
 use crate::history_search::HistorySearch;
 use crate::inbox::InboxItem;
 use crate::input::{InputMods, PointerButton, PointerKind};
+use crate::keys::LocalAction;
 use crate::notify::Urgency;
 use crate::palette::{ModalKind, ModalOrigin};
 use crate::pasted::{Pasted, PastedImage};
@@ -3532,6 +3533,36 @@ fn a_scripted_prompt_waits_for_the_line_being_typed() {
             indices: Vec::new(),
         }
     );
+}
+
+#[test]
+fn whoever_waits_on_a_prompt_hears_that_another_took_its_place() {
+    let mut h = Harness::start("whoever_waits_on_a_prompt_hears_that_another_took_its_place");
+    h.wait_prompt();
+    h.core_mut()
+        .show_toast("Something", "to read back", Duration::from_secs(1));
+    for action in [
+        LocalAction::CommandPalette,
+        LocalAction::ToastHistory,
+        LocalAction::ConnectHost,
+    ] {
+        let mut cli = h.cli_send(&cli_input("From a script"));
+        h.wait_until("the prompt", |core, _| {
+            matches!(core.modal.as_ref()?.origin, ModalOrigin::Remote(_)).then_some(())
+        });
+        h.core_mut()
+            .dispatch_local_action(action, WireKeyAction::Press);
+        h.pump();
+        let ServerMsg::UiPromptResponse { result, .. } = Harness::cli_reply(&mut cli) else {
+            panic!("expected an answer");
+        };
+        assert!(
+            !matches!(result, WireUiPromptResult::Submitted { .. }),
+            "{result:?}"
+        );
+        h.key("escape");
+        assert!(h.core().modal.is_none());
+    }
 }
 
 #[test]

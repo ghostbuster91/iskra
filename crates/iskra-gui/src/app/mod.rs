@@ -1340,10 +1340,8 @@ impl AppCore {
                 expires_at: Instant::now() + Duration::from_millis(1400),
             });
         } else {
-            self.modal = Some(UiModal::toast_history_picker(
-                &self.toast_log,
-                Instant::now(),
-            ));
+            let picker = UiModal::toast_history_picker(&self.toast_log, Instant::now());
+            self.replace_modal(picker);
         }
         self.request_redraw();
     }
@@ -5510,8 +5508,8 @@ impl AppCore {
                     .get(&pane)
                     .map(Vec::as_slice)
                     .unwrap_or(&[]);
-                self.modal = Some(UiModal::review_notes_picker(pane, list));
-                self.request_redraw();
+                let picker = UiModal::review_notes_picker(pane, list);
+                self.replace_modal(picker);
             }
             None => self.show_toast("Review notes", "No notes", Duration::from_millis(1400)),
         }
@@ -7376,8 +7374,7 @@ impl AppCore {
             }
             LocalAction::ConnectHost if action == WireKeyAction::Press => {
                 self.mouse_drag = None;
-                self.modal = Some(UiModal::connect_host_input());
-                self.request_redraw();
+                self.replace_modal(UiModal::connect_host_input());
             }
             LocalAction::DisconnectHost if action == WireKeyAction::Press => {
                 let hosts: Vec<(ServerId, String, String)> = self
@@ -7401,8 +7398,7 @@ impl AppCore {
                     );
                 } else {
                     self.mouse_drag = None;
-                    self.modal = Some(UiModal::disconnect_host_picker(&hosts));
-                    self.request_redraw();
+                    self.replace_modal(UiModal::disconnect_host_picker(&hosts));
                 }
             }
             LocalAction::SetSessionCwd if action == WireKeyAction::Press => {
@@ -7418,8 +7414,7 @@ impl AppCore {
             LocalAction::CommandPalette if action == WireKeyAction::Press => {
                 self.mouse_drag = None;
                 let leader = self.keys.leader_label();
-                self.modal = Some(UiModal::command_palette(&leader, &self.config));
-                self.request_redraw();
+                self.replace_modal(UiModal::command_palette(&leader, &self.config));
             }
             LocalAction::ToastHistory if action == WireKeyAction::Press => {
                 self.mouse_drag = None;
