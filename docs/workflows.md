@@ -644,8 +644,9 @@ iskra set-turn --abort
 
 An agent can also emit the [Agent Turn Protocol](protocols/agent-turn-protocol.md) in-band (`OSC 7502`
 `begin` / Base64 `data` / `end`, probe with `ESC ] 7502 ; ? ST`). iskra then marks the exact cursor row
-of each `begin`. In-band turns are accepted only while the pane reports an agent status with `app=`
-(§1). iskra keeps the last 32 turns per pane (up to 1 MiB each, 4 MiB in total).
+of each `begin`. Any program that writes to the pane can report a turn this way, so a reply that is
+sent to another pane is labelled with the pane it came from. iskra keeps the last 32 turns per pane
+(up to 1 MiB each, 4 MiB in total).
 
 ---
 

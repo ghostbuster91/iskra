@@ -44,7 +44,7 @@ sequences.
    prompts. `QueryCommandOutput` resolves a row to whichever anchor is nearest above it, a shell
    prompt or a turn start. For a turn, it returns the reported text (`yank`) and the rows from the
    start mark to the end mark (`select`). `WireBlockSource` lets the CLI ask for one kind only. So
-   copy mode `y`/`o`/`a`, `{`/`}`, yank-last-output and send-last-output work on agent turns without
+   copy mode `Y`/`O`/`a`, `{`/`}`, yank-last-output and send-last-output work on agent turns without
    new keys.
 5. **One scanner pass.** `OSC 7502` shares the `OSC 7501` byte scanner (same framing and limits). The
    prefix match takes `7501;` or `7502;`, so PTY output is still walked once.

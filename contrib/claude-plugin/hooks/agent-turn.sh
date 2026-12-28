@@ -1,7 +1,7 @@
 #!/usr/bin/env sh
 # Claude Code UserPromptSubmit / Stop hook: report agent turns to iskra (the side channel of the
 # Agent Turn Protocol, OSC 7502). `UserPromptSubmit` marks where the turn starts, so the prompt
-# jump keys stop there; `Stop` records the reply, so copy mode `y`, `iskra capture --last-turn`
+# jump keys stop there; `Stop` records the reply, so copy mode `Y`, `iskra capture --last-turn`
 # and `iskra send --from-last-turn` get clean text instead of TUI output.
 #
 # Silent and always exits 0: outside iskra, or without the `iskra` binary, it does nothing.
