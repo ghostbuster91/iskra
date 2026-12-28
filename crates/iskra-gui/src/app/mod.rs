@@ -4838,6 +4838,7 @@ impl AppCore {
     /// or a Lua action) so callers never hang.
     fn replace_modal(&mut self, modal: UiModal) {
         let prev = self.modal.replace(modal);
+        self.keys.cancel_leader();
         self.request_redraw();
         match prev {
             // Resuming the run here could open a prompt in the middle of opening this one.

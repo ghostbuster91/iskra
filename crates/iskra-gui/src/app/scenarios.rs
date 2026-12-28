@@ -3536,6 +3536,19 @@ fn a_scripted_prompt_waits_for_the_line_being_typed() {
 }
 
 #[test]
+fn a_prompt_that_opens_after_the_leader_ends_it() {
+    let mut h = Harness::start("a_prompt_that_opens_after_the_leader_ends_it");
+    h.wait_prompt();
+    h.key("ctrl+b");
+    let _cli = h.cli_send(&cli_input("From a script"));
+    h.wait_until("the prompt", |core, _| core.modal.as_ref().map(|_| ()));
+    h.type_text("answer\n");
+    assert!(h.core().modal.is_none());
+    h.type_text("echo in-$((40+2))\n");
+    h.wait_line("in-42");
+}
+
+#[test]
 fn whoever_waits_on_a_prompt_hears_that_another_took_its_place() {
     let mut h = Harness::start("whoever_waits_on_a_prompt_hears_that_another_took_its_place");
     h.wait_prompt();
