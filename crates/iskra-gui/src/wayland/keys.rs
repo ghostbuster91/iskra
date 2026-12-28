@@ -119,6 +119,18 @@ fn function_key(keysym: Keysym) -> Option<Key> {
         Keysym::F10 => Key::F10,
         Keysym::F11 => Key::F11,
         Keysym::F12 => Key::F12,
+        Keysym::F13 => Key::F13,
+        Keysym::F14 => Key::F14,
+        Keysym::F15 => Key::F15,
+        Keysym::F16 => Key::F16,
+        Keysym::F17 => Key::F17,
+        Keysym::F18 => Key::F18,
+        Keysym::F19 => Key::F19,
+        Keysym::F20 => Key::F20,
+        Keysym::F21 => Key::F21,
+        Keysym::F22 => Key::F22,
+        Keysym::F23 => Key::F23,
+        Keysym::F24 => Key::F24,
         _ => return None,
     })
 }
@@ -222,6 +234,7 @@ pub fn evdev_to_ghostty_key(raw_code: u32) -> Key {
         86 => Key::IntlBackslash,
         87 => Key::F11,
         88 => Key::F12,
+        89 => Key::IntlRo,
         96 => Key::NumpadEnter,
         97 => Key::ControlRight,
         98 => Key::NumpadDivide,
@@ -237,10 +250,25 @@ pub fn evdev_to_ghostty_key(raw_code: u32) -> Key {
         109 => Key::PageDown,
         110 => Key::Insert,
         111 => Key::Delete,
+        117 => Key::NumpadEqual,
         119 => Key::Pause,
+        121 => Key::NumpadComma,
+        124 => Key::IntlYen,
         125 => Key::MetaLeft,
         126 => Key::MetaRight,
         127 => Key::ContextMenu,
+        183 => Key::F13,
+        184 => Key::F14,
+        185 => Key::F15,
+        186 => Key::F16,
+        187 => Key::F17,
+        188 => Key::F18,
+        189 => Key::F19,
+        190 => Key::F20,
+        191 => Key::F21,
+        192 => Key::F22,
+        193 => Key::F23,
+        194 => Key::F24,
         _ => Key::Unidentified,
     }
 }
@@ -331,6 +359,15 @@ mod tests {
         assert_eq!(key(83, Keysym::KP_Delete), Key::NumpadDelete);
         assert_eq!(key(71, Keysym::KP_7), Key::Numpad7);
         assert_eq!(key(96, Keysym::KP_Enter), Key::NumpadEnter);
+        // Most layouts have other functions on F13 and up; some have them where they are.
+        assert_eq!(key(183, Keysym::XF86_Tools), Key::F13);
+        assert_eq!(key(194, Keysym::NoSymbol), Key::F24);
+        assert_eq!(key(58, Keysym::F13), Key::F13);
+        // Japanese and Brazilian keyboards, and the keypads of some.
+        assert_eq!(key(89, Keysym::from_char('\\')), Key::IntlRo);
+        assert_eq!(key(124, Keysym::from_char('\\')), Key::IntlYen);
+        assert_eq!(key(117, Keysym::KP_Equal), Key::NumpadEqual);
+        assert_eq!(key(121, Keysym::KP_Separator), Key::NumpadComma);
     }
 
     #[test]
