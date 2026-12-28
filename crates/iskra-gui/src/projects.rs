@@ -5,7 +5,7 @@
 //! works identically over `iskra remote`.
 
 use std::path::Path;
-use std::process::Stdio;
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use serde_json::{Map, Value};
@@ -108,35 +108,39 @@ fn first_error_line(stderr: &str) -> String {
         .to_string()
 }
 
+/// Gives `done` its one answer. A worker whose thread never started, or that ended early, answers
+/// with an error: the picker does not open again until it hears one.
+struct Answer<T, F: FnOnce(ProjectWorkerEvent)> {
+    event: fn(Result<T, String>) -> ProjectWorkerEvent,
+    done: Option<F>,
+}
+
+impl<T, F: FnOnce(ProjectWorkerEvent)> Answer<T, F> {
+    fn give(&mut self, res: Result<T, String>) {
+        if let Some(done) = self.done.take() {
+            done((self.event)(res));
+        }
+    }
+}
+
+impl<T, F: FnOnce(ProjectWorkerEvent)> Drop for Answer<T, F> {
+    fn drop(&mut self) {
+        self.give(Err("`iskra projects` did not run".to_string()));
+    }
+}
+
 /// Spawn `iskra projects list --json` in the background.
 pub fn spawn_list(
     runner: &CliRunner,
     config: &Path,
     done: impl FnOnce(ProjectWorkerEvent) + Send + 'static,
 ) {
-    let Some(slot) = WorkerSlot::try_acquire() else {
-        done(ProjectWorkerEvent::Listed(Err(
-            "a project scan is already in progress".to_string(),
-        )));
-        return;
+    let answer = Answer {
+        event: ProjectWorkerEvent::Listed,
+        done: Some(done),
     };
-    let mut cmd = runner.command(&["projects", "list", "--json"], config);
-    let spawned = std::thread::Builder::new()
-        .name("iskra-projects-list".to_string())
-        .spawn(move || {
-            let _slot = slot;
-            let res = match cmd.stdin(Stdio::null()).output() {
-                Ok(out) if out.status.success() => {
-                    parse_project_list(&String::from_utf8_lossy(&out.stdout))
-                }
-                Ok(out) => Err(first_error_line(&String::from_utf8_lossy(&out.stderr))),
-                Err(e) => Err(format!("cannot run iskra projects: {e}")),
-            };
-            done(ProjectWorkerEvent::Listed(res));
-        });
-    if let Err(e) = spawned {
-        eprintln!("iskra-gui: cannot start project scan thread: {e}");
-    }
+    let cmd = runner.command(&["projects", "list", "--json"], config);
+    spawn(cmd, parse_project_list, answer);
 }
 
 /// Spawn `iskra projects mkdir --json -- <query>` in the background.
@@ -146,28 +150,36 @@ pub fn spawn_create(
     query: String,
     done: impl FnOnce(ProjectWorkerEvent) + Send + 'static,
 ) {
+    let answer = Answer {
+        event: ProjectWorkerEvent::Created,
+        done: Some(done),
+    };
+    let cmd = runner.command(&["projects", "mkdir", "--json", "--", &query], config);
+    spawn(cmd, parse_created_project, answer);
+}
+
+/// Run `cmd` on a thread and answer with what `parse` makes of its output.
+fn spawn<T: 'static, F: FnOnce(ProjectWorkerEvent) + Send + 'static>(
+    mut cmd: Command,
+    parse: fn(&str) -> Result<T, String>,
+    mut answer: Answer<T, F>,
+) {
     let Some(slot) = WorkerSlot::try_acquire() else {
-        done(ProjectWorkerEvent::Created(Err(
-            "too many project operations in progress".to_string(),
-        )));
+        answer.give(Err("too many project operations in progress".to_string()));
         return;
     };
-    let mut cmd = runner.command(&["projects", "mkdir", "--json", "--", &query], config);
     let spawned = std::thread::Builder::new()
-        .name("iskra-projects-mkdir".to_string())
+        .name("iskra-projects".to_string())
         .spawn(move || {
             let _slot = slot;
-            let res = match cmd.stdin(Stdio::null()).output() {
-                Ok(out) if out.status.success() => {
-                    parse_created_project(&String::from_utf8_lossy(&out.stdout))
-                }
+            answer.give(match cmd.stdin(Stdio::null()).output() {
+                Ok(out) if out.status.success() => parse(&String::from_utf8_lossy(&out.stdout)),
                 Ok(out) => Err(first_error_line(&String::from_utf8_lossy(&out.stderr))),
                 Err(e) => Err(format!("cannot run iskra projects: {e}")),
-            };
-            done(ProjectWorkerEvent::Created(res));
+            });
         });
     if let Err(e) = spawned {
-        eprintln!("iskra-gui: cannot start project create thread: {e}");
+        eprintln!("iskra-gui: cannot start the project thread: {e}");
     }
 }
 

@@ -9030,6 +9030,43 @@ fn show_home_session(h: &mut Harness, session: &str) {
 }
 
 #[test]
+fn the_open_project_key_starts_one_scan_at_a_time() {
+    let mut h =
+        Harness::start_with_hosts("the_open_project_key_starts_one_scan_at_a_time", &["box"]);
+    let box_id = wait_host_up(&mut h, "box");
+    new_session_on(&h.host_server("box"), "work");
+    show_host_session(&mut h, "box", box_id, "work");
+    let press = |h: &mut Harness| {
+        h.key("ctrl+b");
+        h.key("O");
+        let scans = h.effects().iter();
+        scans
+            .filter(|e| matches!(e, PlatformEffect::ListProjects { server } if *server == box_id))
+            .count()
+    };
+    assert_eq!(press(&mut h), 1);
+    assert_eq!(press(&mut h), 1);
+
+    // The answer that finds the window elsewhere opens nothing, and the scan is over.
+    h.core_mut()
+        .show_session_on(ServerId::HOME, "main".to_string(), false, None, None);
+    h.wait_until("the window at home", |core, _| {
+        (core.servers.shown == ServerId::HOME).then_some(())
+    });
+    let listed = crate::projects::ProjectWorkerEvent::Listed(Ok(Default::default()));
+    h.core_mut()
+        .handle_project_worker_event(box_id, listed.clone());
+    assert!(h.core().modal.is_none());
+    show_host_session(&mut h, "box", box_id, "work");
+    assert_eq!(press(&mut h), 2);
+    h.deliver_project_event(listed);
+    assert!(matches!(
+        h.core().modal.as_ref().map(|m| &m.origin),
+        Some(ModalOrigin::OpenProject { .. })
+    ));
+}
+
+#[test]
 fn a_lua_action_window_commands_stay_on_the_host_it_started_on() {
     let config = r#"
 local iskra = require("iskra")

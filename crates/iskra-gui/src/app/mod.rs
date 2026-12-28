@@ -2670,21 +2670,22 @@ impl AppCore {
         if self.servers.get(server).is_none() {
             return;
         }
+        if matches!(ev, ProjectWorkerEvent::Listed(_)) {
+            if self.project_list_pending != Some(server) {
+                return;
+            }
+            self.project_list_pending = None;
+            if server != self.servers.shown {
+                return;
+            }
+        }
         match ev {
             ProjectWorkerEvent::Listed(Ok(list)) => {
-                if self.project_list_pending != Some(server) || server != self.servers.shown {
-                    return;
-                }
-                self.project_list_pending = None;
                 self.project_known_sessions
                     .insert(server, list.sessions.clone());
                 self.replace_modal(UiModal::open_project_picker(server, list));
             }
             ProjectWorkerEvent::Listed(Err(msg)) => {
-                if self.project_list_pending != Some(server) || server != self.servers.shown {
-                    return;
-                }
-                self.project_list_pending = None;
                 self.show_toast("Open project failed", msg, Duration::from_secs(5));
             }
             ProjectWorkerEvent::Created(Ok(created)) => {
@@ -7398,7 +7399,9 @@ impl AppCore {
             LocalAction::OpenProject if action == WireKeyAction::Press => {
                 self.mouse_drag = None;
                 let server = self.servers.shown;
-                if self.servers.get(server).is_some_and(|s| s.is_up()) {
+                if self.project_list_pending == Some(server) {
+                    // Its picker opens once the scan is done.
+                } else if self.servers.get(server).is_some_and(|s| s.is_up()) {
                     self.project_list_pending = Some(server);
                     self.effects.push(PlatformEffect::ListProjects { server });
                 } else {
