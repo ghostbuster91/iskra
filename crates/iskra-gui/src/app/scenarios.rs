@@ -6741,7 +6741,15 @@ fn a_split_from_the_history_opens_where_the_command_ran_whatever_the_name() {
 /// The shell that asked for the search is not on screen any more.
 #[test]
 fn a_history_search_closes_when_the_window_shows_another_session() {
-    let home = TestHome::with(&[(".zshrc", "PS1='$ '\nbindkey -e\n")]);
+    let home = TestHome::with(&[(".zshrc", "")]);
+    let slow = home.path().join("slow");
+    // While there is a file `slow`, the shell does not get to read that the search is open.
+    let zshrc = format!(
+        "PS1='$ '\nbindkey -e\n\
+         read() {{ while [[ -e '{}' ]]; do sleep 0.02; done; builtin read \"$@\" }}\n",
+        slow.display()
+    );
+    std::fs::write(home.path().join(".zshrc"), zshrc).expect("write .zshrc");
     let mut h = Harness::start_with_zsh(
         "a_history_search_closes_when_the_window_shows_another_session",
         &home,
@@ -6764,7 +6772,9 @@ fn a_history_search_closes_when_the_window_shows_another_session() {
         other => panic!("expected PaneCreated, got {other:?}"),
     };
     h.type_text("echo t");
-    h.key("ctrl+r");
+    std::fs::write(&slow, "").expect("slow the shell down");
+    // The `x` is still for the search.
+    h.keys_in_one_turn(&["ctrl+r", "x"]);
     history_rows(&mut h);
     h.core_mut().focus_pane_in("second", second);
     h.wait_until("the other session without the search", |core, _| {
@@ -6775,7 +6785,9 @@ fn a_history_search_closes_when_the_window_shows_another_session() {
     h.wait_until("the first session", |core, _| {
         (core.focused_pane == Some(first) && core.session_name == session).then_some(())
     });
+    // Typed at the prompt, even if the shell gets to the search only now.
     h.type_text("wo\n");
+    std::fs::remove_file(&slow).expect("let the shell go on");
     h.wait_line("two");
 }
 

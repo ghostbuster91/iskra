@@ -762,6 +762,8 @@ struct PendingUiPrompt {
     gui_id: ClientId,
     prompt: WireUiPromptKind,
     dispatched: bool,
+    /// The shell that asked for it knows that the window shows it.
+    shell_told: bool,
 }
 
 /// `iskra connect-host` / `disconnect-host` waiting for the window that was asked.
@@ -1645,6 +1647,7 @@ impl ServerState {
             gui_id,
             prompt,
             dispatched: false,
+            shell_told: false,
         });
         self.dispatch_next_ui_prompt_for_gui(gui_id);
     }
@@ -1676,6 +1679,30 @@ impl ServerState {
             words: search.line,
         };
         self.queue_ui_prompt(PromptCaller::Shell(shell), window, prompt);
+    }
+
+    /// The window `gui_id` searches the history, which it does as soon as it shows the search of a
+    /// shell. From then on it has the keys. Those typed before are in the pane, and the shell drops
+    /// them up to the NUL. Later ones are for its line again.
+    fn on_search_shown(&mut self, gui_id: ClientId) {
+        let shown = self.ui_prompts.iter_mut().find_map(|p| {
+            let (PromptCaller::Shell(shell), WireUiPromptKind::History { pane, .. }) =
+                (p.caller, &p.prompt)
+            else {
+                return None;
+            };
+            let first = p.gui_id == gui_id && p.dispatched && !p.shell_told;
+            first.then(|| {
+                p.shell_told = true;
+                (shell, *pane)
+            })
+        });
+        if let (Some((shell, pane)), Some(recorder)) = (shown, &self.recorder) {
+            if let Some(p) = self.panes.get_mut(&pane) {
+                p.pty.queue_write(b"\0");
+            }
+            recorder.search_is_open(shell);
+        }
     }
 
     /// The shell waits no longer: the search was interrupted, or its pane closed.
@@ -2467,16 +2494,7 @@ impl ServerState {
                         p.reported.retain(|(_, reported)| reported != text);
                     }
                 }
-                // The window asks as soon as it shows the search of a shell.
-                let shell = self.ui_prompts.iter().find_map(|p| match p.caller {
-                    PromptCaller::Shell(shell) if p.gui_id == client_id && p.dispatched => {
-                        Some(shell)
-                    }
-                    _ => None,
-                });
-                if let (Some(shell), Some(recorder)) = (shell, &self.recorder) {
-                    recorder.search_is_open(shell);
-                }
+                self.on_search_shown(client_id);
                 let asked = match &mut self.recorder {
                     Some(recorder) => recorder.ask(asker, request),
                     None => Err("this daemon keeps no history of commands".to_string()),

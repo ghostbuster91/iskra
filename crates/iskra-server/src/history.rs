@@ -249,7 +249,7 @@ impl Recorder {
     }
 
     /// The window has the keyboard for the search of `shell`: what was typed before that has been
-    /// written to the pane. Only the first call counts.
+    /// written to the pane, with a NUL after it.
     pub(crate) fn search_is_open(&self, shell: ShellId) {
         self.send(Job::SearchOpen(shell));
     }
@@ -395,16 +395,10 @@ struct Thread {
     /// When to free the texts of the last search.
     forget_at: Option<Instant>,
     /// Shells that wait for an answer.
-    asking: HashMap<ShellId, Asking>,
+    asking: HashMap<ShellId, UnixStream>,
     next_shell: u64,
     /// The daemon ends.
     ended: bool,
-}
-
-struct Asking {
-    stream: UnixStream,
-    /// It was told that the search is open.
-    told: bool,
 }
 
 struct Importing {
@@ -513,13 +507,12 @@ impl Thread {
                 self.answer(asker, deleted);
             }
             Job::SearchOpen(shell) => {
-                if let Some(asking) = self.asking.get_mut(&shell).filter(|a| !a.told) {
-                    asking.told = true;
-                    let _ = asking.stream.write_all(b"open\0");
+                if let Some(stream) = self.asking.get_mut(&shell) {
+                    let _ = stream.write_all(b"open\0");
                 }
             }
             Job::AnswerShell(shell, answer) => {
-                if let Some(Asking { mut stream, .. }) = self.asking.remove(&shell) {
+                if let Some(mut stream) = self.asking.remove(&shell) {
                     let answer = match answer {
                         ShellAnswer::Take(text) => format!("take\0{text}\0"),
                         ShellAnswer::Cancelled => "cancelled\0".to_string(),
@@ -598,8 +591,7 @@ impl Thread {
             search.project = project(&search.dir);
             let shell = ShellId(self.next_shell);
             self.next_shell += 1;
-            let told = false;
-            self.asking.insert(shell, Asking { stream, told });
+            self.asking.insert(shell, stream);
             incoming.asked = Some(shell);
             let _ = self.events.send(FromThread::Pick(shell, search));
         }

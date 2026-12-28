@@ -40,8 +40,8 @@ fi
 [[ "$TERM" == (dumb|linux) ]] && return 0
 # Loaded once, but over an older copy: /etc/zshrc can have that of an installed iskra while a newer
 # daemon brings its own. Raise the number when the hooks change.
-(( ${_ISKRA_ZSH_LOADED:-0} >= 6 )) && return 0
-typeset -g _ISKRA_ZSH_LOADED=6
+(( ${_ISKRA_ZSH_LOADED:-0} >= 7 )) && return 0
+typeset -g _ISKRA_ZSH_LOADED=7
 typeset -gi _iskra_cmd_running=0
 # The id of the command that was reported as started. Empty when there is none.
 typeset -g _iskra_reported=
@@ -122,8 +122,10 @@ _iskra_history_widget() {
       IFS= read -rd '' -u $fd answer
       if [[ $answer == open ]]; then
         # What was typed until then is still in the terminal. It was meant for the search, and an
-        # Enter among it would run the command that is chosen there.
-        while (( PENDING )) && read -k 1 key; do :; done
+        # Enter among it would run the command that is chosen there. The daemon typed a NUL after
+        # it: the search may have closed since, and what follows is for the line. An older daemon
+        # types none.
+        while read -t 1 -k 1 key && [[ $key != $'\0' ]]; do :; done
         IFS= read -rd '' -u $fd answer
       fi
       [[ $answer == take ]] && IFS= read -rd '' -u $fd text && took=1
