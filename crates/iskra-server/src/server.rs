@@ -14242,6 +14242,37 @@ mod tests {
     }
 
     #[test]
+    fn a_second_daemon_on_a_socket_is_refused_and_leaves_the_first_alone() {
+        let srv = TestServer::start();
+        let mut ctl = srv.connect();
+        let second = || {
+            let ended = run_server_with_options(
+                srv.socket(),
+                // One that starts all the same ends at once, instead of the test hanging.
+                Arc::new(AtomicBool::new(true)),
+                ServerOptions {
+                    runtime_dir: Some(srv.dir().to_path_buf()),
+                    home: Some(srv.dir().to_path_buf()),
+                    ..ServerOptions::from_env()
+                },
+            );
+            ended.expect_err("a second daemon").kind()
+        };
+        assert_eq!(second(), io::ErrorKind::AddrInUse);
+        // Also when something cleaned up the lock file under it.
+        let mut lock = srv.socket().as_os_str().to_owned();
+        lock.push(".lock");
+        std::fs::remove_file(lock).unwrap();
+        assert_eq!(second(), io::ErrorKind::AddrInUse);
+
+        assert!(matches!(
+            rpc(&mut ctl, &ClientMsg::ListSessions),
+            ServerMsg::Sessions(_)
+        ));
+        drop(srv.connect());
+    }
+
+    #[test]
     fn a_held_view_is_sent_the_rows_that_changed_before_they_became_history() {
         let srv = TestServer::start();
         let mut ctl = srv.connect();

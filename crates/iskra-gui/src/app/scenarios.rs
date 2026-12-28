@@ -11497,6 +11497,106 @@ fn a_fork_needs_a_layout_with_a_pane_for_the_agent() {
     assert_eq!(repo.branches("repo"), ["main"]);
 }
 
+/// An `iskra-server` process of its own, ended with the test.
+struct ServerProcess(std::process::Child);
+
+impl Drop for ServerProcess {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+#[test]
+fn iskra_daemons_ends_and_removes_only_what_it_is_told_to() {
+    let current = TestServer::start();
+    let dir = |name: &str| current.dir().join(name);
+    let sockets = dir("run/iskra");
+    // Everything of whoever runs the tests stays out of reach: their daemons, state and home.
+    let env: Vec<(&str, String)> = [
+        ("XDG_RUNTIME_DIR", dir("run")),
+        ("XDG_STATE_HOME", dir("state")),
+        ("HOME", dir("home")),
+    ]
+    .map(|(name, path)| {
+        std::fs::create_dir_all(&path).expect("create a directory");
+        (name, path.display().to_string())
+    })
+    .to_vec();
+    let run = |args: &[&str]| run_cli_in(&current, current.dir(), &env, args);
+    let socket = |version: u32| {
+        let file = iskra_proto::daemons::socket_file_name(version);
+        sockets.join(file)
+    };
+    let (old, older) = (
+        iskra_proto::PROTOCOL_VERSION - 1,
+        iskra_proto::PROTOCOL_VERSION - 2,
+    );
+
+    let server = workspace_cli().with_file_name("iskra-server");
+    assert!(
+        server.is_file(),
+        "{}: missing; run `cargo build -p iskra-server` first",
+        server.display()
+    );
+    let mut old_daemon = ServerProcess(
+        std::process::Command::new(server)
+            .arg("--socket")
+            .arg(socket(old))
+            .arg("--config")
+            .arg(dir("none.toml"))
+            .envs(env.iter().map(|(k, v)| (k, v)))
+            .env("SHELL", "/bin/sh")
+            .stdin(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("start a daemon"),
+    );
+    iskra_server::testing::wait_until("the old daemon to listen", || {
+        std::os::unix::net::UnixStream::connect(socket(old)).ok()
+    });
+    // Left by a daemon that was killed.
+    drop(std::os::unix::net::UnixListener::bind(socket(older)).expect("bind a socket"));
+    let on_old = [
+        env.clone(),
+        vec![("ISKRA_SOCKET", socket(old).display().to_string())],
+    ]
+    .concat();
+    let new_session = ["new-session", "precious", "--", "cat"];
+    let (code, out) = run_cli_in(&current, current.dir(), &on_old, &new_session);
+    assert_eq!(code, Some(0), "{out}");
+
+    let (code, out) = run(&["daemons", "prune"]);
+    assert_eq!(code, Some(0), "{out}");
+    assert!(!socket(older).exists() && socket(old).exists(), "{out}");
+
+    // Without a yes it only says what would be lost, and it never ends the one it talks to.
+    let old_name = format!("v{old}");
+    let (code, out) = run(&["daemons", "stop", &old_name]);
+    assert_eq!(code, Some(1), "{out}");
+    assert!(out.contains("precious") && out.contains("--yes"), "{out}");
+    let current_name = format!("v{}", iskra_proto::PROTOCOL_VERSION);
+    let (code, out) = run(&["daemons", "stop", &current_name, "--yes"]);
+    assert_eq!(code, Some(1), "{out}");
+    assert!(out.contains("refusing to stop the daemon"), "{out}");
+    assert!(old_daemon.0.try_wait().expect("its state").is_none());
+
+    let (code, out) = run(&["daemons", "stop", "old", "--yes"]);
+    assert_eq!(code, Some(0), "{out}");
+    assert!(
+        out.contains(&format!("stopped iskra-server {old_name}")),
+        "{out}"
+    );
+    assert!(old_daemon.0.wait().expect("its end").success());
+    assert!(!socket(old).exists());
+    // Its sessions were to end, so none is saved for the next one.
+    let saved = std::fs::read_dir(dir("state/iskra/sessions"))
+        .map(|files| files.count())
+        .unwrap_or_default();
+    assert_eq!(saved, 0);
+    drop(current.connect());
+}
+
 #[test]
 fn a_program_cannot_sign_its_mail_as_the_human() {
     let server = TestServer::start();

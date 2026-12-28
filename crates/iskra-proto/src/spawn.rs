@@ -766,6 +766,65 @@ mod tests {
     }
 
     #[test]
+    fn whoever_loses_the_race_to_start_the_server_connects_to_the_winner() {
+        let tmp = TempDir::new("race");
+        let pid_file = tmp.0.join("pid");
+        let loser = tmp.0.join("fake-server");
+        write_script(
+            &loser,
+            &format!("#!/bin/sh\necho $$ > '{}'\nexit 1\n", pid_file.display()),
+        );
+        let sock = tmp.0.join("server-v58.sock");
+        let mut spawner = SpawnServer::new(&loser, &sock).timeout(Duration::from_secs(5));
+        let no_systemd = tmp.0.join("failing-systemd-run");
+        write_script(
+            &no_systemd,
+            "#!/bin/sh
+exit 1
+",
+        );
+        spawner.systemd_run = Some(no_systemd);
+        spawner.log_path = Some(tmp.0.join("server.log"));
+        // The winner listens from the moment the loser is seen to have ended: signalling it
+        // fails once it was waited for.
+        let connected = spawner.spawn_and_wait(|| {
+            let pid = fs::read_to_string(&pid_file).map_err(|e| e.to_string())?;
+            let pid: libc::pid_t = pid.trim().parse().map_err(|_| "no pid yet".to_string())?;
+            // SAFETY: signal 0 only asks whether the process is there.
+            match unsafe { libc::kill(pid, 0) } {
+                0 => Err("nobody listens".to_string()),
+                _ => Ok("the winner"),
+            }
+        });
+        assert_eq!(connected.expect("the winner's socket"), "the winner");
+    }
+
+    #[test]
+    fn a_scoped_start_that_takes_too_long_is_not_followed_by_another() {
+        let tmp = TempDir::new("slow-scope");
+        let slow_systemd_run = tmp.0.join("slow-systemd-run");
+        let fake_server = tmp.0.join("fake-server");
+        let started = tmp.0.join("started");
+        write_script(&slow_systemd_run, "#!/bin/sh\nexec sleep 2\n");
+        write_script(
+            &fake_server,
+            &format!("#!/bin/sh\n: > '{}'\n", started.display()),
+        );
+        let sock = tmp.0.join("server-v58.sock");
+        let mut spawner = SpawnServer::new(&fake_server, &sock).timeout(Duration::from_millis(200));
+        spawner.systemd_run = Some(slow_systemd_run);
+        spawner.log_path = Some(tmp.0.join("server.log"));
+        let err = spawner
+            .spawn_and_wait::<(), _, _>(|| Err("not listening"))
+            .unwrap_err();
+        assert!(matches!(err, SpawnError::TimedOut { .. }), "got {err:?}");
+        assert!(
+            !started.exists(),
+            "a second one could take the first's socket"
+        );
+    }
+
+    #[test]
     fn missing_server_binary_reports_spawn_error_after_fallback() {
         let tmp = TempDir::new("missing-bin");
         let fake_systemd_run = tmp.0.join("failing-systemd-run");
