@@ -662,7 +662,8 @@ function iskra.set_session_cwd(cwd, opts) end
 function iskra.wait(opts) end
 
 ---Iterate live server events in an `iskra do` script: `for ev in iskra.events({ filter = "pane.exited", timeout = 10 }) do ... end`.
----Leaving the loop, by `break` too, closes the stream.
+---Leaving the loop, by `break` too, closes the stream. It ends by itself when `timeout` is over;
+---a stream the daemon closes is an error.
 ---@param opts? { filter?: iskra.EventFilter|iskra.EventFilter[], session?: string, timeout?: number }
 ---@return fun(): iskra.Event?
 function iskra.events(opts) end

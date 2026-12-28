@@ -208,9 +208,10 @@ impl ScriptHost for SocketScriptHost {
                     return Err(message);
                 }
                 Ok(Some(_)) => {}
+                // The daemon ended, or dropped a script that fell too far behind.
                 Ok(None) => {
                     self.event_subs.remove(&sub_id);
-                    return Ok(None);
+                    return Err("server closed connection".to_string());
                 }
                 Err(e)
                     if matches!(
@@ -407,6 +408,40 @@ end
         };
         run_with_env(server.socket(), &["-e".to_string(), code.to_string()], env)
             .expect("40 streams in turn");
+    }
+
+    #[test]
+    fn a_stream_the_daemon_closes_is_an_error_and_a_timeout_is_not() {
+        let server = TestServer::start();
+        create_session(&server, "ev");
+        let run = |timeout: &str| {
+            let code = format!(
+                "local iskra = require('iskra')\n\
+                 local events = iskra.events({{ timeout = {timeout} }})\n\
+                 iskra.new_tab({{ name = 'listening' }})\n\
+                 for _ in events do end"
+            );
+            let socket = server.socket().to_path_buf();
+            let env = ScriptEnv {
+                session: Some("ev".to_string()),
+                ..ScriptEnv::default()
+            };
+            std::thread::spawn(move || run_with_env(&socket, &["-e".to_string(), code], env))
+        };
+        run("0.2").join().unwrap().expect("the time is over");
+
+        let script = run("60");
+        iskra_server::testing::wait_until("the script to listen", || {
+            let reply = crate::rpc(server.socket(), ClientMsg::GetOverview).ok()?;
+            let ServerMsg::OverviewUpdate(sessions) = reply else {
+                return None;
+            };
+            let tabs = sessions.iter().flat_map(|s| &s.tabs);
+            (tabs.filter(|t| t.name == "listening").count() == 2).then_some(())
+        });
+        server.stop();
+        let err = script.join().unwrap().expect_err("the daemon is gone");
+        assert!(format!("{err:?}").contains("server closed"), "{err:?}");
     }
 
     #[test]
