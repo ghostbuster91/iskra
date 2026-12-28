@@ -739,6 +739,11 @@ fn the_wheel_presses_arrows_in_a_full_screen_program() {
     // `less` and `man` take the arrow keys and track no mouse.
     h.type_text("printf '\\033[?1049h'; echo full; cat -v\n");
     h.wait_line("full");
+    // The terminal echoes keys without `cat`. Once it repeats a line it is there to interrupt.
+    h.type_text("there\n");
+    h.wait_screen("cat to repeat the line", |screen| {
+        screen.lines().filter(|l| l.trim_end() == "there").count() == 2
+    });
     h.scroll(3, 3, 1);
     h.wait_screen("three times Down", |screen| screen.contains("^[[B^[[B^[[B"));
     h.scroll(3, 3, -1);
