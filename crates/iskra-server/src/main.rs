@@ -39,11 +39,16 @@ fn main() {
 
     while let Some(arg) = args.next() {
         match arg.as_str() {
-            "--socket" => {
-                socket_path = args.next().map(PathBuf::from);
-            }
-            "--config" => {
-                config_path = args.next().map(PathBuf::from);
+            "--socket" | "--config" => {
+                let Some(value) = args.next().map(PathBuf::from) else {
+                    log_line!("iskra-server: {arg} needs a value");
+                    std::process::exit(1);
+                };
+                if arg == "--socket" {
+                    socket_path = Some(value);
+                } else {
+                    config_path = Some(value);
+                }
             }
             "-h" | "--help" => {
                 println!("Usage: iskra-server [--socket PATH] [--config PATH] [--version]");

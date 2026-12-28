@@ -11599,22 +11599,64 @@ impl Drop for ServerProcess {
     }
 }
 
+/// The workspace's `iskra-server`.
+fn workspace_server() -> std::path::PathBuf {
+    let server = workspace_cli().with_file_name("iskra-server");
+    assert!(
+        server.is_file(),
+        "{}: missing; run `cargo build -p iskra-server` first",
+        server.display()
+    );
+    server
+}
+
+/// The environment that keeps everything of whoever runs the tests out of a program's reach: their
+/// daemons, state and home.
+fn dirs_of_its_own(root: &std::path::Path) -> Vec<(&'static str, String)> {
+    [
+        ("XDG_RUNTIME_DIR", "run"),
+        ("XDG_STATE_HOME", "state"),
+        ("HOME", "home"),
+    ]
+    .map(|(name, dir)| {
+        let path = root.join(dir);
+        std::fs::create_dir_all(&path).expect("create a directory");
+        (name, path.display().to_string())
+    })
+    .to_vec()
+}
+
+#[test]
+fn a_daemon_does_not_start_when_a_flag_has_no_value() {
+    let other = TestServer::start();
+    for flag in ["--socket", "--config"] {
+        let mut daemon = ServerProcess(
+            std::process::Command::new(workspace_server())
+                .arg(flag)
+                .envs(dirs_of_its_own(other.dir()))
+                .env_remove("ISKRA_SOCKET")
+                .env_remove("ISKRA_CONFIG")
+                .stdin(std::process::Stdio::null())
+                .stderr(std::process::Stdio::piped())
+                .spawn()
+                .expect("start iskra-server"),
+        );
+        let status = iskra_server::testing::wait_until("it to end", || {
+            daemon.0.try_wait().expect("wait for iskra-server")
+        });
+        let stderr = daemon.0.stderr.take().expect("its stderr");
+        let said = std::io::read_to_string(stderr).expect("read its stderr");
+        assert_eq!(status.code(), Some(1), "{said}");
+        assert!(said.contains(&format!("{flag} needs a value")), "{said}");
+    }
+}
+
 #[test]
 fn iskra_daemons_ends_and_removes_only_what_it_is_told_to() {
     let current = TestServer::start();
     let dir = |name: &str| current.dir().join(name);
     let sockets = dir("run/iskra");
-    // Everything of whoever runs the tests stays out of reach: their daemons, state and home.
-    let env: Vec<(&str, String)> = [
-        ("XDG_RUNTIME_DIR", dir("run")),
-        ("XDG_STATE_HOME", dir("state")),
-        ("HOME", dir("home")),
-    ]
-    .map(|(name, path)| {
-        std::fs::create_dir_all(&path).expect("create a directory");
-        (name, path.display().to_string())
-    })
-    .to_vec();
+    let env = dirs_of_its_own(current.dir());
     let run = |args: &[&str]| run_cli_in(&current, current.dir(), &env, args);
     let socket = |version: u32| {
         let file = iskra_proto::daemons::socket_file_name(version);
@@ -11625,14 +11667,8 @@ fn iskra_daemons_ends_and_removes_only_what_it_is_told_to() {
         iskra_proto::PROTOCOL_VERSION - 2,
     );
 
-    let server = workspace_cli().with_file_name("iskra-server");
-    assert!(
-        server.is_file(),
-        "{}: missing; run `cargo build -p iskra-server` first",
-        server.display()
-    );
     let mut old_daemon = ServerProcess(
-        std::process::Command::new(server)
+        std::process::Command::new(workspace_server())
             .arg("--socket")
             .arg(socket(old))
             .arg("--config")
