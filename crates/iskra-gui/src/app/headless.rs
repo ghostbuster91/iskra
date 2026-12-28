@@ -571,7 +571,7 @@ impl Harness {
     pub fn edit_config(&mut self, toml: &str) {
         let _ = writeln!(self.transcript, "config file <<\n{toml}");
         std::fs::write(&self.state.core.config_path, toml).expect("write GUI config");
-        self.state.core.reload_config(true);
+        self.state.core.reload_config(None);
         self.pump();
     }
 
@@ -580,7 +580,7 @@ impl Harness {
     pub fn search_for_config(&mut self) {
         let dir = self.state.core.config_path.parent();
         self.state.core.config_dir = Some(dir.expect("config directory").to_path_buf());
-        self.state.core.reload_config(true);
+        self.state.core.reload_config(None);
         self.pump();
     }
 
@@ -603,7 +603,7 @@ impl Harness {
         );
         write_file(&path, contents);
         if watched {
-            self.state.core.reload_config(true);
+            self.state.core.reload_config(None);
             self.pump();
         }
         watched

@@ -1393,10 +1393,10 @@ impl AppCore {
         self.effects.push(PlatformEffect::WatchConfigFiles(files));
     }
 
-    /// Read the config file again and apply it. With `sync_server`, its daemon settings go to
-    /// the server too (the colors only when they changed); a reload the server announced
-    /// (`ConfigReloaded`) has them there already.
-    pub fn reload_config(&mut self, sync_server: bool) {
+    /// Read the config file again and apply it. Its daemon settings go to the servers too (the
+    /// colors only when they changed), unless a server announced the reload (`announced_by`).
+    /// That one has read the user's config itself, which is not this window's if that was named.
+    pub fn reload_config(&mut self, announced_by: Option<ServerId>) {
         if let Some(dir) = &self.config_dir {
             self.config_path = current_config_in(dir);
         }
@@ -1476,7 +1476,16 @@ impl AppCore {
                     self.mouse_drag = None;
                     self.send_resize();
                 }
-                if sync_server {
+                if let Some(server) = announced_by {
+                    let remote = self.servers.get(server).map(|srv| srv.host.is_some());
+                    let theme = Some(&self.config.theme);
+                    if self.config_dir.is_none()
+                        && let Some(msg) =
+                            remote.and_then(|remote| server_config_msg(&self.config, theme, remote))
+                    {
+                        self.send_to(server, &msg);
+                    }
+                } else {
                     // Every server that has this window's config gets the change: a remote
                     // daemon only the colors, when they changed.
                     let configured: Vec<(ServerId, bool)> = self
@@ -4224,7 +4233,7 @@ impl AppCore {
                 }
             }
             ServerMsg::ConfigReloaded => {
-                self.reload_config(false);
+                self.reload_config(Some(from));
             }
             ServerMsg::Error { message } => {
                 // A server that answers `Hello` with an error speaks another protocol version.
@@ -7237,7 +7246,7 @@ impl AppCore {
                 self.apply_font_zoom(0.0);
             }
             LocalAction::ReloadConfig if action == WireKeyAction::Press => {
-                self.reload_config(true);
+                self.reload_config(None);
             }
             LocalAction::EnterCopyMode if action == WireKeyAction::Press => {
                 if let Some(pane) = self.focused_pane

@@ -4970,6 +4970,43 @@ fn a_window_follows_a_move_between_config_formats() {
 }
 
 #[test]
+fn a_window_with_a_config_of_its_own_puts_it_back_after_a_reload() {
+    let mut h = Harness::start_with_lua_config(
+        "a_window_with_a_config_of_its_own_puts_it_back_after_a_reload",
+        "return { theme = { name = 'nord' }, font = { size = 14 } }\n",
+        &[],
+    );
+    let bg = |name: &str| {
+        let c = iskra_config::ThemePalette::by_name(name)
+            .expect("built-in theme")
+            .background;
+        iskra_vt::Rgb::new(c.r, c.g, c.b)
+    };
+    h.wait_prompt();
+
+    // `iskra reload-config` in a shell that knows only the default file.
+    let other = iskra_config::Config {
+        theme: iskra_config::ThemePalette::by_name("rose-pine").expect("built-in theme"),
+        ..Default::default()
+    };
+    let config = other.server_settings().to_wire();
+    let config_path = h.core().config_path.clone();
+    let edited = "return { theme = { name = 'nord' }, font = { size = 18 } }\n";
+    std::fs::write(config_path, edited).expect("edit config.lua");
+    let reply = h.cli_request(&ClientMsg::ApplyServerConfig {
+        config,
+        announce: true,
+    });
+    assert_eq!(reply, ServerMsg::Ok);
+    h.wait_until("the window to reload its config", |core, _| {
+        (core.config.font.size == 18.0).then_some(())
+    });
+    // A pane made after that has the colors the server has now.
+    let (_, new) = split_in_two(&mut h);
+    assert_eq!(h.core().frames[&new].default_bg, bg("nord"));
+}
+
+#[test]
 fn saving_the_theme_an_action_tried_in_one_session_gives_it_to_the_panes() {
     let config = r#"
 local iskra = require("iskra")

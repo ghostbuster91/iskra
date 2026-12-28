@@ -1517,7 +1517,7 @@ fn main() -> std::process::ExitCode {
                 .as_ref()
                 .is_some_and(ConfigWatcher::drain_matches);
             if changed {
-                app.core.reload_config(true);
+                app.core.reload_config(None);
             }
             Ok(PostAction::Continue)
         });
