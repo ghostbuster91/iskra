@@ -124,7 +124,8 @@ pub struct WireAgentStatus {
     pub updated_at_ms: u64,
     /// Unix timestamp in milliseconds when the record entered its current `state`.
     ///
-    /// Unlike `updated_at_ms`, re-reporting the same state (e.g. a new `msg=`) keeps it.
+    /// Unlike `updated_at_ms`, re-reporting the same state (e.g. a new `msg=`) keeps it. Not for
+    /// `waiting`: each report of that is a prompt of its own.
     pub state_since_ms: u64,
     /// Set on a `working` pane that sent no status report for `[agents] stall_after`: the Unix
     /// timestamp in milliseconds of its last report, the moment it went quiet. Set only on a
