@@ -342,14 +342,22 @@ function startPaneBridge(
           });
           return;
         }
-        for (const patch of patches) {
+        // The session drops a patch it cannot apply without a word, and does not count it.
+        const count = () => {
+          const { status } = app.session;
+          return "patchCount" in status ? status.patchCount : 0;
+        };
+        const ignored = patches.filter((patch) => {
+          const before = count();
           app.session.dispatch({ type: "stream.patch", patch });
-        }
+          return count() === before;
+        });
         pushState(false);
         sendLine({
           id,
           result: {
-            applied: patches.length,
+            applied: patches.length - ignored.length,
+            ignored: ignored.map((patch) => patch.path),
             status: app.session.status,
             state: app.session.state,
           },

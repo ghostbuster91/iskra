@@ -543,6 +543,7 @@
               done
               ask 1002 nosuch '{}'
               ask 1003 patch '{}'
+              ask 1005 patch '{"op":"replace","path":"nonsense","value":1}'
               ask 1004 act '{"ref":"merge","action":"activate"}'
               EOF
               chmod +x calls
@@ -553,6 +554,7 @@
               grep -q '"branch":"patched"' pressed.json
               grep '^{"id":1,' replies | grep -q 'not_ready\|"ref":"merge"'
               grep -q '^{"id":1001,"result":{"applied":1,' replies
+              grep -q '^{"id":1005,"result":{"applied":0,"ignored":\["nonsense"\]' replies
               grep -q '^{"id":1002,"code":"unknown_method"' replies
               grep -q '^{"id":1003,"code":"invalid_params"' replies
               grep '"type":"set_state"' replies | grep -q '"branch":"patched"'
