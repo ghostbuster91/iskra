@@ -21,7 +21,9 @@ use iskra_gui::renderer::GpuRenderer;
 use iskra_gui::servers::{self, ServerId, TunnelError, TunnelReady};
 use iskra_gui::staging;
 use iskra_proto::remote::RemoteTarget;
-use iskra_proto::{PaneId, WireKeyAction, daemons, default_socket_dir, logs, own_socket_path};
+use iskra_proto::{
+    MAX_PASTE_BYTES, PaneId, WireKeyAction, daemons, default_socket_dir, logs, own_socket_path,
+};
 
 mod wayland;
 use wayland::keys::{input_mods, key_input, physical_key};
@@ -625,8 +627,9 @@ struct IncomingDrag {
     y: f64,
 }
 
-/// The most worth reading of a drop: a long list of files, or a large piece of text.
-const MAX_DROP_BYTES: usize = 16 * 1024 * 1024;
+/// The most worth reading of a drop: a long list of files, or a large piece of text. One more than
+/// can be pasted, so what is longer is seen to be.
+const MAX_DROP_BYTES: usize = MAX_PASTE_BYTES + 1;
 
 /// The most read of a pasted or dropped image: a PNG of a screenshot of several large displays.
 const MAX_IMAGE_BYTES: usize = 64 * 1024 * 1024;

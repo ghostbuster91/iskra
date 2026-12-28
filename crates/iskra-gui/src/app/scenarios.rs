@@ -5385,6 +5385,25 @@ fn files_copied_or_dropped_reach_the_program_as_paths() {
     h.wait_line("dropped-text");
 }
 
+#[test]
+fn a_paste_that_is_too_long_is_refused_whole() {
+    let mut h = Harness::start("a_paste_that_is_too_long_is_refused_whole");
+    h.wait_prompt();
+    let pane = h.core().focused_pane.expect("attached");
+    let target = crate::platform::PasteTarget::Pane(ServerId::HOME, pane);
+    // As much as the window reads of a longer one.
+    let long = "x".repeat(target.max_bytes());
+    h.core_mut().on_paste(target, Pasted::Text(long));
+    h.pump();
+    assert_eq!(
+        wait_toast_body(&mut h, "Not pasted"),
+        "It is longer than 16 MiB"
+    );
+    h.type_text("echo still-$((40+2))\n");
+    h.wait_line("still-42");
+    assert!(!h.screen().contains("xxx"), "{}", h.screen());
+}
+
 /// A window on `build-box`, whose programs keep their caches in the returned directory, apart
 /// from this machine's. ssh runs its command here, and says it is a live master when asked.
 fn on_build_box(name: &str) -> (Harness, std::path::PathBuf) {

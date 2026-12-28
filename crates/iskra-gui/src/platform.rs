@@ -6,7 +6,7 @@
 use std::path::PathBuf;
 
 pub use cursor_icon::CursorIcon;
-use iskra_proto::PaneId;
+use iskra_proto::{MAX_PASTE_BYTES, PaneId};
 
 use crate::agent_cli::AgentCliKind;
 use crate::notify::Notification;
@@ -119,7 +119,8 @@ impl PasteTarget {
     /// The most clipboard text worth reading for this target.
     pub fn max_bytes(self) -> usize {
         match self {
-            PasteTarget::Pane(..) => 16 * 1024 * 1024,
+            // One more than can be pasted, so what is longer is seen to be.
+            PasteTarget::Pane(..) => MAX_PASTE_BYTES + 1,
             PasteTarget::Modal | PasteTarget::Search => 64 * 1024,
         }
     }

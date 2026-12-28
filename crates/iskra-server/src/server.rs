@@ -2298,7 +2298,11 @@ impl ServerState {
                 if let Some(p) = self.panes.get_mut(&pane) {
                     let encoded = p.terminal.encode_paste(&text);
                     if !encoded.is_empty() {
-                        p.pty.queue_write(&encoded);
+                        if !p.pty.queue_write(&encoded) {
+                            let message = format!("pane {} input buffer is full", pane.0);
+                            self.send_to_client(client_id, &ServerMsg::Error { message });
+                            return true;
+                        }
                         p.note_input(&encoded);
                         p.immediate_flush_requested = true;
                     }
@@ -9917,6 +9921,48 @@ mod tests {
             }
             other => panic!("expected AttentionQueue, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn a_paste_is_written_whole_or_not_at_all() {
+        let srv = TestServer::start();
+        let mut c = srv.connect();
+        let mut ask = |msg: &ClientMsg| {
+            write_frame_blocking(&mut c, msg).unwrap();
+            read_frame_blocking::<_, ServerMsg>(&mut c).unwrap()
+        };
+        let created = ask(&ClientMsg::NewSession {
+            name: "work".to_string(),
+            cols: 80,
+            rows: 24,
+            cwd: None,
+            command: vec!["cat".to_string()],
+            pinned: false,
+            hidden: false,
+        });
+        let Some(ServerMsg::PaneCreated { pane, .. }) = created else {
+            panic!("expected PaneCreated, got {created:?}");
+        };
+        let refused = ask(&ClientMsg::Paste {
+            pane,
+            text: "x".repeat(17 * 1024 * 1024),
+        });
+        assert_eq!(
+            refused,
+            Some(ServerMsg::Error {
+                message: format!("pane {} input buffer is full", pane.0),
+            })
+        );
+        write_frame_blocking(
+            &mut c,
+            &ClientMsg::Paste {
+                pane,
+                text: "short\r".to_string(),
+            },
+        )
+        .unwrap();
+        let screen = srv.wait_capture_contains(pane, "short");
+        assert!(!screen.contains('x'), "{screen}");
     }
 
     #[test]

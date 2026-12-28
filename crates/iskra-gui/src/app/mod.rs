@@ -23,13 +23,13 @@ use iskra_lua::{
     MAX_WAITING_ACTIONS, PaneInfo, Resume, Step, TaskId, ThemeScope, WindowCommand,
 };
 use iskra_proto::{
-    AttentionItem, ClientMsg, Direction, LayoutSnapshot, PROTOCOL_VERSION, PaneId, QuestionId,
-    RequestId, ServerMsg, SessionOverview, SplitAxis, TabId, TabOverview, WireAgentState,
-    WireAgentStatus, WireBlockSource, WireBlockedKind, WireCommandTime, WireEvent, WireEventKind,
-    WireHostOp, WireImageEncoding, WireJumpStop, WireKeyAction, WireKeyEvent, WireMailKind,
-    WireMouseAction, WireMouseButton, WireMouseEvent, WireNote, WirePassthrough, WirePlacement,
-    WireProgressState, WireReply, WireRequest, WireScrollbar, WireTurnMeta, WireUiPromptResult,
-    WireViewport,
+    AttentionItem, ClientMsg, Direction, LayoutSnapshot, MAX_PASTE_BYTES, PROTOCOL_VERSION, PaneId,
+    QuestionId, RequestId, ServerMsg, SessionOverview, SplitAxis, TabId, TabOverview,
+    WireAgentState, WireAgentStatus, WireBlockSource, WireBlockedKind, WireCommandTime, WireEvent,
+    WireEventKind, WireHostOp, WireImageEncoding, WireJumpStop, WireKeyAction, WireKeyEvent,
+    WireMailKind, WireMouseAction, WireMouseButton, WireMouseEvent, WireNote, WirePassthrough,
+    WirePlacement, WireProgressState, WireReply, WireRequest, WireScrollbar, WireTurnMeta,
+    WireUiPromptResult, WireViewport,
 };
 use iskra_vt::{CELL_FLAG_HAS_EXPLICIT_BG, CursorStyle, Frame, Key, Rgb};
 
@@ -1225,10 +1225,14 @@ impl AppCore {
         }
     }
 
-    /// Paste `text` into `pane` of the shown server, which takes this client back to its bottom.
-    fn paste_into_pane(&mut self, pane: PaneId, text: String) {
-        self.sync_held_view();
-        self.send(&ClientMsg::Paste { pane, text });
+    /// Paste `text` into `pane` of the shown server, and say so in a toast called `title` that
+    /// shows its start, or in another why not.
+    fn paste_and_say(&mut self, title: &str, pane: PaneId, text: String) {
+        let preview: String = text.chars().take(42).collect();
+        match self.paste_into(PasteTarget::Pane(self.servers.shown, pane), text) {
+            Ok(()) => self.show_toast(title, preview, Duration::from_millis(1400)),
+            Err(e) => self.show_toast("Not pasted", e, Duration::from_secs(4)),
+        }
     }
 
     /// The server closed the connection without being asked to. The window is about to go,
@@ -5800,9 +5804,7 @@ impl AppCore {
         self.mouse_drag = None;
         let text = text.trim_end_matches(['\r', '\n']);
         if !text.is_empty() {
-            self.paste_into_pane(dest, text.to_string());
-            let preview: String = text.chars().take(42).collect();
-            self.show_toast("Pasted", preview, Duration::from_millis(1400));
+            self.paste_and_say("Pasted", dest, text.to_string());
         }
         if self.focused_pane != Some(dest) {
             self.send_focus_pane(dest);
@@ -5900,9 +5902,7 @@ impl AppCore {
             HintAction::Paste => {
                 self.copy_mode = None;
                 if !text.is_empty() {
-                    self.paste_into_pane(origin, text.clone());
-                    let preview: String = text.chars().take(42).collect();
-                    self.show_toast("Pasted hint", preview, Duration::from_millis(1400));
+                    self.paste_and_say("Pasted hint", origin, text);
                 }
                 self.request_redraw();
             }
@@ -8053,8 +8053,10 @@ impl AppCore {
         };
         if !needs_staging {
             let paste = pasted.into_text();
-            if !paste.text.is_empty() {
-                self.paste_into(target, paste.text);
+            if !paste.text.is_empty()
+                && let Err(e) = self.paste_into(target, paste.text)
+            {
+                self.show_toast("Not pasted", e, Duration::from_secs(4));
             }
             return;
         }
@@ -8097,56 +8099,54 @@ impl AppCore {
     /// `PlatformEffect::StagePaste` is done: paste where the files are now, or say what failed.
     pub fn paste_staged(&mut self, server: ServerId, pane: PaneId, staged: Result<String, String>) {
         let failed = match staged {
-            Ok(text) => {
-                if self.paste_into(PasteTarget::Pane(server, pane), text) {
-                    return;
-                }
-                "The connection to the pane is gone".to_string()
-            }
-            Err(e) => e,
+            Ok(text) => self.paste_into(PasteTarget::Pane(server, pane), text),
+            Err(e) => Err(e),
         };
-        self.show_toast("Files not pasted", failed, Duration::from_secs(8));
+        if let Err(e) = failed {
+            self.show_toast("Files not pasted", e, Duration::from_secs(8));
+        }
     }
 
-    /// Paste `text`, and return whether there was something to paste it into.
-    fn paste_into(&mut self, target: PasteTarget, text: String) -> bool {
+    /// Paste `text`, or say why it did not reach the pane. One that is too long is not cut: a part
+    /// of it could do harm. A prompt or a search that is gone by now takes nothing.
+    fn paste_into(&mut self, target: PasteTarget, text: String) -> Result<(), String> {
+        let gone = || Err("The connection to the pane is gone".to_string());
         match target {
+            PasteTarget::Pane(..) if text.len() > MAX_PASTE_BYTES => {
+                return Err(format!("It is longer than {} MiB", MAX_PASTE_BYTES >> 20));
+            }
             // Into the pane it was asked for, on its server, even if the window shows another
             // by now; nowhere if that server is gone or waiting to reattach.
             PasteTarget::Pane(server, pane) => {
                 if server == self.servers.shown {
                     if !self.has_live_session() {
-                        return false;
+                        return gone();
                     }
                     self.sync_held_view();
                 }
-                let sent = self.send_to(server, &ClientMsg::Paste { pane, text });
-                if sent {
-                    self.flush_now(server);
+                if !self.send_to(server, &ClientMsg::Paste { pane, text }) {
+                    return gone();
                 }
-                sent
+                self.flush_now(server);
             }
             PasteTarget::Modal => {
-                let taken = self.modal.as_mut().is_some_and(|m| m.paste_text(&text));
-                if taken {
+                if self.modal.as_mut().is_some_and(|m| m.paste_text(&text)) {
                     self.ask_history();
                     self.request_redraw();
                 }
-                taken
             }
             PasteTarget::Search => {
-                let Some((pane, cmd)) = self
+                if let Some((pane, cmd)) = self
                     .copy_mode
                     .as_mut()
                     .filter(|cm| cm.takes_search_text())
                     .map(|cm| (cm.pane, cm.paste_into_search(&text)))
-                else {
-                    return false;
-                };
-                self.execute_copy_command(pane, cmd);
-                true
+                {
+                    self.execute_copy_command(pane, cmd);
+                }
             }
         }
+        Ok(())
     }
 
     /// Something was dropped on the window at this point, in logical surface coordinates. It is

@@ -14,7 +14,8 @@ use iskra_proto::process::{ProcessStat, children_of, name_of};
 
 /// Upper bound on buffered writes queued for a single PTY whose foreground process is not
 /// draining stdin. Prevents unbounded daemon memory growth from repeated large `Paste`/`SendText`.
-const MAX_PENDING_WRITE_BYTES: usize = 16 * 1024 * 1024;
+/// The longest paste, with room for the marks around it.
+const MAX_PENDING_WRITE_BYTES: usize = iskra_proto::MAX_PASTE_BYTES + 1024;
 
 pub struct PtySpawnConfig<'a> {
     pub cols: u16,
@@ -353,11 +354,15 @@ impl Pty {
         }
     }
 
-    /// Queue bytes to write to the PTY master. Returns `false` if the pending write buffer would
-    /// exceed [`MAX_PENDING_WRITE_BYTES`] even after attempting a non-blocking flush.
+    /// Queue bytes to write to the PTY master. Returns `false`, with none of them written, if the
+    /// pending write buffer would exceed [`MAX_PENDING_WRITE_BYTES`] even after attempting a
+    /// non-blocking flush.
     pub fn queue_write(&mut self, data: &[u8]) -> bool {
         if data.is_empty() {
             return true;
+        }
+        if data.len() > MAX_PENDING_WRITE_BYTES {
+            return false;
         }
         // Fast path: when no bytes are buffered, write directly to the PTY fd without allocating
         // or copying into `pending_write`.
@@ -387,13 +392,9 @@ impl Pty {
             if off >= data.len() {
                 return true;
             }
-            let tail = &data[off..];
-            if tail.len() > MAX_PENDING_WRITE_BYTES {
-                return false;
-            }
             self.pending_write.clear();
             self.pending_write_offset = 0;
-            self.pending_write.extend_from_slice(tail);
+            self.pending_write.extend_from_slice(&data[off..]);
             return true;
         }
 

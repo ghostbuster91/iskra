@@ -1311,6 +1311,9 @@ pub enum WireSelectionMode {
     Block,
 }
 
+/// The longest text one `ClientMsg::Paste` can bring.
+pub const MAX_PASTE_BYTES: usize = 16 * 1024 * 1024;
+
 /// The largest grid a pane's terminal can have.
 pub const MAX_TERM_COLS: u16 = 1024;
 pub const MAX_TERM_ROWS: u16 = 512;
