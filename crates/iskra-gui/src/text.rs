@@ -1165,6 +1165,7 @@ fn is_ascii_fast_run(s: &str) -> bool {
 /// Returns `Some(ch)` when `s` is a single Unicode scalar (e.g. `│`, `󰈔`, `ą`) or a repetition of
 /// the same non-ASCII-punctuation scalar (e.g. `────────────` in Telescope borders), allowing O(1)
 /// glyph lookup without invoking HarfBuzz while keeping ASCII operator ligatures (`===`, `//`) intact.
+/// Two regional indicators are a flag, also when they are the same letter.
 fn single_or_repeated_non_ligature_char(s: &str) -> Option<char> {
     let mut chars = s.chars();
     let first = chars.next()?;
@@ -1175,7 +1176,7 @@ fn single_or_repeated_non_ligature_char(s: &str) -> Option<char> {
         }
         count += 1;
     }
-    if count > 1 && first.is_ascii_punctuation() {
+    if count > 1 && (first.is_ascii_punctuation() || ('\u{1F1E6}'..='\u{1F1FF}').contains(&first)) {
         return None;
     }
     Some(first)
@@ -1531,6 +1532,21 @@ mod tests {
             // The surrounding text still goes through the font path.
             assert_eq!(out.len(), 15);
         }
+    }
+
+    #[test]
+    fn a_flag_of_one_letter_twice_is_drawn_like_any_other() {
+        let mut text = TextEngine::new(14.0, 1.0);
+        // One glyph each with a font that has flags, a glyph per letter without.
+        let mut glyphs = |flag: &str| {
+            let mut cell = make_cell(' ', Rgb::new(255, 255, 255));
+            cell.text = iskra_vt::CellText::from_str_slice(flag);
+            cell.set_width(CellWidth::Wide);
+            let mut out = Vec::new();
+            text.shape_row_cached(0, 0, &[cell], 0.0, 0.0, &mut out);
+            out.len()
+        };
+        assert_eq!(glyphs("🇪🇪"), glyphs("🇪🇺"));
     }
 
     #[test]
