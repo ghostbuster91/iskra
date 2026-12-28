@@ -9067,6 +9067,57 @@ fn the_open_project_key_starts_one_scan_at_a_time() {
 }
 
 #[test]
+fn a_lua_action_whose_host_is_gone_ends_instead_of_acting_on_the_one_shown() {
+    let config = r#"
+local iskra = require("iskra")
+iskra.action("switch_after_prompt", function(ctx)
+  local name = iskra.ui.input({ prompt = "Session" })
+  iskra.switch_session(name, { create = true })
+end)
+return { remote = { hosts = { "box" } }, keys = { leader_bindings = { z = "lua:switch_after_prompt" } } }
+"#;
+    let mut h = Harness::start_with_lua_config_on_hosts(
+        "a_lua_action_whose_host_is_gone_ends_instead_of_acting_on_the_one_shown",
+        config,
+        &[],
+        &["box"],
+    );
+    let box_id = wait_host_up(&mut h, "box");
+    new_session_on(&h.host_server("box"), "work");
+    show_host_session(&mut h, "box", box_id, "work");
+    h.key("ctrl+b");
+    h.key("z");
+    h.wait_until("the action's prompt", |core, _| {
+        matches!(
+            core.modal.as_ref().map(|m| &m.origin),
+            Some(ModalOrigin::Lua(_))
+        )
+        .then_some(())
+    });
+    h.core_mut()
+        .show_session_on(ServerId::HOME, "main".to_string(), false, None, None);
+    h.wait_until("the window at home", |core, _| {
+        (core.servers.shown == ServerId::HOME).then_some(())
+    });
+    h.hold_tunnels();
+    h.drop_link("box");
+    h.wait_until("box to be lost", |core, _| {
+        (!core.servers.get(box_id)?.is_up()).then_some(())
+    });
+
+    h.type_text("fromlua");
+    h.key("enter");
+    h.wait_until("the action to end", |core, _| {
+        let toast = core.toast.as_ref()?;
+        (toast.title == "Lua error" && toast.body == "its host is gone").then_some(())
+    });
+    let ServerMsg::Sessions(sessions) = h.cli_request(&ClientMsg::ListSessions) else {
+        panic!("expected Sessions");
+    };
+    assert!(sessions.iter().all(|s| s.name != "fromlua"), "{sessions:?}");
+}
+
+#[test]
 fn a_lua_action_window_commands_stay_on_the_host_it_started_on() {
     let config = r#"
 local iskra = require("iskra")

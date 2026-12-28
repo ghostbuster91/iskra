@@ -7630,18 +7630,28 @@ impl AppCore {
     /// waits for.
     fn lua_step(&mut self, task: TaskId, step: Step) {
         let generation = self.lua_generation;
-        let task_server = self
-            .lua_task_server
-            .get(&task)
-            .copied()
-            .unwrap_or(self.servers.shown);
+        // A run acts on the server that was shown when it started, also after the window moved
+        // on, and ends once it asks anything of a server that is lost: every run gets one when it
+        // starts, and it is taken away only then (ADR-0029, point 15).
+        let server = self.lua_task_server.get(&task).copied();
+        let mut lost = false;
         let commands = self
             .lua
             .as_mut()
             .map(LuaRuntime::take_commands)
             .unwrap_or_default();
         for command in commands {
-            self.apply_window_command(task_server, command);
+            let for_server = matches!(
+                command,
+                WindowCommand::SetTheme { .. }
+                    | WindowCommand::ResetTheme
+                    | WindowCommand::SwitchSession { .. }
+            );
+            if for_server && server.is_none() {
+                lost = true;
+                continue;
+            }
+            self.apply_window_command(server.unwrap_or(self.servers.shown), command);
             // A command reloaded the config: stop running commands from the replaced state.
             if self.lua_generation != generation {
                 return;
@@ -7654,6 +7664,13 @@ impl AppCore {
         {
             self.sync_lua_event_subscriptions();
         }
+        let asks = matches!(
+            step,
+            Step::Waiting(HostRequest::Open(_) | HostRequest::Server(_))
+        );
+        let Some(server) = server.or((!lost && !asks).then_some(self.servers.shown)) else {
+            return self.end_lua_run(task, "its host is gone".to_string());
+        };
         match step {
             Step::Finished => {
                 self.lua_task_server.remove(&task);
@@ -7673,24 +7690,17 @@ impl AppCore {
                 self.show_toast("Lua error", message, Duration::from_secs(5));
             }
             Step::Waiting(HostRequest::Open(req)) => {
-                let server = task_server;
                 self.lua_open(task, server, req);
             }
             Step::Waiting(HostRequest::Server(mut request)) => {
-                // A run asks the server that was shown when it started, also after the window
-                // moved on, and ends once that server is lost: every run gets one when it starts,
-                // and it is taken away only then (ADR-0029, point 15).
-                let server = self.lua_task_server.get(&task).copied();
-                // That server knows no session of a window that moved on: the one it had there.
-                if let Some(left) = server
-                    .filter(|&server| server != self.servers.shown)
-                    .and_then(|server| self.servers.get(server)?.last_session_id)
+                // A server knows no session of a window that moved on: the one it had there.
+                if server != self.servers.shown
+                    && let Some(left) = self.servers.get(server).and_then(|s| s.last_session_id)
                 {
                     use_session(&mut request, left);
                 }
-                let id = self.new_request_id(server.unwrap_or(self.servers.shown));
-                let client = server.and_then(|server| self.servers.client_mut(server));
-                let sent = match client {
+                let id = self.new_request_id(server);
+                let sent = match self.servers.client_mut(server) {
                     Some(client) => client
                         .send(&ClientMsg::Request { id, request })
                         .map_err(|e| e.to_string()),
@@ -7700,13 +7710,7 @@ impl AppCore {
                     Ok(()) => {
                         self.pending_requests.insert(id, PendingRequest::Lua(task));
                     }
-                    Err(err) => {
-                        self.lua_task_server.remove(&task);
-                        if let Some(lua) = self.lua.as_mut() {
-                            lua.cancel(task);
-                        }
-                        self.show_toast("Lua error", err, Duration::from_secs(5));
-                    }
+                    Err(err) => self.end_lua_run(task, err),
                 }
             }
             Step::Waiting(HostRequest::Prompt(prompt)) => {
@@ -7725,17 +7729,19 @@ impl AppCore {
                 | HostRequest::NextEvent { .. }
                 | HostRequest::CloseEvents { .. },
             ) => {
-                self.lua_task_server.remove(&task);
-                if let Some(lua) = self.lua.as_mut() {
-                    lua.cancel(task);
-                }
-                self.show_toast(
-                    "Lua error",
-                    "wait() and events() are only available in `iskra do` scripts".to_owned(),
-                    Duration::from_secs(5),
-                );
+                let only = "wait() and events() are only available in `iskra do` scripts";
+                self.end_lua_run(task, only.to_string());
             }
         }
+    }
+
+    /// Stop a run of an action that cannot go on, and say why.
+    fn end_lua_run(&mut self, task: TaskId, why: String) {
+        self.lua_task_server.remove(&task);
+        if let Some(lua) = self.lua.as_mut() {
+            lua.cancel(task);
+        }
+        self.show_toast("Lua error", why, Duration::from_secs(5));
     }
 
     /// Until when the user counts as being in the middle of a line, if they are.
