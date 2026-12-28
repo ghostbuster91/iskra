@@ -82,7 +82,11 @@ cleanup() {
   wait 2>/dev/null || true
   rm -rf "$RUN"
 }
-trap cleanup EXIT INT TERM
+trap cleanup EXIT
+# Without an `exit` the script goes on after a signal.
+trap 'exit 130' INT
+trap 'exit 143' TERM
+trap 'exit 129' HUP
 
 export XDG_RUNTIME_DIR="$RUN" XDG_STATE_HOME="$RUN/state" XDG_CACHE_HOME="$RUN/cache"
 unset DBUS_SESSION_BUS_ADDRESS DISPLAY WAYLAND_DISPLAY ISKRA_SESSION ISKRA_PANE ISKRA_TAB ISKRA_LOG
