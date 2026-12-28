@@ -5007,6 +5007,38 @@ fn a_window_with_a_config_of_its_own_puts_it_back_after_a_reload() {
 }
 
 #[test]
+fn reset_theme_undoes_a_session_theme_from_elsewhere() {
+    let config = r#"
+local iskra = require("iskra")
+iskra.action("reset", function() iskra.window.reset_theme() end)
+return { theme = { name = "kanagawa" }, keys = { leader_bindings = { r = "lua:reset" } } }
+"#;
+    let mut h = Harness::start_with_lua_config(
+        "reset_theme_undoes_a_session_theme_from_elsewhere",
+        config,
+        &[],
+    );
+    h.wait_prompt();
+    let theme = |name: &str| iskra_config::ThemePalette::by_name(name).expect("built-in theme");
+    let shows = |h: &mut Harness, name: &str| {
+        let c = theme(name).background;
+        h.wait_until(name, |core, _| {
+            let frame = core.frames.get(&core.focused_pane?)?;
+            (frame.default_bg == iskra_vt::Rgb::new(c.r, c.g, c.b)).then_some(())
+        });
+    };
+    let reply = h.cli_request(&ClientMsg::SetTheme {
+        session: Some("main".to_string()),
+        theme: Some(theme("nord").to_wire()),
+    });
+    assert_eq!(reply, ServerMsg::Ok);
+    shows(&mut h, "nord");
+    h.key("ctrl+b");
+    h.key("r");
+    shows(&mut h, "kanagawa");
+}
+
+#[test]
 fn saving_the_theme_an_action_tried_in_one_session_gives_it_to_the_panes() {
     let config = r#"
 local iskra = require("iskra")

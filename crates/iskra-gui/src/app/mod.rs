@@ -7992,6 +7992,11 @@ impl AppCore {
                 self.request_redraw();
             }
             WindowCommand::ResetTheme => {
+                // An earlier window or `iskra theme` may have given the session its theme.
+                let shown = self.servers.get(task_server);
+                if let Some(session) = shown.and_then(|s| s.last_session.clone()) {
+                    self.clear_session_theme(task_server, session);
+                }
                 let theme = self.config.wire_theme();
                 for server in self.clear_lua_themes() {
                     self.send_to(
