@@ -78,7 +78,7 @@ Performance is a primary feature: 0 ms flush on interactive input, 1-in-flight `
 ## Conventions
 
 - Dependencies are allowlisted per crate in `[workspace.metadata.architecture]` (root `Cargo.toml`), and the daemon's tree must never reach Wayland/GPU/D-Bus crates. A new dependency goes on the list first; `cargo test -p iskra-config architecture` checks it (ADR-0017).
-- `iskra-server` and the crates it links (`iskra-vt`, `iskra-proto`, `iskra-config`, `iskra-fuzzy`, `iskra-history`, `iskra-nvim`) deny `unwrap`/`expect`/`panic!`/`unreachable!` outside tests: a daemon panic ends every session. Handle the `None`/`Err` instead.
+- `iskra-server` and the crates it links (`iskra-vt`, `iskra-proto`, `iskra-config`, `iskra-fuzzy`, `iskra-history`, `iskra-nvim`, `iskra-version`) deny `unwrap`/`expect`/`panic!`/`unreachable!` outside tests: a daemon panic ends every session. Handle the `None`/`Err` instead.
 
 - Significant architectural choices get a new ADR in `docs/adr/` (`NNNN-short-kebab-title.md`: Status & Date, Context, Decision, Consequences) — see `docs/adr/README.md`.
 - Work is organized in "slices". Update the docs a feature touches (`architecture.md`, `workflows.md`, `performance.md`) alongside it; the history of what each slice added lives in git, not in the docs.

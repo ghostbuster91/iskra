@@ -241,6 +241,44 @@ fn forbidden_crates_stay_out_of_each_dependency_tree() {
     );
 }
 
+/// A panic in any of them ends every session.
+#[test]
+fn every_crate_in_the_daemon_denies_panics() {
+    let members = members(&parse_manifest(&workspace_root().join("Cargo.toml")));
+    let mut linked = BTreeSet::new();
+    let mut queue = vec!["iskra-server"];
+    while let Some(name) = queue.pop() {
+        if let Some(member) = members.get(name)
+            && linked.insert(name)
+        {
+            queue.extend(member.normal.iter().map(String::as_str));
+        }
+    }
+    assert!(linked.contains("iskra-vt"), "{linked:?}");
+
+    let roots = linked.iter().map(|name| format!("{name}/src/lib.rs"));
+    for root in roots.chain(["iskra-server/src/main.rs".to_string()]) {
+        let source = read(&workspace_root().join("crates").join(&root));
+        let denied = source
+            .split_once("#![deny(")
+            .and_then(|(_, rest)| rest.split_once(")]"))
+            .map_or("", |(lints, _)| lints);
+        for lint in [
+            "unwrap_used",
+            "expect_used",
+            "panic",
+            "todo",
+            "unimplemented",
+            "unreachable",
+        ] {
+            assert!(
+                denied.contains(&format!("clippy::{lint}")),
+                "crates/{root} is part of the daemon and does not deny clippy::{lint}"
+            );
+        }
+    }
+}
+
 #[test]
 fn checker_finds_a_forbidden_crate_through_an_intermediate() {
     let graph: Graph = [
