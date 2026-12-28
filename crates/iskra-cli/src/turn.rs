@@ -179,17 +179,10 @@ fn turns_json(pane: PaneId, turns: &[KeptTurn]) -> String {
     .to_string()
 }
 
-/// `s` on one line, for a tab-separated row.
+/// `s` for a cell of a tab-separated table on a terminal: on one line, and nothing in it that the
+/// terminal acts on.
 fn one_line(s: &str) -> String {
-    s.chars()
-        .map(|c| {
-            if c == '\t' || c == '\n' || c == '\r' {
-                ' '
-            } else {
-                c
-            }
-        })
-        .collect()
+    s.replace(char::is_control, " ")
 }
 
 /// What a Claude Code hook payload asks for.
@@ -417,6 +410,16 @@ mod tests {
             turns[1].get("prompt").and_then(|v| v.as_str()),
             Some("plan the migration")
         );
+    }
+
+    #[test]
+    fn turns_prints_nothing_a_terminal_would_act_on() {
+        let server = iskra_server::testing::TestServer::start();
+        let reply = "\u{1b}]0;title\u{7}a\u{1b}[31mb\u{9b}2Jc\nmore";
+        let pane = pane_with_turns(&server, &[("claude-code", "p", reply)]);
+        let rows = turns_output(server.socket(), &format!("%{}", pane.0), false)
+            .unwrap_or_else(|e| panic!("{}", e.message));
+        assert_eq!(rows, "1\tclaude-code\t2\tp\t ]0;title a [31mb 2Jc\n");
     }
 
     #[test]
