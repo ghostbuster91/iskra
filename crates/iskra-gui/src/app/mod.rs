@@ -3966,7 +3966,7 @@ impl AppCore {
                                 self.apply_hint_text(pane, origin, action, text);
                             }
                             Some(HyperlinkFor::Open) => {
-                                if let Some(uri) = uri {
+                                if let Some(uri) = uri.filter(|uri| linked_path(uri).is_some()) {
                                     self.open_clicked_link(pane, uri);
                                 }
                             }

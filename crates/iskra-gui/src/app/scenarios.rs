@@ -1603,6 +1603,30 @@ in = "split_horizontal"
     let (row, col) = h.locate_line("the-notes");
     h.click(row, col + 3, 1, alt);
     editor_opens_and_closes(&mut h, "editing notes.txt at 1");
+
+    // One to a page is for the links' modifier only.
+    let url = |page: &str| format!("https://example.com/{page}");
+    let link = |page: &str| format!("\\033]8;;{}\\033\\\\{page}\\033]8;;\\033\\\\\\n", url(page));
+    h.type_text(&format!(
+        "clear; printf '{}{}'\n",
+        link("page-one"),
+        link("page-two")
+    ));
+    h.wait_line("page-two");
+    let ctrl = InputMods {
+        ctrl: true,
+        ..InputMods::default()
+    };
+    for (page, mods) in [("page-one", alt), ("page-two", ctrl)] {
+        let (row, col) = h.locate_line(page);
+        h.click(row, col + 1, 1, mods);
+    }
+    let opened =
+        |effects: &[PlatformEffect], page| effects.contains(&PlatformEffect::OpenUrl(url(page)));
+    h.wait_until("the second page to open", |_, effects| {
+        opened(effects, "page-two").then_some(())
+    });
+    assert!(!opened(h.effects(), "page-one"));
 }
 
 #[test]
