@@ -1311,6 +1311,10 @@ pub enum WireSelectionMode {
     Block,
 }
 
+/// The largest grid a pane's terminal can have.
+pub const MAX_TERM_COLS: u16 = 1024;
+pub const MAX_TERM_ROWS: u16 = 512;
+
 /// Incremental or full viewport update emitted by `iskra-server`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WireFrameUpdate {

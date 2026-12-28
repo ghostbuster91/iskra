@@ -24,15 +24,15 @@ use iskra_proto::framing::{FrameReader, FrameWriter, ReadStatus};
 use iskra_proto::log_line;
 use iskra_proto::logs::{self, StderrLog};
 use iskra_proto::{
-    AttentionItem, ClientMsg, HostRequestId, Inventory, InventorySession, LayoutSnapshot, MailId,
-    PROTOCOL_VERSION, PaneId, PaneOverview, PanePlacement, PaneRpcId, PxRect, RequestId, ServerMsg,
-    SessionId, SessionInfo, SessionOverview, SplitAxis, TabId, TabInfo, TabOverview, UiPromptId,
-    WireAgentReport, WireAgentSession, WireAgentState, WireAgentStatus, WireBlockSource,
-    WireBlockedKind, WireEditorCandidate, WireEvent, WireEventKind, WireHistoryEntry, WireHostOp,
-    WireInboxSnapshot, WireJumpStop, WireMailDelivery, WireMailKind, WireMailMessage, WireNote,
-    WireOpenOutcome, WirePaneRpcResult, WirePassthrough, WireReply, WireRequest, WireRunOutput,
-    WireSessionCwd, WireTurnMeta, WireTurnOp, WireUiPromptKind, WireUiPromptResult, WireViewport,
-    check_pane_env,
+    AttentionItem, ClientMsg, HostRequestId, Inventory, InventorySession, LayoutSnapshot,
+    MAX_TERM_COLS, MAX_TERM_ROWS, MailId, PROTOCOL_VERSION, PaneId, PaneOverview, PanePlacement,
+    PaneRpcId, PxRect, RequestId, ServerMsg, SessionId, SessionInfo, SessionOverview, SplitAxis,
+    TabId, TabInfo, TabOverview, UiPromptId, WireAgentReport, WireAgentSession, WireAgentState,
+    WireAgentStatus, WireBlockSource, WireBlockedKind, WireEditorCandidate, WireEvent,
+    WireEventKind, WireHistoryEntry, WireHostOp, WireInboxSnapshot, WireJumpStop, WireMailDelivery,
+    WireMailKind, WireMailMessage, WireNote, WireOpenOutcome, WirePaneRpcResult, WirePassthrough,
+    WireReply, WireRequest, WireRunOutput, WireSessionCwd, WireTurnMeta, WireTurnOp,
+    WireUiPromptKind, WireUiPromptResult, WireViewport, check_pane_env,
 };
 use iskra_vt::{
     DirtyFrame, ExtractMode, KeyAction, KeyInput, KittyGraphicsOptions, MarkId, Terminal,
@@ -82,15 +82,13 @@ const PTY_READ_CHUNK: usize = 64 * 1024;
 const PTY_READ_BUDGET: usize = 256 * 1024;
 /// Slowest pacing a display report may select (keeps sub-30 Hz reports from feeling laggy).
 const BURST_FRAME_MAX_INTERVAL: Duration = Duration::from_millis(33);
-/// Hard upper bounds on terminal grid dimensions to prevent OOM from bogus resize/new-session requests.
-const MAX_TERM_COLS: u16 = 1024;
-const MAX_TERM_ROWS: u16 = 512;
 /// Hard upper bounds on concurrent sessions and panes in one daemon.
 const MAX_SESSIONS: usize = 128;
 const MAX_PANES: usize = 512;
 const STALL_OFF_WAIT_ERROR: &str =
     "stall detection is off: set `[agents] stall_after` to wait for a stall";
 
+/// A bogus size in a request must not take all of the memory.
 fn clamp_term_size(cols: u16, rows: u16) -> (u16, u16) {
     (cols.clamp(1, MAX_TERM_COLS), rows.clamp(1, MAX_TERM_ROWS))
 }

@@ -13,7 +13,8 @@ use iskra_proto::peer::connect_own;
 use iskra_proto::rows_blob::{BorrowedRun, RowBlobIter};
 use iskra_proto::spawn::SpawnServer;
 use iskra_proto::{
-    ClientMsg, ServerMsg, WireCellWidth, WireCursor, WireCursorStyle, WireFrameUpdate, WireRgb,
+    ClientMsg, MAX_TERM_COLS, MAX_TERM_ROWS, ServerMsg, WireCellWidth, WireCursor, WireCursorStyle,
+    WireFrameUpdate, WireRgb,
 };
 use iskra_vt::{
     CELL_FLAG_HAS_EXPLICIT_BG, CELL_FLAG_LINE_DECOR_MASK, CELL_FLAG_WIRE_MASK, Cell, CellText,
@@ -114,6 +115,9 @@ impl ServerClient {
                         if self.debug_ipc.enabled() && self.debug_ipc.logs(msg.is_high_frequency())
                         {
                             log_received(&msg, len);
+                        }
+                        if let ServerMsg::FrameUpdate(upd) = &msg {
+                            check_grid(upd)?;
                         }
                         out.push(msg);
                     }
@@ -308,6 +312,18 @@ pub fn wire_update_to_dirty_frame(upd: WireFrameUpdate) -> DirtyFrame {
         row_copies: upd.row_copies,
         dirty_rows,
     }
+}
+
+/// Room is made for the grid a frame names before its rows are looked at, and another host's
+/// daemon is not to be trusted with how much.
+fn check_grid(upd: &WireFrameUpdate) -> io::Result<()> {
+    if upd.cols <= MAX_TERM_COLS && upd.rows <= MAX_TERM_ROWS {
+        return Ok(());
+    }
+    Err(io::Error::new(
+        io::ErrorKind::InvalidData,
+        format!("a frame of {}x{} cells", upd.cols, upd.rows),
+    ))
 }
 
 /// Decode `upd.rows_blob` directly into `frame.cells` in a single zero-allocation pass —
@@ -595,4 +611,59 @@ pub fn apply_wire_update(frame: &mut Frame, upd: WireFrameUpdate) {
         }
     }
     frame.mark_changed();
+}
+
+#[cfg(test)]
+mod tests {
+    use iskra_proto::framing::write_frame_blocking;
+    use iskra_proto::{PaneId, WireScrollbar};
+
+    use super::*;
+
+    #[test]
+    fn a_frame_larger_than_any_terminal_ends_the_connection() {
+        let (stream, mut server) = UnixStream::pair().expect("a pair of sockets");
+        let mut client =
+            ServerClient::from_stream(stream, Path::new("test"), false, IpcDebug::from_env())
+                .expect("a client");
+        let mut send = |cols, rows| {
+            let frame = ServerMsg::FrameUpdate(WireFrameUpdate {
+                seq: 1,
+                pane: PaneId(1),
+                cols,
+                rows,
+                default_fg: WireRgb { r: 0, g: 0, b: 0 },
+                default_bg: WireRgb { r: 0, g: 0, b: 0 },
+                cursor: None,
+                scrollbar: WireScrollbar {
+                    total: 0,
+                    offset: 0,
+                    len: 0,
+                },
+                kitty_flags: 0,
+                mouse_tracking: false,
+                title: None,
+                full: true,
+                row_copies: Vec::new(),
+                dirty_row_count: 0,
+                rows_blob: Vec::new(),
+                placements: None,
+                command_times: None,
+                rows_moved: 0,
+            });
+            write_frame_blocking(&mut server, &frame).expect("send a frame");
+        };
+        let mut got = Vec::new();
+        send(1024, 512);
+        assert!(
+            !client
+                .read_messages(&mut got)
+                .expect("the largest there is")
+        );
+        assert_eq!(got.len(), 1);
+        send(u16::MAX, u16::MAX);
+        let err = client.read_messages(&mut got).expect_err("too large");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData, "{err}");
+        assert_eq!(got.len(), 1);
+    }
 }
