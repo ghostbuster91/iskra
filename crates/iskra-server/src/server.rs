@@ -9273,9 +9273,15 @@ impl ServerState {
 /// Whether a foreground process named `comm` is one of `programs`. A Nix `wrapProgram` binary
 /// shows up as `.nvim-wrapped`, so that counts as `nvim`.
 fn runs_program(comm: &str, programs: &[String]) -> bool {
-    let name = comm.strip_prefix('.').unwrap_or(comm);
-    let name = name.strip_suffix("-wrapped").unwrap_or(name);
-    programs.iter().any(|p| p == name || p == comm)
+    /// What Linux keeps of a process name.
+    const COMM_LEN: usize = 15;
+    let is = |name: &str| {
+        let kept = &name.as_bytes()[..name.len().min(COMM_LEN)];
+        name == comm || String::from_utf8_lossy(kept) == comm
+    };
+    programs
+        .iter()
+        .any(|p| is(p) || is(&format!(".{p}-wrapped")))
 }
 
 fn has_disallowed_control_chars(s: &str) -> bool {
@@ -10563,6 +10569,60 @@ mod tests {
                 forwarded: false,
             })
         );
+    }
+
+    #[test]
+    fn keys_pass_through_to_a_listed_program_with_a_long_name() {
+        let srv = TestServer::start();
+        let mut ctl = srv.connect();
+        for name in ["lazygit", "editor-with-a-long-name"] {
+            for file in [name.to_string(), format!(".{name}-wrapped")] {
+                let program = srv.dir().join(&file);
+                crate::testing::write_script(&program, "#!/bin/sh\necho ready\ncat -v\n");
+                let session = file.trim_start_matches('.').to_string();
+                let created = rpc(
+                    &mut ctl,
+                    &ClientMsg::NewSession {
+                        name: session.clone(),
+                        cols: 80,
+                        rows: 24,
+                        cwd: None,
+                        command: vec![program.display().to_string()],
+                        pinned: false,
+                        hidden: true,
+                    },
+                );
+                let ServerMsg::PaneCreated { pane, .. } = created else {
+                    panic!("expected PaneCreated, got {created:?}");
+                };
+                srv.wait_capture_contains(pane, "ready");
+                let moved = rpc(
+                    &mut ctl,
+                    &ClientMsg::FocusDirection {
+                        session: Some(session),
+                        dir: Direction::Left,
+                        passthrough: Some(WirePassthrough {
+                            key: WireKeyEvent {
+                                action: WireKeyAction::Press,
+                                key: Key::ArrowLeft as i32,
+                                mods: iskra_vt::Mods::ALT.0,
+                                consumed_mods: 0,
+                                composing: false,
+                                utf8: None,
+                                unshifted_codepoint: 0,
+                            },
+                            programs: vec![name.to_string()],
+                        }),
+                    },
+                );
+                let forwarded = ServerMsg::FocusMoved {
+                    moved: false,
+                    pane,
+                    forwarded: true,
+                };
+                assert_eq!(moved, forwarded, "{file}");
+            }
+        }
     }
 
     #[test]
