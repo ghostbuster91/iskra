@@ -3922,7 +3922,7 @@ impl ServerState {
                 focus,
             } => {
                 if let Some(ref tab_name) = name
-                    && !is_valid_tab_name(tab_name)
+                    && !is_valid_name(tab_name)
                 {
                     return error(
                         "invalid tab name (max 256 bytes, no control characters)".to_string(),
@@ -3965,7 +3965,7 @@ impl ServerState {
                 }
             }
             WireRequest::RenameTab { tab, name } => {
-                if !is_valid_tab_name(&name) {
+                if !is_valid_name(&name) {
                     return error(
                         "invalid tab name (max 256 bytes, no control characters)".to_string(),
                     );
@@ -6007,7 +6007,7 @@ impl ServerState {
             .copied()
             .flatten()
             .unwrap_or_else(|| tree.first_pane());
-        let custom_name = saved.name.clone().filter(|n| is_valid_tab_name(n));
+        let custom_name = saved.name.clone().filter(|n| is_valid_name(n));
         Some(Tab {
             id: tab_id,
             slot,
@@ -9278,15 +9278,20 @@ fn has_disallowed_control_chars(s: &str) -> bool {
     s.chars().any(|c| c.is_control())
 }
 
-fn is_valid_tab_name(name: &str) -> bool {
+/// Whether a tab or a session can have this name.
+fn is_valid_name(name: &str) -> bool {
     name.len() <= 256 && !has_disallowed_control_chars(name)
 }
 
 /// Validate a session name before creating a new session.
-/// Rejects empty/whitespace-only names and purely numeric names (which shadow `SessionId` lookup).
+/// Rejects empty/whitespace-only names, purely numeric names (which shadow `SessionId` lookup), and
+/// what the environment of a pane or a line of a listing cannot hold.
 fn validate_session_name(name: &str) -> Result<(), String> {
     if name.trim().is_empty() {
         return Err("session name cannot be empty".to_string());
+    }
+    if !is_valid_name(name) {
+        return Err("invalid session name (max 256 bytes, no control characters)".to_string());
     }
     // Most likely a flag meant for the command that names the session.
     if name.starts_with('-') {
@@ -13651,6 +13656,10 @@ mod tests {
         assert!(validate_session_name("").is_err());
         assert!(validate_session_name("   ").is_err());
         assert!(validate_session_name("42").is_err());
+        assert!(validate_session_name("a\0b").is_err());
+        assert!(validate_session_name("a\nb").is_err());
+        assert!(validate_session_name(&"x".repeat(256)).is_ok());
+        assert!(validate_session_name(&"x".repeat(257)).is_err());
 
         assert!(has_dec2026_end(b"\x1b[?2026hhello\x1b[?2026l"));
         assert!(!has_dec2026_end(b"\x1b[?2026hhello"));
