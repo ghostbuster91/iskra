@@ -8171,12 +8171,76 @@ impl AppCore {
         self.on_paste(PasteTarget::Pane(server, pane), pasted);
     }
 
+    /// Tell the program that got the press of `button` that it was let go at this point of the
+    /// scene. False when no program holds it.
+    fn release_in_program(&mut self, button: PointerButton, px: f32, py: f32, mods: u16) -> bool {
+        let Some((wire, bit)) = button_to_wire(button) else {
+            return false;
+        };
+        if self.pointer_buttons_down & bit == 0 {
+            return false;
+        }
+        self.pointer_buttons_down &= !bit;
+        let target = self
+            .mouse_captured_pane
+            .or_else(|| self.pane_at_physical(px, py));
+        if self.pointer_buttons_down == 0 {
+            self.mouse_captured_pane = None;
+        }
+        if let Some(pane) = target
+            && let Some((lx, ly, _, _)) = self.cell_in_pane_clamped(pane, px, py)
+        {
+            if self.debug_mouse {
+                eprintln!(
+                    "[iskra:mouse] Release btn={button:?} pane={} pos=({lx:.1},{ly:.1})",
+                    pane.0
+                );
+            }
+            let (x_px, y_px) = self.mouse_px_in_layout_space(pane, lx, ly);
+            self.send(&ClientMsg::MouseInput {
+                pane,
+                event: WireMouseEvent {
+                    action: WireMouseAction::Release,
+                    button: Some(wire),
+                    mods,
+                    x_px,
+                    y_px,
+                    any_button_pressed: self.pointer_buttons_down != 0,
+                },
+            });
+        }
+        true
+    }
+
+    /// The pointer went elsewhere, and with it every release that was to come.
+    fn release_held_buttons(&mut self, mods: u16) {
+        if let Some((px, surface_y)) = self.last_pointer_pos
+            && self.has_live_session()
+        {
+            let py = surface_y - self.decorations().titlebar_h;
+            for button in [
+                PointerButton::Left,
+                PointerButton::Middle,
+                PointerButton::Right,
+            ] {
+                self.release_in_program(button, px, py, mods);
+            }
+        }
+        self.pointer_buttons_down = 0;
+        self.mouse_captured_pane = None;
+        self.mouse_drag = None;
+        self.pressed_path = None;
+    }
+
     /// One pointer event. Positions arrive in logical surface coordinates.
     pub fn on_pointer(&mut self, ev: &PointerInput) {
         let scale = self.scale.factor();
         let mods_bits = translate_mods(&self.modifiers).0;
         let px = ev.x as f32 * scale;
         let surface_y = ev.y as f32 * scale;
+        if ev.kind == PointerKind::Leave {
+            self.release_held_buttons(mods_bits);
+        }
         if self.handle_decoration_pointer(ev, px, surface_y) {
             return;
         }
@@ -8524,38 +8588,8 @@ impl AppCore {
                     self.pointer_buttons_down = 0;
                     return;
                 }
-                if let Some((wbtn, bit)) = button_to_wire(button)
-                    && (self.pointer_buttons_down & bit) != 0
-                {
-                    self.pointer_buttons_down &= !bit;
-                    let target = self
-                        .mouse_captured_pane
-                        .or_else(|| self.pane_at_physical(px, py));
-                    if self.pointer_buttons_down == 0 {
-                        self.mouse_captured_pane = None;
-                    }
-                    if let Some(pane) = target
-                        && let Some((lx, ly, _, _)) = self.cell_in_pane_clamped(pane, px, py)
-                    {
-                        if self.debug_mouse {
-                            eprintln!(
-                                "[iskra:mouse] Release btn={button:?} pane={} pos=({lx:.1},{ly:.1})",
-                                pane.0
-                            );
-                        }
-                        let (mx, my) = self.mouse_px_in_layout_space(pane, lx, ly);
-                        self.send(&ClientMsg::MouseInput {
-                            pane,
-                            event: WireMouseEvent {
-                                action: WireMouseAction::Release,
-                                button: Some(wbtn),
-                                mods: mods_bits,
-                                x_px: mx,
-                                y_px: my,
-                                any_button_pressed: self.pointer_buttons_down != 0,
-                            },
-                        });
-                    }
+                if self.release_in_program(button, px, py, mods_bits) {
+                    // The program's, not a click or a selection of the window's own.
                 } else if button == PointerButton::Left
                     && let Some(drag) = self.mouse_drag.take()
                 {

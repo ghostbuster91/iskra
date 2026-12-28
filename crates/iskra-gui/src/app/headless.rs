@@ -882,7 +882,8 @@ impl Harness {
         (x / scale, y / scale)
     }
 
-    fn pointer(&mut self, row: u16, col: u16, kind: PointerKind) {
+    /// One pointer event over a cell of the focused pane.
+    pub fn pointer(&mut self, row: u16, col: u16, kind: PointerKind) {
         let (x, y) = self.cell_center(row, col);
         self.state.core.on_pointer(&PointerInput { x, y, kind });
         self.run_effects();

@@ -12,6 +12,7 @@ use iskra_gui::app::{
     AgentSendPrepared, AppCore, AppInit, ThemeWorkerEvent, Toast, initial_window_title,
 };
 use iskra_gui::client::{ServerClient, find_sibling_binary};
+use iskra_gui::input::{PointerInput, PointerKind};
 use iskra_gui::links;
 use iskra_gui::notify::NotifierEvent;
 use iskra_gui::pasted::{self, Pasted, PastedKind};
@@ -139,6 +140,22 @@ const RENDERER_RETRY: Duration = Duration::from_secs(1);
 
 /// The Wayland side of `App`: carries out what the GUI logic queued in `effects`.
 impl App {
+    /// The pointer is gone, without a word about the buttons it held.
+    fn lose_pointer(&mut self) {
+        let Some(pointer) = self.pointer.take() else {
+            return;
+        };
+        pointer.pointer().release();
+        self.pointer_seat = None;
+        self.cursor_icon = None;
+        self.core.on_pointer(&PointerInput {
+            x: 0.0,
+            y: 0.0,
+            kind: PointerKind::Leave,
+        });
+        self.run_effects();
+    }
+
     /// Entry point for Wayland key events: log the raw event, then hand it on platform-neutral.
     fn handle_wl_key(&mut self, event: KeyEvent, action: WireKeyAction, tag: &str) {
         if self.core.debug_keys {
@@ -837,13 +854,8 @@ impl SeatHandler for App {
             self.key_repeat.stop();
             kbd.release();
         }
-        if capability == Capability::Pointer
-            && self.pointer_seat.as_ref() == Some(&seat)
-            && let Some(ptr) = self.pointer.take()
-        {
-            ptr.pointer().release();
-            self.pointer_seat = None;
-            self.cursor_icon = None;
+        if capability == Capability::Pointer && self.pointer_seat.as_ref() == Some(&seat) {
+            self.lose_pointer();
         }
     }
 
@@ -855,12 +867,8 @@ impl SeatHandler for App {
             self.key_repeat.stop();
             kbd.release();
         }
-        if self.pointer_seat.as_ref() == Some(&seat)
-            && let Some(ptr) = self.pointer.take()
-        {
-            ptr.pointer().release();
-            self.pointer_seat = None;
-            self.cursor_icon = None;
+        if self.pointer_seat.as_ref() == Some(&seat) {
+            self.lose_pointer();
         }
         if self.data_device_seat.as_ref() == Some(&seat) {
             self.data_device = None;

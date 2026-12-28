@@ -18,7 +18,7 @@ use crate::agent_cli::AgentCliKind;
 use crate::flash::{FlashMode, HintAction};
 use crate::history_search::HistorySearch;
 use crate::inbox::InboxItem;
-use crate::input::InputMods;
+use crate::input::{InputMods, PointerButton, PointerKind};
 use crate::notify::Urgency;
 use crate::palette::{ModalKind, ModalOrigin};
 use crate::pasted::{Pasted, PastedImage};
@@ -11460,6 +11460,37 @@ fn a_program_gets_the_mouse_only_on_its_live_screen() {
     h.type_text("end\n");
     h.wait_screen("what was typed", |screen| screen.contains("end"));
     assert!(!h.screen().contains("^[[<0;"), "{}", h.screen());
+}
+
+#[test]
+fn a_button_held_when_the_pointer_leaves_is_let_go() {
+    let mut h = Harness::start("a_button_held_when_the_pointer_leaves_is_let_go");
+    let press = PointerKind::Press(PointerButton::Left);
+    h.wait_prompt();
+    // The window's own selection ends where it was.
+    h.pointer(3, 3, PointerKind::Motion);
+    h.pointer(3, 3, press);
+    h.pointer(3, 6, PointerKind::Motion);
+    assert!(h.core().mouse_drag.is_some());
+    h.pointer(3, 6, PointerKind::Leave);
+    assert!(h.core().mouse_drag.is_none());
+    h.type_in_program("q");
+    h.wait_until("copy mode to close", |core, _| {
+        core.copy_mode.is_none().then_some(())
+    });
+
+    h.type_text("printf '\\033[?1002h\\033[?1006h'; echo ready; cat -v\n");
+    h.wait_line("ready");
+    h.pointer(3, 3, PointerKind::Motion);
+    h.pointer(3, 3, press);
+    h.pointer(3, 3, PointerKind::Leave);
+    h.wait_screen("the release in the program", |screen| {
+        screen.contains("^[[<0;4;4M") && screen.contains("^[[<0;4;4m")
+    });
+    h.pointer(5, 5, PointerKind::Motion);
+    h.type_text("end\n");
+    h.wait_screen("what was typed", |screen| screen.contains("end"));
+    assert!(!h.screen().contains("^[[<32;"), "{}", h.screen());
 }
 
 #[test]
