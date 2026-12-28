@@ -7612,6 +7612,51 @@ fn a_lost_host_keeps_its_last_frames_and_takes_no_keys_until_it_is_back() {
 }
 
 #[test]
+fn the_last_pane_key_skips_one_that_closed_while_its_host_was_away() {
+    let mut h = Harness::start_with_hosts(
+        "the_last_pane_key_skips_one_that_closed_while_its_host_was_away",
+        &["box"],
+    );
+    let home_pane = h.core().focused_pane.expect("attached");
+    let box_id = wait_host_up(&mut h, "box");
+    let remote = h.host_server("box");
+    let gone = new_session_on(&remote, "gone");
+    let work = new_session_on(&remote, "work");
+    show_host_session(&mut h, "box", box_id, "gone");
+    show_host_session(&mut h, "box", box_id, "work");
+    assert!(h.core().focus_history.rank(box_id, gone).is_some());
+
+    h.hold_tunnels();
+    h.drop_link("box");
+    h.wait_until("box to be lost", |core, _| {
+        core.shown_notice.as_ref().map(|_| ())
+    });
+    let mut ctl = remote.connect();
+    write_frame_blocking(
+        &mut ctl,
+        &ClientMsg::KillSession {
+            target: "gone".to_string(),
+        },
+    )
+    .expect("kill the session");
+    Harness::cli_reply(&mut ctl);
+    h.core_mut().reconnect_now(box_id);
+    h.pump();
+    h.release_tunnels();
+    h.wait_until("box back, showing work", |core, _| {
+        (core.shown_notice.is_none() && core.focused_pane == Some(work)).then_some(())
+    });
+    h.wait_until("the pane that closed to be forgotten", |core, _| {
+        core.focus_history
+            .rank(box_id, gone)
+            .is_none()
+            .then_some(())
+    });
+    assert!(h.core().focus_history.rank(box_id, work).is_some());
+    last_pane(&mut h, "main", home_pane);
+}
+
+#[test]
 fn the_inbox_answers_a_question_on_a_host_the_window_never_showed() {
     let mut h = Harness::start_with_hosts(
         "the_inbox_answers_a_question_on_a_host_the_window_never_showed",

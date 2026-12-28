@@ -3617,6 +3617,12 @@ impl AppCore {
                 }
             }
             ServerMsg::OverviewUpdate(mut overview) => {
+                let there = overview
+                    .iter()
+                    .flat_map(|s| s.tabs.iter().flat_map(|t| &t.panes).chain(&s.floating))
+                    .map(|p| p.id)
+                    .collect();
+                self.focus_history.keep_only(from, &there);
                 // Hidden (test-harness) sessions stay out of the sidebar and session switcher,
                 // unless this window is attached to one to watch it.
                 let current = (from == shown).then(|| self.session_name.clone());

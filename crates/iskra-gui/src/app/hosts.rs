@@ -632,6 +632,9 @@ impl AppCore {
         );
         if wanted {
             self.send_to(server, &ClientMsg::SubscribeOverview { enabled: true });
+        } else if self.focus_history.knows(server) {
+            // Some of its panes may have closed meanwhile.
+            self.send_to(server, &ClientMsg::GetOverview);
         }
         self.effects.push(PlatformEffect::WatchServer(server));
         self.refresh_inbox_on(server);

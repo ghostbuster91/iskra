@@ -1,5 +1,7 @@
 //! The panes this window has focused, in every tab, session and server, by how recently.
 
+use std::collections::HashSet;
+
 use iskra_proto::{PaneId, SessionId};
 
 use crate::servers::ServerId;
@@ -40,6 +42,18 @@ impl FocusHistory {
     pub fn forget(&mut self, server: ServerId, pane: PaneId) {
         self.panes
             .retain(|(s, p, _, _)| !(*s == server && *p == pane));
+    }
+
+    /// Whether any pane of `server` was focused.
+    pub fn knows(&self, server: ServerId) -> bool {
+        self.panes.iter().any(|(s, _, _, _)| *s == server)
+    }
+
+    /// Drop the panes of `server` that are not among `there`: they exited while the window was
+    /// not connected to it.
+    pub fn keep_only(&mut self, server: ServerId, there: &HashSet<PaneId>) {
+        self.panes
+            .retain(|(s, p, _, _)| *s != server || there.contains(p));
     }
 
     /// Drop every pane of a server the window no longer shows.
