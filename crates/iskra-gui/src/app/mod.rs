@@ -16,7 +16,7 @@ use iskra_config::theme_file::{ThemeEntry, ThemeSource};
 use iskra_config::{
     ApprovalKey, BUILTIN_THEME_NAMES, ChromeColors, ChromeOverrides, ClickModifier, CommandTarget,
     Config, ConfirmClose, MAX_FONT_SIZE_PT, MIN_FONT_SIZE_PT, ShaderConfig, ShaderScope,
-    ThemePalette, split_shell_words,
+    ThemePalette, config_files_in, current_config_in, split_shell_words,
 };
 use iskra_lua::{
     ActionContext, ConfigError, HostRequest, LoadedConfig, LocalEvent, LuaRuntime,
@@ -487,6 +487,9 @@ pub struct AppCore {
     pub titlebar_pressed: Option<TitlebarButton>,
     pub last_titlebar_click: Option<(Instant, f32, f32)>,
     pub config_path: PathBuf,
+    /// The directory a reload looks for the config in again, or `None` when the user named the
+    /// file.
+    pub config_dir: Option<PathBuf>,
     /// The files the config was read from (a `config.lua` and the modules it requires), which
     /// the platform watches for changes: see `PlatformEffect::WatchConfigFiles`.
     pub config_files: Vec<PathBuf>,
@@ -703,6 +706,8 @@ pub struct AppInit {
     /// The Lua state `config` was evaluated in, when it registered actions.
     pub lua: Option<LuaRuntime>,
     pub config_path: PathBuf,
+    /// The directory `config_path` was found in, or `None` when the user named the file.
+    pub config_dir: Option<PathBuf>,
     /// What [`AppCore::config_files`] starts as: the files `config` was read from.
     pub config_files: Vec<PathBuf>,
     /// Send the config's daemon settings to the server on attach, because the server may not
@@ -727,6 +732,16 @@ pub struct AppInit {
     /// [`AppCore::handle_agent_send_prepared`] and [`AppCore::handle_theme_worker_event`].
     pub agent_send_tx: calloop::channel::Sender<AgentSendPrepared>,
     pub theme_events_tx: calloop::channel::Sender<ThemeWorkerEvent>,
+}
+
+/// `files`, and with a directory the config is looked for in, both names it can have there.
+fn files_to_watch(mut files: Vec<PathBuf>, config_dir: Option<&Path>) -> Vec<PathBuf> {
+    for file in config_dir.map(config_files_in).into_iter().flatten() {
+        if !files.contains(&file) {
+            files.push(file);
+        }
+    }
+    files
 }
 
 /// The message that hands the server a config's daemon settings (ADR-0022), with the colors of
@@ -808,6 +823,7 @@ impl AppCore {
             config,
             lua,
             config_path,
+            config_dir,
             config_files,
             send_server_config,
             mut client,
@@ -910,7 +926,8 @@ impl AppCore {
             titlebar_pressed: None,
             last_titlebar_click: None,
             config_path,
-            config_files,
+            config_files: files_to_watch(config_files, config_dir.as_deref()),
+            config_dir,
             lua,
             lua_generation: 0,
             next_lua_task: 0,
@@ -1371,6 +1388,7 @@ impl AppCore {
     /// Watch `files` for changes from now on. Asked for on every reload, also when they are the
     /// files watched already: a directory one of them is in may have been made just now.
     fn watch_config_files(&mut self, files: Vec<PathBuf>) {
+        let files = files_to_watch(files, self.config_dir.as_deref());
         self.config_files = files.clone();
         self.effects.push(PlatformEffect::WatchConfigFiles(files));
     }
@@ -1379,6 +1397,9 @@ impl AppCore {
     /// the server too (the colors only when they changed); a reload the server announced
     /// (`ConfigReloaded`) has them there already.
     pub fn reload_config(&mut self, sync_server: bool) {
+        if let Some(dir) = &self.config_dir {
+            self.config_path = current_config_in(dir);
+        }
         match iskra_lua::load_config_file(&self.config_path) {
             Ok(LoadedConfig {
                 config: new_cfg,

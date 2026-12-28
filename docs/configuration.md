@@ -139,7 +139,7 @@ tab_name = "{name}"
 
 ## Lua
 
-The same settings can be written in Lua as `~/.config/iskra/config.lua`, which takes the place of `config.toml` when both exist. It returns a table shaped like the TOML file, and can use variables, conditions and modules:
+The same settings can be written in Lua as `~/.config/iskra/config.lua`, which takes the place of `config.toml` when both exist (a window that is open follows at the next reload). It returns a table shaped like the TOML file, and can use variables, conditions and modules:
 
 ```lua
 local iskra = require("iskra")

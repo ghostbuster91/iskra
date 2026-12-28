@@ -4946,6 +4946,30 @@ return {
 }
 
 #[test]
+fn a_window_follows_a_move_between_config_formats() {
+    let mut h = Harness::start_with_lua_config(
+        "a_window_follows_a_move_between_config_formats",
+        "return { font = { size = 14 } }\n",
+        &[],
+    );
+    h.wait_prompt();
+    h.search_for_config();
+    let lua = h.core().config_path.clone();
+    assert!(h.write_config_file("config.toml", "[font]\nsize = 15\n"));
+    assert_eq!(h.core().config.font.size, 14.0, "the config.lua wins");
+
+    std::fs::remove_file(&lua).expect("remove config.lua");
+    assert_eq!(h.cli_request(&ClientMsg::ReloadConfig), ServerMsg::Ok);
+    h.wait_until("the settings of config.toml", |core, _| {
+        (core.config.font.size == 15.0).then_some(())
+    });
+
+    assert!(h.write_config_file("config.lua", "return { font = { size = 16 } }\n"));
+    assert_eq!(h.core().config.font.size, 16.0);
+    assert_eq!(h.core().config_path, lua);
+}
+
+#[test]
 fn saving_the_theme_an_action_tried_in_one_session_gives_it_to_the_panes() {
     let config = r#"
 local iskra = require("iskra")

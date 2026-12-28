@@ -6,7 +6,7 @@ use std::os::fd::{AsRawFd, BorrowedFd};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use iskra_config::{Config, ConfigFormat, default_config_path};
+use iskra_config::{Config, ConfigFormat, default_config_path, searched_config_dir};
 use iskra_gui::agent_cli::{self, AgentCliDone, CliRunner};
 use iskra_gui::app::{
     AgentSendPrepared, AppCore, AppInit, ThemeWorkerEvent, Toast, initial_window_title,
@@ -1349,6 +1349,11 @@ fn main() -> std::process::ExitCode {
     let send_server_config = initial_toast.is_none()
         && (explicit_config || ConfigFormat::of(&config_path) == ConfigFormat::Lua);
 
+    let config_dir = match explicit_config {
+        true => None,
+        false => searched_config_dir(),
+    };
+
     let conn = Connection::connect_to_env().expect("connect to Wayland display");
     let (globals, event_queue) = registry_queue_init(&conn).expect("init Wayland registry");
     let qh = event_queue.handle();
@@ -1470,7 +1475,8 @@ fn main() -> std::process::ExitCode {
         config,
         lua,
         config_path: config_path.clone(),
-        config_files: config_files.clone(),
+        config_dir,
+        config_files,
         send_server_config,
         client,
         socket: socket_path.clone(),
@@ -1488,7 +1494,7 @@ fn main() -> std::process::ExitCode {
     })
     .expect("attach to iskra-server");
 
-    let config_watcher = match ConfigWatcher::new(&config_files) {
+    let config_watcher = match ConfigWatcher::new(&core.config_files) {
         Ok(w) => w,
         Err(err) => {
             eprintln!(

@@ -285,6 +285,7 @@ impl Harness {
             config,
             lua,
             config_path,
+            config_dir: None,
             config_files: config_files.clone(),
             send_server_config,
             client,
@@ -570,6 +571,15 @@ impl Harness {
     pub fn edit_config(&mut self, toml: &str) {
         let _ = writeln!(self.transcript, "config file <<\n{toml}");
         std::fs::write(&self.state.core.config_path, toml).expect("write GUI config");
+        self.state.core.reload_config(true);
+        self.pump();
+    }
+
+    /// Have the window look for its config in the directory it is in, as one started without
+    /// `--config` does.
+    pub fn search_for_config(&mut self) {
+        let dir = self.state.core.config_path.parent();
+        self.state.core.config_dir = Some(dir.expect("config directory").to_path_buf());
         self.state.core.reload_config(true);
         self.pump();
     }

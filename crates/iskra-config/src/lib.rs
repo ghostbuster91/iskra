@@ -1429,13 +1429,32 @@ fn config_path_from(
     if let Some(path) = env("ISKRA_CONFIG") {
         return Some(PathBuf::from(path));
     }
-    let dir = config_dir_from(env)?;
-    let lua = dir.join("config.lua");
-    Some(if is_file(&lua) {
-        lua
-    } else {
-        dir.join("config.toml")
-    })
+    Some(config_path_in(&config_dir_from(env)?, is_file))
+}
+
+fn config_path_in(dir: &Path, is_file: &dyn Fn(&Path) -> bool) -> PathBuf {
+    let [lua, toml] = config_files_in(dir);
+    if is_file(&lua) { lua } else { toml }
+}
+
+/// The files a config directory can have the config in, the one that wins first.
+pub fn config_files_in(dir: &Path) -> [PathBuf; 2] {
+    ["config.lua", "config.toml"].map(|file| dir.join(file))
+}
+
+/// The config of the directory `dir` right now: a program that runs for long asks again when it
+/// reloads, because the user may have moved from one format to the other.
+pub fn current_config_in(dir: &Path) -> PathBuf {
+    config_path_in(dir, &|p| p.is_file())
+}
+
+/// Where [`default_config_path`] looks for the config, or `None` when `$ISKRA_CONFIG` names the
+/// file.
+pub fn searched_config_dir() -> Option<PathBuf> {
+    if process_env("ISKRA_CONFIG").is_some() {
+        return None;
+    }
+    default_config_dir()
 }
 
 /// A warning for a `config.lua` that hides a `config.toml` beside it, which is then never read.

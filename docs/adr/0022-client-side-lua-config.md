@@ -72,7 +72,9 @@ Three things constrain where it may run:
    reloads the config. A config that fails to load leaves the last one that loaded in place.
 6. **Discovery.** Without `$ISKRA_CONFIG`, `config.lua` in the config directory wins over
    `config.toml`; with both present the TOML is ignored and a warning says so. `$ISKRA_CONFIG` and
-   `--config` name a file of either kind, told by its extension.
+   `--config` name a file of either kind, told by its extension. A window looks again on every
+   reload, unless its file was named, so it follows a move from one format to the other (amended
+   2026-12-28).
 7. **Project configs stay TOML.** `.iskra.toml` is trusted by the hash of one file
    (`project_trust.rs`); a `.iskra.lua` could `require` files the hash never covered.
 8. **Lua is built in.** `mlua` with `vendored` compiles Lua 5.4 into the binaries, so every build
