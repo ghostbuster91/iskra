@@ -715,7 +715,7 @@ pub fn run_wt(socket: &Path, args: &[String]) -> Result<(), crate::agent::CliErr
         Some("close") => Ok(cmd_wt_close(socket, &cwd, &args[1..])?),
         Some("remove") | Some("rm") => Ok(cmd_wt_remove(socket, &cwd, &args[1..])?),
         Some("merge") => Ok(cmd_wt_merge(socket, &cwd, &args[1..])?),
-        Some("finish") => Ok(cmd_wt_finish(socket, &cwd, &args[1..])?),
+        Some("finish") => cmd_wt_finish(socket, &cwd, &args[1..]),
         Some("path") => Ok(cmd_wt_path(&cwd, &args[1..])?),
         None | Some("-h" | "--help" | "help") => {
             wt_usage();
@@ -1927,7 +1927,7 @@ pub(crate) fn same_as_commit(dir: &Path, commit: &str, path: &str) -> bool {
 /// `iskra wt finish`: ask the worktree's Claude Code agent to commit, rebase and merge its own
 /// work (`/iskra:merge`), as workmux's `/merge` does. The agent writes the commit message and
 /// resolves conflicts; `iskra wt merge` does the rest.
-fn cmd_wt_finish(socket: &Path, cwd: &Path, args: &[String]) -> Result<(), String> {
+fn cmd_wt_finish(socket: &Path, cwd: &Path, args: &[String]) -> Result<(), crate::agent::CliError> {
     let mut target: Option<String> = None;
     let mut pane: Option<PaneId> = None;
     let mut keep = false;
@@ -1936,14 +1936,16 @@ fn cmd_wt_finish(socket: &Path, cwd: &Path, args: &[String]) -> Result<(), Strin
         match args[i].as_str() {
             "--pane" | "-p" => {
                 i += 1;
-                let raw = args.get(i).ok_or("missing value after --pane")?;
-                pane = Some(pane_option(socket, raw).map_err(|e| e.message)?);
+                let raw = args
+                    .get(i)
+                    .ok_or_else(|| "missing value after --pane".to_string())?;
+                pane = Some(pane_option(socket, raw)?);
             }
             "--keep" | "-k" => keep = true,
             other if !other.starts_with('-') && target.is_none() => {
                 target = Some(other.to_string())
             }
-            other => return Err(format!("unknown flag `{other}` for `iskra wt finish`")),
+            other => return Err(format!("unknown flag `{other}` for `iskra wt finish`").into()),
         }
         i += 1;
     }
@@ -1979,7 +1981,9 @@ fn cmd_wt_finish(socket: &Path, cwd: &Path, args: &[String]) -> Result<(), Strin
         None => {
             let top = toplevel(&start)?;
             if top == main_root {
-                return Err("not in a secondary worktree; pass a <handle>".to_string());
+                return Err("not in a secondary worktree; pass a <handle>"
+                    .to_string()
+                    .into());
             }
             wts.iter()
                 .find(|w| w.path == top)
@@ -2031,16 +2035,18 @@ fn cmd_wt_finish(socket: &Path, cwd: &Path, args: &[String]) -> Result<(), Strin
                     "no agent runs in pane %{} any more ({step} not sent); run `iskra wt merge {}` instead",
                     agent.id.0,
                     wt.handle()
-                ));
+                )
+                .into());
             }
             ServerMsg::SendRefused { .. } => {
                 return Err(format!(
                     "pane %{} is waiting for input; answer it first ({step} not sent)",
                     agent.id.0
-                ));
+                )
+                .into());
             }
-            ServerMsg::Error { message } => return Err(message),
-            other => return Err(format!("unexpected reply: {other:?}")),
+            ServerMsg::Error { message } => return Err(message.into()),
+            other => return Err(format!("unexpected reply: {other:?}").into()),
         }
     }
     println!(

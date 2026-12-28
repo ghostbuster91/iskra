@@ -30,7 +30,7 @@ use iskra_proto::{
 use serde_json::{Value, json};
 
 use crate::lua_do::SocketScriptHost;
-use crate::{env_pane, env_session, fail, pane_option};
+use crate::{env_pane, env_session, fail, fail_code, pane_option};
 
 pub(crate) const OPEN_USAGE: &str = "usage: iskra open <target>... [--pane ID] [--cwd DIR] [--line N] [--col N] \
 [--right|--down|--tab|--popup] [--ratio R] [--width W] [--height H] [-b] [--rule NAME] [--dry-run] [--json]\n       \
@@ -101,7 +101,8 @@ pub(crate) fn run(socket: &Path, args: &[String]) {
             "--popup" => set_target(&mut open.over, CommandTarget::Popup),
             "--pane" | "-p" => {
                 let raw = value(&mut i, arg);
-                let pane = pane_option(socket, &raw).unwrap_or_else(|e| fail(e.message));
+                let pane =
+                    pane_option(socket, &raw).unwrap_or_else(|e| fail_code(e.code, e.message));
                 open.pane = Some(pane);
                 open.pane_given = true;
             }

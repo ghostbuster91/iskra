@@ -9374,6 +9374,20 @@ fn run_cli_in(
 }
 
 #[test]
+fn every_command_ends_with_the_code_for_a_pane_that_is_not_there() {
+    let server = TestServer::start();
+    drop(server.connect());
+    for args in [
+        &["split", "--pane", "gone:@focused"][..],
+        &["open", "x", "--pane", "gone:@focused"],
+        &["wt", "finish", "--pane", "gone:@focused"],
+    ] {
+        let (code, out) = run_cli(&server, None, args);
+        assert_eq!(code, Some(5), "{args:?}: {out}");
+    }
+}
+
+#[test]
 fn a_wait_with_no_time_says_whether_it_is_so_now() {
     let server = TestServer::start();
     let run = |args: &[&str]| run_cli(&server, None, args);
