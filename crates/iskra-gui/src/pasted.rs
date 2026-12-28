@@ -4,7 +4,7 @@
 //! An image (a screenshot, "copy image" in a browser) has no path yet: [`crate::staging`] makes
 //! it a file.
 
-use std::fmt;
+use std::fmt::{self, Write as _};
 
 use iskra_config::open::split_file_uri;
 
@@ -201,13 +201,12 @@ pub(crate) fn shell_word(path: &str) -> String {
                 '\t' => out.push_str(r"\t"),
                 c if c.is_control() => {
                     let cp = c as u32;
-                    if cp <= 0xff {
-                        let _ = std::fmt::Write::write_fmt(&mut out, format_args!("\\x{cp:02x}"));
-                    } else if cp <= 0xffff {
-                        let _ = std::fmt::Write::write_fmt(&mut out, format_args!("\\u{cp:04x}"));
+                    // `\x` is a byte, and past ASCII a character is more than one.
+                    let _ = if c.is_ascii() {
+                        write!(out, "\\x{cp:02x}")
                     } else {
-                        let _ = std::fmt::Write::write_fmt(&mut out, format_args!("\\U{cp:08x}"));
-                    }
+                        write!(out, "\\u{cp:04x}")
+                    };
                 }
                 c => out.push(c),
             }
@@ -296,6 +295,7 @@ mod tests {
             r"/a/zrzut\ ekranu\ ż.png"
         );
         assert_eq!(pasted("file:///a/x%0Ay'.txt").text, r"$'/a/x\ny\'.txt'");
+        assert_eq!(pasted("file:///a/x%1B%C2%85y").text, r"$'/a/x\x1b\u0085y'");
         assert_eq!(pasted("file:///a/b.txt?x=1#L10").text, "/a/b.txt");
         // Latin-1, which no path in the text could name.
         let latin1 = pasted("file:///a/caf%E9.txt");
