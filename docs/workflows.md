@@ -1489,8 +1489,9 @@ iskra remote build-box --close                 # end the connection, for everyth
 - **What runs where:** panes, agents, their hooks, git and worktrees all live on the remote. GUI
   actions that run the CLI (fork, review, handoff, `wt finish`, layouts) run it on the remote
   through the master. Send-to-agent pastes stay inline instead of going to a local context file.
-  The clipboard and desktop notifications are on your machine. Opening a hinted file path or
-  `file://` link opens it locally, which is a known gap.
+  The clipboard and desktop notifications are on your machine. A hinted file path or `file://` link
+  is a file of the remote and opens in the editor there; `use = "desktop"` refuses it. Web links open
+  on your machine.
   A new worktree (`iskra wt`, `fork --wt`, `handoff --wt`) is made on the machine the command runs
   on, so a shell whose `iskra` talks to another host refuses these: run them on the host.
 - **Window title:** `iskra [build-box:main]`.

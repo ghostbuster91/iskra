@@ -83,6 +83,8 @@ Shared helpers (paths, shell quoting, the `ensure-server` line) live in `iskra_p
 - **Host-local GUI features stay local:** opening a hinted file path or `file://` URL, desktop
   notifications and the clipboard act on the machine with the window. That is right for the
   clipboard and notifications; opening remote file paths locally is a known limitation.
+  *(Amended 2026-12-28: since [ADR-0031](0031-file-and-uri-opener-routing.md) a file opens in the
+  editor on the pane's host, and the desktop's opener takes only files of the window's own machine.)*
 - **Daemon lifetime on the remote** follows the user's session rules there: with systemd-logind's
   `KillUserProcesses=yes`, run `loginctl enable-linger` on the remote so the daemon survives
   logout.
