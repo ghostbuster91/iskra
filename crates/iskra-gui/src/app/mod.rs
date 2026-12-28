@@ -1703,7 +1703,7 @@ impl AppCore {
         let selection = self.chrome_colors.selection_bg;
         Some(ShaderScene {
             target,
-            pane: p.pane,
+            pane: (self.servers.shown, p.pane),
             size,
             cursor,
             focused,

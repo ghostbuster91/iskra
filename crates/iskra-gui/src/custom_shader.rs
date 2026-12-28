@@ -16,6 +16,8 @@ use iskra_config::{ShaderAnimation, ShaderConfig};
 use iskra_proto::{PaneId, WireRgb};
 use wgpu::naga;
 
+use crate::servers::ServerId;
+
 const PREFIX: &str = include_str!("custom_shader_prefix.glsl");
 
 /// `mainImage` sees the pane as its whole screen, and its alpha never reaches the window.
@@ -201,8 +203,8 @@ pub struct ShaderCursor {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ShaderScene {
     pub target: ShaderTarget,
-    /// The focused pane, whose cursor this is.
-    pub pane: PaneId,
+    /// The focused pane, whose cursor this is, and its server: each numbers its panes from 1.
+    pub pane: (ServerId, PaneId),
     /// The target's size in pixels.
     pub size: (f32, f32),
     /// `None` while the pane shows no cursor.
@@ -231,7 +233,7 @@ pub struct CustomShader {
     frame_interval: Option<Duration>,
     epoch: Instant,
     last_frame: Option<Instant>,
-    pane: Option<PaneId>,
+    pane: Option<(ServerId, PaneId)>,
     /// Whether `current_cursor` has been initialized for the current pane/run.
     cursor_seeded: bool,
     focused: bool,
@@ -428,7 +430,7 @@ mod tests {
     fn scene(pane: u64, cursor_x: f32) -> ShaderScene {
         ShaderScene {
             target: ShaderTarget::Pane(PaneId(pane)),
-            pane: PaneId(pane),
+            pane: (ServerId::HOME, PaneId(pane)),
             size: (800.0, 600.0),
             cursor: Some(ShaderCursor {
                 rect: [cursor_x, 40.0, 10.0, 20.0],
@@ -611,6 +613,15 @@ mod tests {
         assert_eq!(g.previous_cursor, g.current_cursor);
         assert_eq!(g.time_cursor_change, NEVER_SECS);
         assert_eq!(g.time_focus, g.time);
+
+        // Nor from a pane of another host, which can have the same id.
+        let t1 = t1 + Duration::from_secs(5);
+        let mut elsewhere = scene(2, 500.0);
+        elsewhere.pane.0 = ServerId(1);
+        let g = *s.frame(t1, &elsewhere);
+        assert_eq!(g.previous_cursor, g.current_cursor);
+        assert_eq!(g.time_focus, g.time);
+        s.frame(t1, &scene(2, 300.0));
 
         // The window loses and regains focus.
         let t2 = t1 + Duration::from_secs(5);
