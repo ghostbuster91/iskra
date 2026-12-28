@@ -111,7 +111,7 @@ fn first_error_line(stderr: &str) -> String {
 /// Spawn `iskra projects list --json` in the background.
 pub fn spawn_list(
     runner: &CliRunner,
-    config_path: Option<&Path>,
+    config: &Path,
     done: impl FnOnce(ProjectWorkerEvent) + Send + 'static,
 ) {
     let Some(slot) = WorkerSlot::try_acquire() else {
@@ -120,12 +120,7 @@ pub fn spawn_list(
         )));
         return;
     };
-    let mut cmd = runner.command(&["projects", "list", "--json"]);
-    if matches!(runner, CliRunner::Local { .. })
-        && let Some(cfg) = config_path
-    {
-        cmd.env("ISKRA_CONFIG", cfg);
-    }
+    let mut cmd = runner.command(&["projects", "list", "--json"], config);
     let spawned = std::thread::Builder::new()
         .name("iskra-projects-list".to_string())
         .spawn(move || {
@@ -147,7 +142,7 @@ pub fn spawn_list(
 /// Spawn `iskra projects mkdir --json -- <query>` in the background.
 pub fn spawn_create(
     runner: &CliRunner,
-    config_path: Option<&Path>,
+    config: &Path,
     query: String,
     done: impl FnOnce(ProjectWorkerEvent) + Send + 'static,
 ) {
@@ -157,12 +152,7 @@ pub fn spawn_create(
         )));
         return;
     };
-    let mut cmd = runner.command(&["projects", "mkdir", "--json", "--", &query]);
-    if matches!(runner, CliRunner::Local { .. })
-        && let Some(cfg) = config_path
-    {
-        cmd.env("ISKRA_CONFIG", cfg);
-    }
+    let mut cmd = runner.command(&["projects", "mkdir", "--json", "--", &query], config);
     let spawned = std::thread::Builder::new()
         .name("iskra-projects-mkdir".to_string())
         .spawn(move || {

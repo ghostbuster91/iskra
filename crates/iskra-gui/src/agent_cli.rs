@@ -6,7 +6,7 @@
 //! failures show up as a toast. Questions (branch name, handoff target) are asked by the CLI
 //! itself through the `iskra input` / `iskra pick` UI prompts (`--ask`).
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -23,13 +23,15 @@ pub enum CliRunner {
 }
 
 impl CliRunner {
-    /// A ready-to-spawn `iskra <args>`.
-    pub fn command<S: AsRef<str>>(&self, args: &[S]) -> Command {
+    /// A ready-to-spawn `iskra <args>`, which reads `config`, the window's own (`--config`),
+    /// unless it runs on another host.
+    pub fn command<S: AsRef<str>>(&self, args: &[S], config: &Path) -> Command {
         match self {
             Self::Local { cli, socket } => {
                 let mut cmd = Command::new(cli);
                 cmd.args(args.iter().map(AsRef::as_ref))
                     .env("ISKRA_SOCKET", socket)
+                    .env("ISKRA_CONFIG", config)
                     .env_remove("ISKRA_PANE");
                 cmd
             }
@@ -158,6 +160,7 @@ impl Drop for ActiveSlot {
 /// thread with the outcome. Capped at [`MAX_CONCURRENT_AGENT_CLI`] concurrent runs.
 pub fn spawn(
     runner: &CliRunner,
+    config: &Path,
     kind: AgentCliKind,
     pane: PaneId,
     done: impl FnOnce(AgentCliDone) + Send + 'static,
@@ -169,7 +172,7 @@ pub fn spawn(
         });
         return;
     };
-    let mut cmd = runner.command(&kind.args(pane));
+    let mut cmd = runner.command(&kind.args(pane), config);
     let spawned = std::thread::Builder::new()
         .name("iskra-agent-cli".to_string())
         .spawn(move || {
@@ -220,7 +223,10 @@ mod tests {
             ssh: "ssh".into(),
             remote_bin: "iskra".into(),
         });
-        let cmd = runner.command(&AgentCliKind::ForkWorktree.args(PaneId(12)));
+        let cmd = runner.command(
+            &AgentCliKind::ForkWorktree.args(PaneId(12)),
+            Path::new("/home/me/x.toml"),
+        );
         assert_eq!(cmd.get_program(), "ssh");
         let args: Vec<_> = cmd
             .get_args()
@@ -228,6 +234,23 @@ mod tests {
             .collect();
         assert_eq!(args.last().unwrap(), "iskra fork %12 --wt --ask --or-new");
         assert!(args.contains(&"box".to_string()));
+        // That file is on this machine.
+        assert_eq!(cmd.get_envs().count(), 0);
+    }
+
+    #[test]
+    fn local_runner_uses_the_windows_socket_and_config() {
+        let runner = CliRunner::Local {
+            cli: "iskra".into(),
+            socket: "/run/iskra.sock".into(),
+        };
+        let cmd = runner.command(
+            &AgentCliKind::Fork.args(PaneId(12)),
+            Path::new("/home/me/x.toml"),
+        );
+        let env = |name: &str| cmd.get_envs().find(|(k, _)| *k == name)?.1;
+        assert_eq!(env("ISKRA_SOCKET"), Some("/run/iskra.sock".as_ref()));
+        assert_eq!(env("ISKRA_CONFIG"), Some("/home/me/x.toml".as_ref()));
     }
 
     #[test]

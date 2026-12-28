@@ -298,7 +298,7 @@ impl App {
                     return;
                 };
                 let tx = self.agent_cli_tx.clone();
-                agent_cli::spawn(&runner, kind, pane, move |done| {
+                agent_cli::spawn(&runner, &self.core.config_path, kind, pane, move |done| {
                     let _ = tx.send(done);
                 });
             }
@@ -314,7 +314,7 @@ impl App {
                     return;
                 };
                 let tx = self.project_worker_tx.clone();
-                projects::spawn_list(&runner, Some(&self.core.config_path), move |ev| {
+                projects::spawn_list(&runner, &self.core.config_path, move |ev| {
                     let _ = tx.send((server, ev));
                 });
             }
@@ -323,7 +323,7 @@ impl App {
                     return;
                 };
                 let tx = self.project_worker_tx.clone();
-                projects::spawn_create(&runner, Some(&self.core.config_path), query, move |ev| {
+                projects::spawn_create(&runner, &self.core.config_path, query, move |ev| {
                     let _ = tx.send((server, ev));
                 });
             }
@@ -384,11 +384,7 @@ impl App {
                 }
                 args.push("--".into());
                 args.push(layout);
-                let mut cmd = runner.command(&args);
-                if matches!(runner, CliRunner::Local { .. }) {
-                    cmd.env("ISKRA_CONFIG", &self.core.config_path);
-                }
-                spawn_and_reap(cmd);
+                spawn_and_reap(runner.command(&args, &self.core.config_path));
             }
         }
     }
