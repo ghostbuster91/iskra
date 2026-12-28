@@ -663,6 +663,26 @@ mod tests {
     }
 
     #[test]
+    fn a_session_started_through_a_symlink_is_the_projects() {
+        let root = TempDir::new("symlink-session");
+        let project = root.0.join("project");
+        std::fs::create_dir(&project).unwrap();
+        let link = root.0.join("link");
+        std::os::unix::fs::symlink(&project, &link).unwrap();
+        let sessions = [
+            fake_session(1, "none", None),
+            fake_session(2, "elsewhere", root.0.to_str()),
+            fake_session(3, "linked", link.to_str()),
+        ];
+        let project = canonical_or_self(&project);
+        assert_eq!(
+            session_of_project(&project, &sessions).as_deref(),
+            Some("linked")
+        );
+        assert_eq!(session_of_project(&project, &sessions[..2]), None);
+    }
+
+    #[test]
     fn git_only_lists_real_git_repos_and_skips_empty_dirs_and_worktrees() {
         let root = TempDir::new("git-only");
         // Real git repo

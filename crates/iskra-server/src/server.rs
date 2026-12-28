@@ -15583,6 +15583,83 @@ mod tests {
     }
 
     #[test]
+    fn a_session_directory_is_taken_from_a_pane_and_cleared_and_tabs_can_start_at_home() {
+        let srv = TestServer::start();
+        let mut ctl = srv.connect();
+        let home = std::fs::canonicalize(srv.dir()).unwrap();
+        let project = home.join("project");
+        std::fs::create_dir(&project).unwrap();
+        let [home, project] = [home, project].map(|p| p.to_string_lossy().into_owned());
+        let where_am_i = || -> Vec<String> {
+            let script = "echo in:$(pwd):; exec sleep 60";
+            vec!["/bin/sh".into(), "-c".into(), script.into()]
+        };
+        let created = rpc(
+            &mut ctl,
+            &ClientMsg::NewSession {
+                name: "proj".to_string(),
+                cols: 200,
+                rows: 24,
+                cwd: Some(project.clone()),
+                command: where_am_i(),
+                pinned: true,
+                hidden: false,
+            },
+        );
+        let ServerMsg::PaneCreated { pane: first, .. } = created else {
+            panic!("expected PaneCreated, got {created:?}");
+        };
+        srv.wait_capture_contains(first, &format!("in:{project}:"));
+        let set_cwd = |ctl: &mut UnixStream, cwd: WireSessionCwd| {
+            let session = Some("proj".to_string());
+            let reply = rpc(ctl, &ClientMsg::SetSessionCwd { session, cwd });
+            assert_eq!(reply, ServerMsg::Ok);
+            let ServerMsg::OverviewUpdate(sessions) = rpc(ctl, &ClientMsg::GetOverview) else {
+                panic!("expected OverviewUpdate");
+            };
+            let session = sessions.into_iter().find(|s| s.name == "proj");
+            session.expect("the session").cwd
+        };
+        let new_tab = |ctl: &mut UnixStream| {
+            let tab = ClientMsg::NewTab {
+                session: Some("proj".to_string()),
+                name: None,
+                cwd: None,
+                command: Some(where_am_i()),
+                focus: true,
+            };
+            match rpc(ctl, &tab) {
+                ServerMsg::PaneCreated { pane, .. } => pane,
+                other => panic!("expected PaneCreated, got {other:?}"),
+            }
+        };
+
+        // Cleared, a tab starts where the focused pane is.
+        assert_eq!(set_cwd(&mut ctl, WireSessionCwd::Clear), None);
+        let second = new_tab(&mut ctl);
+        srv.wait_capture_contains(second, &format!("in:{project}:"));
+
+        // At home, whatever the session's directory is.
+        let elsewhere = WireSessionCwd::Set("/".to_string());
+        assert_eq!(set_cwd(&mut ctl, elsewhere).as_deref(), Some("/"));
+        let mut cfg = Config::default();
+        cfg.terminal.new_tab_cwd = NewTabCwd::Home;
+        let apply = ClientMsg::ApplyServerConfig {
+            config: cfg.server_settings().to_wire(),
+            announce: false,
+        };
+        assert_eq!(rpc(&mut ctl, &apply), ServerMsg::Ok);
+        let third = new_tab(&mut ctl);
+        srv.wait_capture_contains(third, &format!("in:{home}:"));
+
+        // Of the focused pane, and of one that is named.
+        let focused = set_cwd(&mut ctl, WireSessionCwd::FromPane(None));
+        assert_eq!(focused, Some(home));
+        let named = set_cwd(&mut ctl, WireSessionCwd::FromPane(Some(first)));
+        assert_eq!(named, Some(project));
+    }
+
+    #[test]
     fn session_cwd_and_new_tab_cwd_policies() {
         let server = TestServer::start();
         let mut ctl = server.connect();
