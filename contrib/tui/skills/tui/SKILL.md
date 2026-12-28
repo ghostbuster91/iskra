@@ -1,6 +1,6 @@
 ---
 name: tui
-description: Open a terminal UI in an iskra pane beside yours — a live progress dashboard for a test run, build or benchmark from a ready template, or a spec you write as json-render: buttons to approve something, a list or table to pick from, a form, meters and charts — get back what the person chose when it closes, and inspect, patch or drive its controls over `iskra pane` structured capabilities. Use it when $ISKRA_PANE is set and the person asks for a TUI, a dashboard or a chart, to see something live, or when controls or live numbers work better than text (approving a deploy, picking items, filling in values, watching a benchmark or a test run).
+description: Open a terminal UI in an iskra pane beside yours — a live progress dashboard for a test run, build or benchmark from a ready template, or a spec you write as json-render with buttons to approve something, a list or table to pick from, a form, meters and charts — get back what the person chose when it closes, and inspect, patch or drive its controls over `iskra pane` structured capabilities. Use it when $ISKRA_PANE is set and the person asks for a TUI, a dashboard or a chart, to see something live, or when controls or live numbers work better than text (approving a deploy, picking items, filling in values, watching a benchmark or a test run).
 ---
 
 # iskra TUIs
