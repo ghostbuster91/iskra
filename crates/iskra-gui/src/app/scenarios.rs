@@ -11640,6 +11640,21 @@ fn a_pane_under_the_inbox_gets_no_pointer_and_no_drops() {
 }
 
 #[test]
+fn a_button_let_go_under_a_prompt_is_let_go_in_the_program() {
+    let mut h = Harness::start("a_button_let_go_under_a_prompt_is_let_go_in_the_program");
+    h.type_text("printf '\\033[?1002h\\033[?1006h'; echo ready; cat -v\n");
+    h.wait_line("ready");
+    h.pointer(3, 3, PointerKind::Motion);
+    h.pointer(3, 3, PointerKind::Press(PointerButton::Left));
+    let _cli = h.cli_send(&cli_input("From a script"));
+    h.wait_until("the prompt", |core, _| core.modal.as_ref().map(|_| ()));
+    h.pointer(3, 3, PointerKind::Release(PointerButton::Left));
+    h.wait_screen("the release in the program", |screen| {
+        screen.contains("^[[<0;4;4m")
+    });
+}
+
+#[test]
 fn a_held_focus_key_repeats_in_a_passthrough_program_only() {
     let mut h = Harness::start("a_held_focus_key_repeats_in_a_passthrough_program_only");
     let home = TestHome::with(&[("bin", "")]);

@@ -7722,8 +7722,6 @@ impl AppCore {
         self.sidebar.focus_pane();
         self.sync_overview_subscription();
         self.mouse_drag = None;
-        self.mouse_captured_pane = None;
-        self.pointer_buttons_down = 0;
         self.replace_modal(modal);
     }
 
