@@ -982,8 +982,8 @@ fn refuse_over_popup(sessions: &[SessionOverview], site: &SpawnSite) -> Result<(
 }
 
 /// The file or directory `path` (as written in `raw`) names, against `base` when relative. A
-/// path that does not exist is a file to be created, unless it ends in `/`. When `raw` itself
-/// exists (a file called `notes:12`) the `:line` was part of its name.
+/// path that does not exist is a file to be created; one that ends in `/` is an error. When `raw`
+/// itself exists (a file called `notes:12`) the `:line` was part of its name.
 fn resolve_path(
     raw: &str,
     path: &str,
@@ -1026,7 +1026,10 @@ fn resolve_path(
             abs.display()
         ));
     }
-    let is_dir = abs.is_dir() || (!abs.exists() && path.ends_with('/'));
+    let is_dir = abs.is_dir();
+    if path.ends_with('/') && !abs.exists() {
+        return Err(format!("no such directory: {}", abs.display()));
+    }
     let abs = abs
         .into_os_string()
         .into_string()
@@ -1606,6 +1609,15 @@ focus = false
             w.shell,
             "focus stayed on source pane"
         );
+    }
+
+    #[test]
+    fn a_directory_that_does_not_exist_is_not_opened() {
+        let w = World::new("no-dir");
+        let mut opener = w.opener("");
+        let err = opener.open_target(&w.args("typo/", w.shell)).unwrap_err();
+        assert_eq!(err, format!("no such directory: {}", w.path("typo")));
+        assert_eq!(w.sessions()[0].tabs[0].panes.len(), 1, "nothing opened");
     }
 
     #[test]
