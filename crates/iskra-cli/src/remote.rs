@@ -41,6 +41,17 @@ fn ssh(target: &RemoteTarget) -> Command {
     Command::new(&target.ssh)
 }
 
+/// Run `cmd` in a session of its own: it has no terminal to prompt on or to be hung up with.
+fn without_terminal(cmd: &mut Command) -> &mut Command {
+    // SAFETY: setsid is async-signal-safe.
+    unsafe {
+        cmd.pre_exec(|| {
+            libc::setsid();
+            Ok(())
+        })
+    }
+}
+
 fn master_alive(target: &RemoteTarget) -> bool {
     ssh(target)
         .args(target.control_args(&["-O", "check"]))
@@ -177,6 +188,10 @@ fn open_master(target: &RemoteTarget, mode: MasterMode) -> Result<(), TunnelOpen
     let host = &target.host;
     // `-f` returns once authenticated, leaving the master in the background.
     let mut cmd = ssh(target);
+    if batch {
+        // `BatchMode` does not reach the ssh that a `ProxyJump` makes this one start.
+        without_terminal(&mut cmd).env("SSH_ASKPASS_REQUIRE", "never");
+    }
     cmd.args(["-f", "-N", "-M", "-S"]).arg(&target.control);
     for opt in master_options(mode) {
         cmd.args(["-o", opt]);
@@ -417,14 +432,8 @@ fn leave_holding(target: &RemoteTarget) -> Result<(), String> {
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
-    // SAFETY: setsid is async-signal-safe.
-    unsafe {
-        cmd.pre_exec(|| {
-            libc::setsid();
-            Ok(())
-        });
-    }
-    cmd.spawn()
+    without_terminal(&mut cmd)
+        .spawn()
         .map(drop)
         .map_err(|e| format!("cannot keep the connection open: {e}"))
 }
@@ -707,6 +716,8 @@ case "$op" in
   exit) kill "$(cat "$ctl")"; rm -f "$ctl" "$ctl.fwd"; exit 0 ;;
 esac
 if [ "$master" = 1 ]; then
+  [ "$(cut -d' ' -f6 "/proc/$$/stat")" = $$ ] &&
+    echo "no terminal, askpass: $SSH_ASKPASS_REQUIRE" >> "$(dirname "$0")/ssh.log"
   nohup sleep 600 >/dev/null 2>&1 &
   echo $! > "$ctl"
   exit 0
@@ -798,6 +809,7 @@ exec sh -c "$*"
         // Forwards of the user's own ssh config may fail.
         assert!(!log.contains("ExitOnForwardFailure"), "{log}");
         assert!(!log.contains("BatchMode"), "{log}");
+        assert!(!log.contains("no terminal"), "{log}");
         assert!(
             log.contains("-- "),
             "remote command went through ssh: {log}"
@@ -842,6 +854,8 @@ exec sh -c "$*"
         for opt in ["BatchMode=yes", "ConnectTimeout=10", "ControlPersist=60"] {
             assert!(log.contains(opt), "{opt} missing: {log}");
         }
+        // Nor does an ssh it starts itself, to a jump host.
+        assert!(log.contains("no terminal, askpass: never"), "{log}");
         close_master(&fx.target(), &fx.local());
     }
 

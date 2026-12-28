@@ -1501,7 +1501,8 @@ iskra remote build-box --close                 # end the connection, for everyth
 - `ISKRA_SSH` overrides the `ssh` program (the e2e smoke uses it with a test config).
 - **Which `iskra`:** `--remote-bin` is for the host it is given with. `ISKRA_REMOTE_BIN` is the
   default for every host.
-- **`--batch`:** ssh may not prompt (`BatchMode`, a 10 s connect timeout). The GUI opens other hosts
+- **`--batch`:** ssh may not prompt (`BatchMode`, a 10 s connect timeout), nor may the ssh to a
+  jump host, which has no terminal and no askpass program to do it with. The GUI opens other hosts
   this way (§6.1). A host that needs a password or has an unknown key fails with what to run instead.
 - **Direct stdio bridge (`iskra stdio`):** `iskra stdio [--socket PATH] [--no-spawn]` bridges raw `stdin`/`stdout` bytes directly to the local `iskra-server` Unix socket (auto-spawning a detached daemon unless `--no-spawn` is passed), for tools or custom transports speaking `iskra-proto` directly over `ssh -T <host> iskra stdio`.
 
