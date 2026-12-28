@@ -11748,6 +11748,23 @@ fn claudes_reply_is_reported_before_it_is_done() {
 }
 
 #[test]
+fn the_status_hook_finds_the_agents_terminal_on_a_host_without_iskra() {
+    let mut h = Harness::start("the_status_hook_finds_the_agents_terminal_on_a_host_without_iskra");
+    let pane = h.core().focused_pane.expect("a pane");
+    let hook = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../contrib/claude-plugin/hooks/agent-status.sh");
+    // As Claude Code runs it: by a shell that has no terminal, below a program that has one.
+    h.type_text(&format!(
+        "env -u ISKRA_PANE AGENT_APP=claude-code setsid -w sh -c 'sh \"{}\" waiting; true'\n",
+        hook.display()
+    ));
+    h.wait_until("the agent's state", |core, _| {
+        let seen = core.agent_seen.get(&(ServerId::HOME, pane))?;
+        (seen.0 == WireAgentState::Waiting).then_some(())
+    });
+}
+
+#[test]
 fn a_fork_needs_a_layout_with_a_pane_for_the_agent() {
     let repo = WtRepo::new("[layouts.fixed]\npanes = [{ command = \"claude\" }]\n");
     let run = |args: &[&str]| run_cli_in(&repo.server, &repo.at("repo"), &repo.env(), args);

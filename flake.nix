@@ -104,8 +104,11 @@
 
             # `iskra-cli` tests build throwaway git repos and worktrees (fork / review), and carry
             # direnv permissions between them. A GUI scenario runs `contrib/nvim` scripts in Neovim.
-            # The shell integration is tested in a real zsh.
+            # The shell integration is tested in a real zsh. The status hook looks for its terminal
+            # with `ps`, and its test takes that away with `setsid`.
             nativeCheckInputs = [
+              pkgs.procps
+              pkgs.util-linux
               pkgs.git
               pkgs.direnv
               pkgs.neovim-unwrapped

@@ -30,6 +30,7 @@ Two zero-polling ways to report status:
    printf '\033]7501;state=clear:id=build\033\\'
    ```
    `iskra-vt` also answers the standard `OSC 7501 ; ? ST` capability probe with `ESC ] 7501 ; ? ESC \` ahead of any trailing `CSI c` (DA1) query.
+   The hook script below reports this way on a host without `iskra` reached over plain ssh. It writes to the terminal the agent runs in, which it finds with `ps`.
 
 **Claude Code: install the plugin** ([§4.6](#46-claude-code-plugin--hooks)). It registers these hooks, the
 session hook from §4.5 and the `/iskra:merge` skill. Without the plugin, the wrapper
