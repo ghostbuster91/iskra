@@ -11598,6 +11598,145 @@ fn iskra_daemons_ends_and_removes_only_what_it_is_told_to() {
 }
 
 #[test]
+fn fork_review_and_handoff_start_the_other_agent_with_what_it_needs() {
+    let repo = WtRepo::new("");
+    let got = repo.at("got");
+    let agent = repo.at("stand-in");
+    write_script(
+        &agent,
+        &format!(
+            "#!/bin/sh\n{{ pwd; printf '%s\\n' \"$@\"; }} > '{0}.new'\nmv '{0}.new' '{0}'\nexec cat\n",
+            got.display()
+        ),
+    );
+    let bin = agent.display();
+    std::fs::write(
+        repo.server.config_path(),
+        format!(
+            "[agents.adapters.stand-in]\nbin = \"{bin}\"\n\
+             fork = [\"{bin}\", \"fork\", \"{{id}}\", \"{{prompt}}\"]\n\
+             prompt = [\"{bin}\", \"start\", \"{{prompt}}\"]\n\
+             review = [\"{bin}\", \"review\", \"{{prompt}}\"]\n"
+        ),
+    )
+    .expect("write the config");
+    let checkout = repo.at("repo").display().to_string();
+    // Briefs go to the runtime directory.
+    let env = [
+        repo.env(),
+        vec![("XDG_RUNTIME_DIR", repo.at("run").display().to_string())],
+    ]
+    .concat();
+    std::fs::create_dir(repo.at("run")).expect("create the runtime directory");
+    let run = |args: &[&str]| {
+        let (code, out) = run_cli_in(&repo.server, &repo.at("repo"), &env, args);
+        assert_eq!(code, Some(0), "{args:?}: {out}");
+        out
+    };
+    // Where the agent was started, what for, and the rest of its arguments.
+    let started = || {
+        let text = iskra_server::testing::wait_until("the agent to start", || {
+            std::fs::read_to_string(&got).ok()
+        });
+        std::fs::remove_file(&got).expect("remove the record");
+        let mut lines = text.splitn(3, '\n').map(str::to_string);
+        let mut next = || lines.next().expect("a line");
+        (next(), next(), next())
+    };
+
+    run(&["new-session", "work", "--cwd", &checkout, "--", "cat"]);
+    let pane = panes_of(&repo.server, "work").0[0][0].0.to_string();
+    let register = |pane: &str| {
+        let session = ["set-agent-session", "--app", "stand-in", "--id", "abc-1"];
+        run(&[&session[..], &["--pane", pane]].concat());
+    };
+    register(&pane);
+    std::fs::write(repo.at("repo/file"), "changed\n").expect("change a file");
+    std::fs::write(repo.at("repo/added"), "new\n").expect("add a file");
+
+    run(&["fork", &pane, "-p", "try the other way"]);
+    let (dir, what, rest) = started();
+    assert_eq!((dir.as_str(), what.as_str()), (checkout.as_str(), "fork"));
+    assert_eq!(rest, "abc-1\ntry the other way\n");
+
+    let out = run(&["fork", &pane, "--wt", "try", "-p", "and here", "--json"]);
+    let made: serde_json::Value = serde_json::from_str(&out).expect("JSON");
+    let (dir, what, rest) = started();
+    assert_eq!(made["path"], dir.as_str());
+    assert_eq!(
+        (made["branch"].as_str(), what.as_str()),
+        (Some("try"), "fork")
+    );
+    assert!(
+        rest.starts_with("abc-1\n") && rest.contains("and here"),
+        "{rest}"
+    );
+    assert!(rest.contains(&checkout) && rest.contains(&dir), "{rest}");
+    let forked = std::path::Path::new(&dir);
+    let read = |file: &str| std::fs::read_to_string(forked.join(file)).ok();
+    assert_eq!(read("file").as_deref(), Some("changed\n"));
+    assert_eq!(read("added").as_deref(), Some("new\n"));
+    assert_eq!(repo.branches("repo"), ["main", "try"]);
+
+    run(&["review", &pane, "--agent", "stand-in"]);
+    let (dir, what, rest) = started();
+    assert_eq!((dir.as_str(), what.as_str()), (checkout.as_str(), "review"));
+    assert!(rest.contains("`git diff HEAD`"), "{rest}");
+
+    // The receiver is pointed at a brief, which says what is to be done and how things stand.
+    let brief = |out: &str| {
+        let made: serde_json::Value = serde_json::from_str(out).expect("JSON");
+        let path = made["brief"]
+            .as_str()
+            .expect("the brief's path")
+            .to_string();
+        let text = std::fs::read_to_string(&path).expect("the brief");
+        assert!(text.contains("finish it"), "{text}");
+        assert!(
+            text.contains("`added`") && text.contains("`main`"),
+            "{text}"
+        );
+        path
+    };
+    let task = ["-p", "finish it", "--json"];
+    let to_new = [&["handoff", &pane, "--to-agent", "stand-in"][..], &task[..]].concat();
+    let path = brief(&run(&to_new));
+    let (dir, what, rest) = started();
+    assert_eq!((dir.as_str(), what.as_str()), (checkout.as_str(), "start"));
+    assert!(rest.contains(&path) && rest.contains("finish it"), "{rest}");
+
+    // An agent that runs already gets it as one paste, with Enter only when asked.
+    let reader = "printf '\\033[?2004hready\\n'; exec cat -v";
+    run(&[
+        "new-tab",
+        "--session",
+        "work",
+        "--name",
+        "other",
+        "--",
+        "sh",
+        "-c",
+        reader,
+    ]);
+    let tabs = panes_of(&repo.server, "work").0;
+    let other = tabs.last().expect("the new tab")[0];
+    repo.server.wait_capture_contains(other, "ready");
+    let other = other.0.to_string();
+    register(&other);
+    let to_pane = [
+        &["handoff", &pane, "--to-pane", &other, "--submit"][..],
+        &task[..],
+    ]
+    .concat();
+    brief(&run(&to_pane));
+    let shown = iskra_server::testing::wait_until("the paste and Enter", || {
+        let shown = run(&["capture", &other]);
+        (shown.matches("^[[201~").count() == 2).then_some(shown)
+    });
+    assert!(shown.contains("^[[200~Handoff from stand-in"), "{shown}");
+}
+
+#[test]
 fn a_program_cannot_sign_its_mail_as_the_human() {
     let server = TestServer::start();
     let send = |app: &str| {
