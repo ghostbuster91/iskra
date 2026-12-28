@@ -66,8 +66,8 @@ Three things constrain where it may run:
 5. **`require` is confined and tracked.** A module name is dot-separated plain names (letters,
    digits, `_`, `-`), looked for as `<name>.lua`, `<name>/init.lua`, `lua/<name>.lua` and
    `lua/<name>/init.lua` under the config's directory, so it can never name a file outside it.
-   Symlinks are followed: a home-manager config links into the Nix store. Every file read, and on
-   an error every file looked for in vain, is reported, and the GUI watches exactly those
+   Symlinks are followed: a home-manager config links into the Nix store. Every file read, and
+   every file looked for in vain, is reported, and the GUI watches exactly those
    (`PlatformEffect::WatchConfigFiles`): editing a module, or creating one that was missing,
    reloads the config. A config that fails to load leaves the last one that loaded in place.
 6. **Discovery.** Without `$ISKRA_CONFIG`, `config.lua` in the config directory wins over

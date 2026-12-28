@@ -56,7 +56,7 @@ pub struct LoadedConfig {
     pub config: Config,
     pub warnings: Vec<String>,
     /// The files the config was read from, to watch for changes: the config file first, then
-    /// every module it `require`d.
+    /// every module it `require`d, then where it looked for the ones there are not.
     pub files: Vec<PathBuf>,
     /// The Lua state of a `config.lua` that registered actions, event handlers or openers, to
     /// run them; `None` for a `config.toml` or a `config.lua` that registered none.
@@ -137,6 +137,8 @@ pub fn load_lua_config(path: &Path) -> Result<LoadedConfig, ConfigError> {
     let evaluated = sandbox::evaluate(&source, &chunk_name, dir);
     let mut files = vec![path.to_path_buf()];
     files.extend(evaluated.modules);
+    // Also when the config did without them (`pcall(require, "local")`).
+    files.extend(evaluated.missing);
     match evaluated.result {
         Ok(sandbox::Ran {
             lua,
@@ -161,10 +163,7 @@ pub fn load_lua_config(path: &Path) -> Result<LoadedConfig, ConfigError> {
                 files,
             })
         }
-        Err(message) => {
-            files.extend(evaluated.missing);
-            Err(ConfigError { message, files })
-        }
+        Err(message) => Err(ConfigError { message, files }),
     }
 }
 
@@ -404,6 +403,21 @@ return {
         assert!(err.files.contains(&dir.0.join("config.lua")));
         assert!(err.files.contains(&dir.0.join("later.lua")));
         assert!(err.files.contains(&dir.0.join("lua/later.lua")));
+    }
+
+    #[test]
+    fn an_optional_module_is_watched_before_it_exists() {
+        let dir = Dir::new("optional");
+        let config = "local ok, font = pcall(require, 'local')\n\
+                      return { font = ok and font or { size = 14 } }";
+        let loaded = dir.load(config).unwrap();
+        assert_eq!(loaded.config.font.size, 14.0);
+        assert!(loaded.files.contains(&dir.0.join("local.lua")));
+        assert!(loaded.files.contains(&dir.0.join("lua/local.lua")));
+        let module = dir.write("lua/local.lua", "return { size = 15 }\n");
+        let loaded = dir.load(config).unwrap();
+        assert_eq!(loaded.config.font.size, 15.0);
+        assert_eq!(loaded.files, [dir.0.join("config.lua"), module]);
     }
 
     #[test]
