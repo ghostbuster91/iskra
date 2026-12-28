@@ -297,6 +297,10 @@ mod tests {
         );
         assert_eq!(pasted("file:///a/x%0Ay'.txt").text, r"$'/a/x\ny\'.txt'");
         assert_eq!(pasted("file:///a/b.txt?x=1#L10").text, "/a/b.txt");
+        // Latin-1, which no path in the text could name.
+        let latin1 = pasted("file:///a/caf%E9.txt");
+        assert_eq!(latin1.text, "file:///a/caf%E9.txt");
+        assert!(!latin1.local_files);
         // A `%` that encodes nothing stays.
         assert_eq!(pasted("file:///a/100%.txt").text, "/a/100%.txt");
     }

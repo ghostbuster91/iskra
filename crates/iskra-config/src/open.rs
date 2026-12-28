@@ -141,7 +141,8 @@ pub fn split_location(hint: &str) -> (&str, u32, u32) {
     }
 }
 
-/// The host, empty when it names none, and the percent-decoded path of a `file:` URI.
+/// The host, empty when it names none, and the percent-decoded path of a `file:` URI. `None` for a
+/// path that is not UTF-8: with its bytes replaced it would name another file.
 pub fn split_file_uri(uri: &str) -> Option<(&str, String)> {
     let (scheme, rest) = uri.split_once(':')?;
     if !scheme.eq_ignore_ascii_case("file") {
@@ -157,7 +158,7 @@ pub fn split_file_uri(uri: &str) -> Option<(&str, String)> {
     if !path.starts_with('/') {
         return None;
     }
-    let path = String::from_utf8_lossy(&percent_decode(path)).into_owned();
+    let path = String::from_utf8(percent_decode(path)).ok()?;
     Some((host, path))
 }
 
