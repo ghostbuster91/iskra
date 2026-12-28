@@ -862,8 +862,9 @@ fn placeholder(name: &str, t: &ResolvedTarget, source_pane: Option<u64>) -> Opti
 
 /// The argv a `run` rule starts for `t`. Each argument is expanded with [`expand_text`]; an
 /// argument that is exactly `{+line}` becomes `+<line>`, or is left out when no line was given.
-/// When no argument names `{path}`, `{uri}` or `{raw}`, the path is added last. A target that
-/// would start with `-` gets a `--` before it, so a program never reads it as an option.
+/// When no argument names `{path}`, `{uri}` or `{raw}`, the path is added last. An
+/// argument that the target makes start with `-` gets a `--` before it, so a program never reads
+/// it as an option.
 pub fn expand_open_argv(
     argv: &[String],
     t: &ResolvedTarget,
@@ -892,11 +893,8 @@ pub fn expand_open_argv(
             ended_options = true;
         }
         let expanded = expand_text(arg, t, source_pane);
-        let whole_placeholder = i > 0
-            && arg.starts_with('{')
-            && arg.ends_with('}')
-            && PLACEHOLDERS.contains(&&arg[1..arg.len() - 1]);
-        if whole_placeholder {
+        // An option that the rule itself spells out starts with `-` before it is expanded.
+        if i > 0 && !arg.starts_with('-') {
             push_target(&mut out, expanded, &mut ended_options);
         } else {
             out.push(expanded);
@@ -1951,6 +1949,16 @@ use = "yank"
             ),
             ["sh", "-c", "x \"$1\" 9", "--", "-rf", "file:///w/-rf"]
         );
+        for (arg, want) in [("{name}:{line}", "-x.md:1"), ("{stem}.pdf", "-x.pdf")] {
+            assert_eq!(
+                expand_open_argv(
+                    &["sh".into(), "-{ext}".into(), arg.into(), "{path}".into()],
+                    &file("/w/-x.md"),
+                    None
+                ),
+                ["sh", "-md", "--", want, "/w/-x.md"]
+            );
+        }
         assert_eq!(
             expand_text("{dir}/{stem}.{nope}", &file("/w/a.csv"), None),
             "/w/a.{nope}"
