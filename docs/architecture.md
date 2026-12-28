@@ -52,7 +52,7 @@ One window can talk to several servers: its own, and the daemons of other hosts 
 
 **Scroll position belongs to a client** ([ADR-0027](adr/0027-per-client-scroll-position.md)). The terminal's own viewport stays on the live screen. A client that scrolls into a pane's history gets a view of its own on the server: a tracked row, the rows that client holds, and frames built for it alone. Other viewers of the pane stay where they are, typing (a key the pane is sent, or a paste) takes only the typist back to the bottom, and a view stays on the text it showed while output arrives. Copy mode holds the client's view of its pane (`ClientMsg::HoldView`), so output arriving while it is open goes below the text being read, even when it was opened at the bottom.
 
-**Backpressure** is one frame in flight: the server sends the next `FrameUpdate` only after the GUI acknowledges the previous one, flushes interactive input immediately, and paces bursts at 4 ms. See [docs/performance.md](performance.md).
+**Backpressure** is one frame in flight: the server sends the next `FrameUpdate` when the GUI acknowledges the previous one (or after 50 ms without an answer), flushes interactive input immediately, and paces bursts at the refresh rate of the display (4 ms when it is not known). See [docs/performance.md](performance.md).
 
 **The wire format** is versioned. Any change to it bumps `PROTOCOL_VERSION` in `crates/iskra-proto/src/lib.rs`, and the socket filename embeds that version, so a new client never talks to an old daemon.
 

@@ -73,7 +73,7 @@ Layout model (ADR-0004, `crates/iskra-server/src/layout.rs`): `Session → Tab (
 
 Event stream (ADR-0005): `WireEvent`s are emitted from the server; when there are no subscribers, emission must stay a single branch with no allocation/clock read. Event-type filter names are validated against one shared table in `iskra-proto`.
 
-Performance is a primary feature: 0 ms flush on interactive input, 1-in-flight `FrameAck` backpressure, 4 ms burst pacing, content-addressed row/run shaping caches, RLE/style-span wire compression. Read `docs/performance.md` before touching the hot path (server PTY→VT→snapshot→encode, GUI decode→shape→render) and run the bench gate.
+Performance is a primary feature: 0 ms flush on interactive input, 1-in-flight `FrameAck` backpressure, display-rate burst pacing, content-addressed row/run shaping caches, RLE/style-span wire compression. Read `docs/performance.md` before touching the hot path (server PTY→VT→snapshot→encode, GUI decode→shape→render) and run the bench gate.
 
 ## Conventions
 
