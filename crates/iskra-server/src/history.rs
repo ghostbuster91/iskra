@@ -1132,7 +1132,8 @@ mod tests {
 
         let pane = open(&srv, "work", None, false);
         type_text(&srv, pane, bindings);
-        srv.wait_capture_contains(pane, "\"^R\" iskra-history\n\"^R\" iskra-history\ndone");
+        // Before the next prompt the terminal is not zsh's, and takes a Ctrl+R for itself.
+        srv.wait_capture_contains(pane, "\"^R\" iskra-history\n\"^R\" iskra-history\ndone\n$");
         type_text(&srv, pane, "\x12");
         srv.wait_capture_contains(pane, "bck-i-search: _");
         type_text(&srv, pane, "print d\n");
@@ -1146,7 +1147,7 @@ mod tests {
         // Bound in a .zshrc, it is there in a session that is not recorded, too.
         let hidden = open(&srv, "hidden", None, true);
         type_text(&srv, hidden, "bindkey '^R' iskra-history; print bound\n");
-        srv.wait_capture_contains(hidden, "\nbound");
+        srv.wait_capture_contains(hidden, "\nbound\n$");
         type_text(&srv, hidden, "\x12");
         srv.wait_capture_contains(hidden, "bck-i-search: _");
     }

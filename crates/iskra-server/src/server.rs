@@ -10998,6 +10998,20 @@ mod tests {
         assert_ne!(tab, tenth.0);
     }
 
+    /// Wait until the server says that `pane` is in `dir`. Until its program is known to run, a pane
+    /// is where it was to start, and a process another test forks at the same time can hold that
+    /// back.
+    fn wait_cwd(ctl: &mut UnixStream, pane: PaneId, dir: &str) {
+        crate::testing::wait_until("the pane's directory", || {
+            let ServerMsg::OverviewUpdate(sessions) = rpc(ctl, &ClientMsg::GetOverview) else {
+                return None;
+            };
+            let mut panes = sessions.iter().flat_map(|s| &s.tabs).flat_map(|t| &t.panes);
+            let pane = panes.find(|p| p.id == pane)?;
+            (pane.cwd.as_deref() == Some(dir)).then_some(())
+        });
+    }
+
     #[test]
     fn zoom_cwd_inheritance_and_sgr_mouse_work() {
         let srv = TestServer::start();
@@ -11033,6 +11047,7 @@ mod tests {
         srv.wait_capture_contains(pane1, "CD_DONE");
 
         let mut c2 = srv.connect();
+        wait_cwd(&mut c2, pane1, "/tmp");
         write_frame_blocking(
             &mut c2,
             &ClientMsg::SplitPane {
@@ -12434,12 +12449,17 @@ mod tests {
 
         // Subscribe to overview updates on the GUI client.
         write_frame_blocking(&mut gui, &ClientMsg::SubscribeOverview { enabled: true }).unwrap();
-        match read_frame_blocking::<_, ServerMsg>(&mut gui).unwrap() {
-            Some(ServerMsg::OverviewUpdate(ov)) => {
-                assert_eq!(ov.len(), 1);
-                assert_eq!(ov[0].name, "alpha");
+        loop {
+            match read_frame_blocking::<_, ServerMsg>(&mut gui).unwrap() {
+                Some(ServerMsg::OverviewUpdate(ov)) => {
+                    assert_eq!(ov.len(), 1);
+                    assert_eq!(ov[0].name, "alpha");
+                    break;
+                }
+                // The shell's prompt.
+                Some(ServerMsg::FrameUpdate(_)) => {}
+                other => panic!("expected OverviewUpdate, got {other:?}"),
             }
-            other => panic!("expected OverviewUpdate, got {other:?}"),
         }
 
         // Start an event-driven waiter on a separate control connection waiting for `Done`.
@@ -14212,16 +14232,7 @@ mod tests {
         let script = "cd /dev; printf '\\033]7;file://localhost/dev\\007'; \
             printf '\\033]7;file://build-box.example/etc\\007READY'; read _";
         let watcher = watched_script(&srv, &mut ctl, script);
-        // Until its program is known to run, a pane is where it was to start. A process another
-        // test forks at the same time can hold that back.
-        crate::testing::wait_until("the pane's directory", || {
-            let ServerMsg::OverviewUpdate(sessions) = rpc(&mut ctl, &ClientMsg::GetOverview) else {
-                return None;
-            };
-            let mut panes = sessions.iter().flat_map(|s| &s.tabs).flat_map(|t| &t.panes);
-            let pane = panes.find(|p| p.id == watcher.pane)?;
-            (pane.cwd.as_deref() == Some("/dev")).then_some(())
-        });
+        wait_cwd(&mut ctl, watcher.pane, "/dev");
         let split = ClientMsg::SplitPane {
             session: None,
             pane: Some(watcher.pane),
@@ -14825,8 +14836,13 @@ mod tests {
             pane,
             "i=1; while [ $i -le 30 ]; do echo row_$i; i=$((i+1)); done",
         );
-        reader.pump_until("output", |v| v.shows("row_30") && at_bottom(v));
-        typist.pump_until("output", |v| v.shows("row_30") && at_bottom(v));
+        // With the prompt after it nothing more is to come.
+        let done = |v: &PaneMirror| {
+            let last = v.rows.last().map_or("", |row| row.trim_end());
+            v.shows("row_30") && at_bottom(v) && last.ends_with(['$', '#'])
+        };
+        reader.pump_until("output", done);
+        typist.pump_until("output", done);
 
         // The reader scrolls up a line at a time until the link shows. Nothing moves for the
         // typist.
