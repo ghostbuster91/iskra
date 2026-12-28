@@ -1062,21 +1062,29 @@ impl Config {
 
     /// Parse TOML text into a validated `Config` alongside any non-fatal warnings.
     pub fn parse_toml(input: &str) -> Result<(Self, Vec<String>), String> {
+        Self::parse_toml_in(input, None)
+    }
+
+    fn parse_toml_in(
+        input: &str,
+        config_dir: Option<&Path>,
+    ) -> Result<(Self, Vec<String>), String> {
         let root = toml::parse(input).map_err(|e| format!("TOML syntax error: {e}"))?;
-        Ok(Self::from_table(&root))
+        Ok(Self::from_table_in(&root, config_dir, Vec::new(), &[]))
     }
 
     /// Validate a config tree, whatever file format it was read from, into a `Config` alongside
     /// any non-fatal warnings. Settings that are wrong are left at their defaults.
     pub fn from_table(root: &Table) -> (Self, Vec<String>) {
-        Self::from_table_with_lua(root, Vec::new(), &[])
+        Self::from_table_in(root, None, Vec::new(), &[])
     }
 
-    /// [`Self::from_table`] for a `config.lua` that registered `lua_actions`, which its key
-    /// bindings may name (`"lua:<name>"`), and `lua_openers`, which `[[open.rules]]` may name
-    /// (`lua = "<name>"`).
-    pub fn from_table_with_lua(
+    /// [`Self::from_table`] for a config file in `config_dir`, where the relative paths in it
+    /// start. A `config.lua` may have registered `lua_actions`, which its key bindings may name
+    /// (`"lua:<name>"`), and `lua_openers`, which `[[open.rules]]` may name (`lua = "<name>"`).
+    pub fn from_table_in(
         root: &Table,
+        config_dir: Option<&Path>,
         lua_actions: Vec<NamedLuaAction>,
         lua_openers: &[String],
     ) -> (Self, Vec<String>) {
@@ -1125,6 +1133,7 @@ impl Config {
                     };
                     parse_theme_section(
                         tbl,
+                        config_dir,
                         &mut cfg.theme,
                         &mut cfg.chrome_overrides,
                         &mut warnings,
@@ -1274,7 +1283,7 @@ impl Config {
             ));
         }
         match std::fs::read_to_string(path) {
-            Ok(contents) => Self::parse_toml(&contents),
+            Ok(contents) => Self::parse_toml_in(&contents, path.parent()),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok((Self::default(), Vec::new())),
             Err(e) => Err(format!("failed to read {}: {e}", path.display())),
         }
@@ -1749,6 +1758,7 @@ fn parse_rgb_value(key: &str, v: &toml::Value, warnings: &mut Vec<String>) -> Op
 
 fn parse_theme_section(
     tbl: &BTreeMap<String, toml::Value>,
+    config_dir: Option<&Path>,
     out: &mut ThemePalette,
     chrome: &mut ChromeOverrides,
     warnings: &mut Vec<String>,
@@ -1772,7 +1782,8 @@ fn parse_theme_section(
             Some(raw) => {
                 let loaded =
                     agents::expand_path(raw, &|k| std::env::var(k).ok().filter(|v| !v.is_empty()))
-                        .and_then(|p| theme_file::load_theme_file(std::path::Path::new(&p)));
+                        .map(|p| config_dir.unwrap_or(Path::new("")).join(p))
+                        .and_then(|p| theme_file::load_theme_file(&p));
                 match loaded {
                     Ok(theme) => *out = theme,
                     Err(e) => warnings.push(format!("`theme.file`: {e}")),
@@ -3273,7 +3284,7 @@ x = "lua:missing"
                 title: Some("Workspace".to_string()),
             },
         ];
-        let (cfg, warnings) = Config::from_table_with_lua(&root, actions, &[]);
+        let (cfg, warnings) = Config::from_table_in(&root, None, actions, &[]);
         assert_eq!(cfg.keys.direct[0].1, ConfigAction::LuaAction(1));
         assert_eq!(
             cfg.keys.leader_bindings,

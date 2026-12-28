@@ -22,7 +22,7 @@ size = 12.0
 # catppuccin-latte, gruvbox-dark, gruvbox-light, rose-pine, nord,
 # or any theme from `iskra theme list` (e.g. Ghostty's "Catppuccin Frappe")
 name = "kanagawa"
-# file = "~/Downloads/Dracula.itermcolors"  # or load a theme file directly
+# file = "~/Downloads/Dracula.itermcolors"  # or load a theme file directly; a relative path starts at the config's directory
 
 [keys]
 leader = "ctrl+b"                         # "ctrl+a", "ctrl+space", or "none"

@@ -154,7 +154,8 @@ pub fn load_lua_config(path: &Path) -> Result<LoadedConfig, ConfigError> {
             if let Err(w) = prepend_opener_rules(&mut tree, runtime.opener_rules()) {
                 warnings.push(w);
             }
-            let (config, schema_warnings) = Config::from_table_with_lua(&tree, actions, &openers);
+            let (config, schema_warnings) =
+                Config::from_table_in(&tree, Some(dir), actions, &openers);
             warnings.extend(schema_warnings);
             Ok(LoadedConfig {
                 runtime: keep_runtime.then_some(runtime),
@@ -418,6 +419,22 @@ return {
         let loaded = dir.load(config).unwrap();
         assert_eq!(loaded.config.font.size, 15.0);
         assert_eq!(loaded.files, [dir.0.join("config.lua"), module]);
+    }
+
+    #[test]
+    fn a_relative_theme_file_is_looked_for_beside_the_config() {
+        let dir = Dir::new("theme-file");
+        dir.write("themes/mine", "background = #123456\n");
+        let toml = dir.write("config.toml", "[theme]\nfile = \"themes/mine\"\n");
+        let from_toml = load_config_file(&toml).unwrap();
+        let from_lua = dir
+            .load("return { theme = { file = 'themes/mine' } }")
+            .unwrap();
+        for loaded in [from_toml, from_lua] {
+            assert!(!loaded.warnings.iter().any(|w| w.contains("theme.file")));
+            let background = loaded.config.theme.background;
+            assert_eq!((background.r, background.g), (0x12, 0x34));
+        }
     }
 
     #[test]
