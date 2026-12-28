@@ -8,6 +8,7 @@ use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::ptr;
 use std::rc::Rc;
+use std::time::{Duration, Instant};
 
 use iskra_proto::log_line;
 use iskra_proto::process::{ProcessStat, children_of, name_of};
@@ -16,6 +17,9 @@ use iskra_proto::process::{ProcessStat, children_of, name_of};
 /// draining stdin. Prevents unbounded daemon memory growth from repeated large `Paste`/`SendText`.
 /// The longest paste, with room for the marks around it.
 const MAX_PENDING_WRITE_BYTES: usize = iskra_proto::MAX_PASTE_BYTES + 1024;
+
+/// How long a program may read nothing before its input waits for the daemon's ordinary turns.
+const QUICK_FLUSH_FOR: Duration = Duration::from_millis(250);
 
 pub struct PtySpawnConfig<'a> {
     pub cols: u16,
@@ -46,6 +50,8 @@ pub struct Pty {
     program_name: String,
     pending_write: Vec<u8>,
     pending_write_offset: usize,
+    /// Since when the terminal takes none of `pending_write`.
+    refused_since: Option<Instant>,
     exit_status: Option<PtyExitStatus>,
     reap_handed_off: bool,
     /// Set until the child is seen to have run its program; see [`Pty::starting_cwd`].
@@ -238,6 +244,7 @@ impl Pty {
             program_name,
             pending_write: Vec::new(),
             pending_write_offset: 0,
+            refused_since: None,
             exit_status: None,
             reap_handed_off: false,
             starting: Cell::new(starting),
@@ -394,6 +401,7 @@ impl Pty {
             }
             self.pending_write.clear();
             self.pending_write_offset = 0;
+            self.refused_since = None;
             self.pending_write.extend_from_slice(&data[off..]);
             return true;
         }
@@ -415,7 +423,17 @@ impl Pty {
         self.pending_write_offset < self.pending_write.len()
     }
 
+    /// Whether the rest of the input is worth another try within a millisecond: a program that
+    /// reads makes room all the time, one that is stopped or hangs may not for hours.
+    pub fn wants_quick_flush(&self, now: Instant) -> bool {
+        self.has_pending_writes()
+            && self
+                .refused_since
+                .is_none_or(|since| now.duration_since(since) < QUICK_FLUSH_FOR)
+    }
+
     pub fn flush_writes(&mut self) -> io::Result<()> {
+        let written_before = self.pending_write_offset;
         while self.pending_write_offset < self.pending_write.len() {
             let slice = &self.pending_write[self.pending_write_offset..];
             let n =
@@ -432,6 +450,11 @@ impl Pty {
                     _ => return Err(err),
                 }
             }
+        }
+        if self.pending_write_offset > written_before {
+            self.refused_since = None;
+        } else if self.has_pending_writes() {
+            self.refused_since.get_or_insert_with(Instant::now);
         }
         if self.pending_write_offset >= self.pending_write.len() {
             self.pending_write.clear();
@@ -726,7 +749,6 @@ fn configure_termios(fd: libc::c_int) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::{Duration, Instant};
 
     fn start(program: &str, is_shell: bool) -> Pty {
         start_in(program, is_shell, None, &[])
@@ -794,6 +816,48 @@ mod tests {
         read_until(&mut pty, "the reason and the directory", |_, text| {
             text.contains(&said)
         });
+    }
+
+    #[test]
+    fn input_nobody_reads_is_not_tried_again_every_millisecond() {
+        let mut pty = Pty::spawn(&PtySpawnConfig {
+            cols: 80,
+            rows: 24,
+            pixel_w: 0,
+            pixel_h: 0,
+            program: Some("/bin/sh"),
+            args: &[
+                "-c".to_string(),
+                "stty raw -echo; echo ready; exec cat >/dev/null".to_string(),
+            ],
+            cwd: None,
+            or_cwd: &[],
+            extra_env: &[],
+            is_shell: false,
+        })
+        .expect("a pty");
+        read_until(&mut pty, "the program to start", |_, shown| {
+            shown.contains("ready")
+        });
+        // SAFETY: a child of this test, not reaped before the pty is dropped.
+        let signal = |pty: &Pty, signal| unsafe { libc::kill(pty.child_pid, signal) };
+        signal(&pty, libc::SIGSTOP);
+        assert!(pty.queue_write(&vec![b'x'; 512 * 1024]));
+        let later = |pty: &Pty| pty.wants_quick_flush(Instant::now() + Duration::from_secs(1));
+        crate::testing::wait_until("the terminal to be full", || {
+            pty.flush_writes().expect("write");
+            (!later(&pty)).then_some(())
+        });
+        assert!(pty.has_pending_writes());
+
+        signal(&pty, libc::SIGCONT);
+        let mut quick_again = false;
+        crate::testing::wait_until("the program to read all of it", || {
+            pty.flush_writes().expect("write");
+            quick_again |= later(&pty);
+            (!pty.has_pending_writes()).then_some(())
+        });
+        assert!(quick_again, "a program that reads again is served quickly");
     }
 
     #[test]

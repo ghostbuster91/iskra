@@ -9212,7 +9212,7 @@ impl ServerState {
     }
 
     fn next_dispatch_timeout(&self, now: Instant) -> Duration {
-        let has_pending_pty_writes = self.panes.values().any(|p| p.pty.has_pending_writes());
+        let has_pending_pty_writes = self.panes.values().any(|p| p.pty.wants_quick_flush(now));
         let has_sync_deferred = self.panes.values().any(|p| p.sync_deferred_since.is_some());
         if self.dirty_panes.is_empty() && !has_sync_deferred {
             return if has_pending_pty_writes {
