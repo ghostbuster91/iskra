@@ -2445,7 +2445,7 @@ impl AppCore {
                 ..
             } => {
                 self.refresh_inbox_on(from);
-                if self.notifies_about_agents(from) {
+                if !ev.session_hidden && self.notifies_about_agents(from) {
                     let summary = title
                         .as_deref()
                         .filter(|t| !t.is_empty())

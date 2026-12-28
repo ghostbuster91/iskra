@@ -1841,6 +1841,44 @@ fn an_agent_that_finished_behind_a_child_record_is_notified_about_once() {
 }
 
 #[test]
+fn a_question_from_a_hidden_session_waits_in_the_inbox_without_a_notification() {
+    let mut h = Harness::start(
+        "a_question_from_a_hidden_session_waits_in_the_inbox_without_a_notification",
+    );
+    let shown = h.core().focused_pane.expect("a pane");
+    h.set_focus(false);
+    let hidden = match h.cli_request(&ClientMsg::NewSession {
+        name: "test-run".to_string(),
+        cols: 80,
+        rows: 24,
+        cwd: None,
+        command: vec!["cat".to_string()],
+        pinned: true,
+        hidden: true,
+    }) {
+        ServerMsg::PaneCreated { pane, .. } => pane,
+        other => panic!("expected PaneCreated, got {other:?}"),
+    };
+    let _asked = [(hidden, "Hidden?"), (shown, "Shown?")].map(|(pane, question)| {
+        let conn = h.cli_send(&ClientMsg::AskHuman {
+            pane: Some(pane),
+            app: None,
+            title: None,
+            question: question.to_string(),
+            options: Vec::new(),
+            allow_custom: true,
+        });
+        h.wait_until("the question in the badge", |core, _| {
+            (core.inbox_badge_count == if pane == hidden { 1 } else { 2 }).then_some(())
+        });
+        conn
+    });
+    let notified = agent_notifications(&h);
+    let asked: Vec<_> = notified.iter().map(|n| n.body.as_str()).collect();
+    assert_eq!(asked, ["Shown?"]);
+}
+
+#[test]
 fn a_question_is_opened_from_its_notification_and_the_notification_goes_with_it() {
     let mut h = Harness::start(
         "a_question_is_opened_from_its_notification_and_the_notification_goes_with_it",

@@ -530,7 +530,8 @@ iskra resize-session t 60x20                          # then check how the TUI r
   on pinned sessions too, and they stay pinned.
 - **`--hidden`** keeps the session out of the GUI sidebar, session switcher, `iskra attention`, `Ctrl+b a`
   and desktop notifications, so test runs never page you. `iskra status` and target resolution still
-  see it (`"hidden": true` in `--json`).
+  see it (`"hidden": true` in `--json`), and a question that `iskra ask-human` asks there waits in the
+  Inbox.
 - **`wait <target> --screen-contains TEXT [--stable MS] [--timeout SEC]`** polls the visible screen every
   50 ms until it contains `TEXT` (plain substring) and, with `--stable`, hasn't changed for `MS`.
   `--stable` alone waits for the screen to go quiet. Exit codes: `0` matched, `124` timeout, `7` pane gone.
