@@ -405,8 +405,9 @@ impl CustomShader {
         g.time_cursor_change = time_cursor_change;
         g.time_focus = time_focus;
 
+        // The frame of the change itself is within it even when it is zero.
         let within =
-            |at: Option<Instant>| at.is_some_and(|at| now.duration_since(at) < self.animation);
+            |at: Option<Instant>| at.is_some_and(|at| now.duration_since(at) <= self.animation);
         self.animating = match self.mode {
             ShaderAnimation::Always => true,
             ShaderAnimation::Focused if self.window_focused => true,
@@ -594,6 +595,18 @@ mod tests {
 
         s.frame(t2 + Duration::from_millis(600), &scene(1, 130.0));
         assert!(!s.animating(), "the window has passed");
+    }
+
+    #[test]
+    fn an_animation_of_no_time_still_gets_its_last_frame() {
+        let t0 = Instant::now();
+        let mut s = shader(0, t0);
+        s.frame(t0, &scene(1, 100.0));
+        let frame = Duration::from_millis(16);
+        s.frame(t0 + frame, &scene(1, 130.0));
+        assert!(s.animating(), "the first frame of the move is not the last");
+        s.tick(t0 + 2 * frame);
+        assert!(!s.animating());
     }
 
     #[test]
