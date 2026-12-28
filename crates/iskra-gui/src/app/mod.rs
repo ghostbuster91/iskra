@@ -2607,9 +2607,12 @@ impl AppCore {
         let (Some(st), Some((state, since_ms))) = (effective, now) else {
             return;
         };
+        // An old state is news if it began behind the one seen until now, as when a child record
+        // outlasts the agent. One that is older still was seen before.
+        let hidden = prev.is_some_and(|(_, prev_since_ms)| since_ms >= prev_since_ms);
         if !self.notifies_about_agents(server)
             || !self.config.notifications.agent_states.contains(&state)
-            || event_ms.saturating_sub(since_ms) > AGENT_NOTIFY_MAX_AGE_MS
+            || (event_ms.saturating_sub(since_ms) > AGENT_NOTIFY_MAX_AGE_MS && !hidden)
         {
             return;
         }

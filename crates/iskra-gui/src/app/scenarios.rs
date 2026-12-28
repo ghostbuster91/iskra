@@ -1800,6 +1800,47 @@ fn one_window_tells_about_an_agent_and_none_while_another_is_used() {
 }
 
 #[test]
+fn an_agent_that_finished_behind_a_child_record_is_notified_about_once() {
+    let mut h =
+        Harness::start("an_agent_that_finished_behind_a_child_record_is_notified_about_once");
+    h.set_focus(false);
+    h.wait_until("this window to be the one", |core, _| {
+        core.servers
+            .get(ServerId::HOME)?
+            .agent_notices
+            .then_some(())
+    });
+    let mut see = |pane: u64, state: WireAgentState, since_ms: u64, event_ms: u64| {
+        let status = iskra_proto::WireAgentStatus {
+            state,
+            kind: None,
+            progress: None,
+            app: Some("claude-code".to_string()),
+            title: None,
+            message: String::new(),
+            id: None,
+            updated_at_ms: since_ms,
+            state_since_ms: since_ms,
+            quiet_since_ms: None,
+        };
+        let (pane, session) = (PaneId(pane), "main".to_string());
+        h.core_mut()
+            .on_agent_status(ServerId::HOME, pane, session, Some(status), event_ms);
+        h.pump();
+        agent_notifications(&h).len()
+    };
+    let (working, done) = (WireAgentState::Working, WireAgentState::Done);
+    // Old news to a window that has just connected.
+    assert_eq!(see(901, done, 5_000, 60_000), 0);
+    // Done at 5 s, while a child record worked on for a minute.
+    assert_eq!(see(902, working, 1_000, 1_000), 0);
+    assert_eq!(see(902, done, 5_000, 60_000), 1);
+    // Another child record comes and goes: the agent has been done since before it.
+    assert_eq!(see(902, working, 70_000, 70_000), 1);
+    assert_eq!(see(902, done, 5_000, 130_000), 1);
+}
+
+#[test]
 fn a_question_is_opened_from_its_notification_and_the_notification_goes_with_it() {
     let mut h = Harness::start(
         "a_question_is_opened_from_its_notification_and_the_notification_goes_with_it",
