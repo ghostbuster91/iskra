@@ -4621,10 +4621,21 @@ impl AppCore {
         let sent = match self.servers.client_mut(server) {
             Some(client) => client
                 .send(&ClientMsg::Request { id, request })
-                .map_err(|e| e.to_string()),
-            None => Err("its host is not connected".to_string()),
+                .map_err(|e| (e.to_string(), is_connection_lost(&e))),
+            None => Err(("its host is not connected".to_string(), false)),
         };
-        if let Err(err) = sent {
+        if let Err((err, lost)) = sent {
+            // The loop finds the connection closed on its next turn, and the notice of that would
+            // replace one shown here: it mentions what is pending instead.
+            if lost
+                && matches!(
+                    pending,
+                    PendingRequest::AgentSend { .. } | PendingRequest::InboxAction(..)
+                )
+            {
+                self.pending_requests.insert(id, pending);
+                return;
+            }
             match pending {
                 PendingRequest::AgentSend { server, notes, .. } => {
                     if let Some(n) = notes
@@ -8787,4 +8798,12 @@ pub fn active_button_from_mask(mask: u8) -> Option<WireMouseButton> {
     } else {
         None
     }
+}
+
+/// Whether writing failed because the other end of the connection is gone.
+fn is_connection_lost(err: &io::Error) -> bool {
+    matches!(
+        err.kind(),
+        io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionReset | io::ErrorKind::WriteZero
+    )
 }

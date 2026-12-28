@@ -165,6 +165,12 @@ impl Harness {
         self.shut_link(host, Shutdown::Read);
     }
 
+    /// [`Self::drop_link`] that the window finds out about on its next turn: until then what it
+    /// sends fails.
+    pub fn break_link(&mut self, host: &str) {
+        self.shut_link(host, Shutdown::Both);
+    }
+
     fn shut_link(&mut self, host: &str, how: Shutdown) {
         let _ = writeln!(self.transcript, "shut the link to {host}: {how:?}");
         let id = self

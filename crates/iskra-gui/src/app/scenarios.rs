@@ -9257,6 +9257,26 @@ fn an_answer_that_may_be_lost_with_its_host_is_mentioned() {
     h.wait_until("box's question in the Inbox", |core, _| {
         core.inbox.as_ref()?.selected_entry().map(|_| ())
     });
+    // The answer cannot be written, so the host still has the question.
+    h.break_link("box");
+    h.key("1");
+    let said = lost(&mut h);
+    assert!(said.contains("may not have arrived"), "{said}");
+
+    // The next notice reads the same.
+    h.core_mut().toast = None;
+    wait_host_up(&mut h, "box");
+    h.wait_until("the badge to count box's question again", |core, _| {
+        (core.inbox_badge_count == 1).then_some(())
+    });
+    if h.core().inbox.is_none() {
+        h.key("ctrl+b");
+        h.key("i");
+    }
+    h.wait_until("box's question in the Inbox again", |core, _| {
+        core.inbox.as_ref()?.selected_entry().map(|_| ())
+    });
+    // This time it is written, and the reply never comes.
     h.stop_hearing("box");
     h.key("1");
     let said = lost(&mut h);
