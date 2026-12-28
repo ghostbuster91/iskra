@@ -593,10 +593,18 @@
               #!${pkgs.runtimeShell}
               target='     Running unittests src/lib.rs (target/debug/deps/demo-0123456789abcdef)'
               case "$*" in
+                *--no-fail-fast*--no-fail-fast*)
+                  echo "error: the argument '--no-fail-fast' cannot be used multiple times" >&2
+                  exit 1
+                  ;;
                 *--no-run*) echo '   Compiling demo v0.1.0 (/src/demo)' >&2 ;;
                 *--list*)
                   echo "$target" >&2
                   printf '%s: test\n' tests::passes tests::fails tests::skipped
+                  ;;
+                *broken*)
+                  echo 'error: could not find what to run' >&2
+                  exit 1
                   ;;
                 *)
                   echo "$target" >&2
@@ -619,6 +627,17 @@
               grep -q '✗ demo :: tests::fails' ran
               grep -q 'assertion failed: left == right' ran
               grep -q 'FAILED  tests::fails' ran
+
+              # A flag the feed adds itself, and a cargo that fails before the first target.
+              code=0
+              PATH="$PWD/fake:$PATH" $examples/cargo-test.ts flag.feed -p demo --no-fail-fast > summary || code=$?
+              test "$code" = 101
+              grep -q '"done":3' summary
+              code=0
+              PATH="$PWD/fake:$PATH" $examples/cargo-test.ts broken.feed -p broken > summary || code=$?
+              test "$code" = 1
+              ${tui}/bin/iskra-tui preview $examples/progress.json --feed broken.feed --size 100x40 > ran
+              grep -q 'could not find what to run' ran
               touch $out
             '';
 

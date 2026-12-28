@@ -116,7 +116,12 @@ function view(): Record<string, unknown> {
       { label: "State", width: 9 },
     ],
     rows,
-    problems: [...failedTests.map((name) => `✗ ${name}`), ...(failureOutput.length > 0 ? ["", ...failureOutput] : [])],
+    // The template shows none when the first line is empty.
+    problems: [
+      ...failedTests.map((name) => `✗ ${name}`),
+      ...(failedTests.length > 0 && failureOutput.length > 0 ? [""] : []),
+      ...failureOutput,
+    ],
     log: recent.slice(-40),
   };
 }
@@ -268,16 +273,21 @@ function announced(line: string): Target | null {
   return doc ? target(`doc:${doc[1]}`, `${doc[1]} (doc)`) : null;
 }
 
+// Keeps the last lines of a step, for when it fails.
+function keep(tail: string[], line: string): void {
+  tail.push(line);
+  if (tail.length > 60) {
+    tail.shift();
+  }
+}
+
 async function build(): Promise<number> {
   phase = "Building";
   detail = "cargo test --no-run";
   let crates = 0;
   const tail: string[] = [];
   const code = await cargo(["test", ...selection, "--no-run"], (line) => {
-    tail.push(line);
-    if (tail.length > 60) {
-      tail.shift();
-    }
+    keep(tail, line);
     const compiling = /^\s*Compiling (\S+)/.exec(line);
     if (compiling) {
       crates += 1;
@@ -310,7 +320,10 @@ async function run(): Promise<number> {
   detail = "";
   let current: Target | null = null;
   let inFailures = false;
-  return cargo(["test", ...selection, "--no-fail-fast", "--", ...testArgs], (line) => {
+  const tail: string[] = [];
+  // cargo refuses the flag when it is given twice.
+  const flag = selection.includes("--no-fail-fast") ? [] : ["--no-fail-fast"];
+  const code = await cargo(["test", ...selection, ...flag, "--", ...testArgs], (line) => {
     const next = announced(line);
     if (next) {
       current = next;
@@ -324,6 +337,7 @@ async function run(): Promise<number> {
       return;
     }
     if (!current) {
+      keep(tail, line);
       return;
     }
     const count = /^running (\d+) tests?$/.exec(line);
@@ -382,6 +396,10 @@ async function run(): Promise<number> {
       recent.push(`slow    ${slow[1]} (over ${slow[2]} s)`);
     }
   });
+  if (code !== 0 && !current) {
+    failureOutput.push(...tail);
+  }
+  return code;
 }
 
 // A run that was stopped is ended by the handler of the signal.
