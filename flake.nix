@@ -598,10 +598,15 @@
                   exit 1
                   ;;
                 *--no-run*) echo '   Compiling demo v0.1.0 (/src/demo)' >&2 ;;
+                *slow*--list*)
+                  touch listing
+                  sleep 60
+                  ;;
                 *--list*)
                   echo "$target" >&2
                   printf '%s: test\n' tests::passes tests::fails tests::skipped
                   ;;
+                *slow*) touch started-anyway ;;
                 *broken*)
                   echo 'error: could not find what to run' >&2
                   exit 1
@@ -638,6 +643,18 @@
               test "$code" = 1
               ${tui}/bin/iskra-tui preview $examples/progress.json --feed broken.feed --size 100x40 > ran
               grep -q 'could not find what to run' ran
+
+              # Stopped while it lists the tests, with a sidebar that takes a while to clear.
+              printf '#!${pkgs.runtimeShell}\nsleep 1\n' > sidebar
+              chmod +x sidebar
+              PATH="$PWD/fake:$PATH" ISKRA_PANE=1 ISKRA_BIN=./sidebar \
+                $examples/cargo-test.ts slow.feed -p slow > summary &
+              until test -e listing; do sleep 0.05; done
+              kill -TERM $!
+              code=0
+              wait $! || code=$?
+              test "$code" = 143
+              test ! -e started-anyway
               touch $out
             '';
 

@@ -403,8 +403,8 @@ async function run(): Promise<number> {
 }
 
 // A run that was stopped is ended by the handler of the signal.
-async function unlessStopped(code: Promise<number>): Promise<number> {
-  const got = await code;
+async function unlessStopped<T>(step: Promise<T>): Promise<T> {
+  const got = await step;
   return stopped ? new Promise(() => {}) : got;
 }
 
@@ -414,7 +414,7 @@ if (code !== 0) {
   detail = `cargo exited with ${code}`;
   bad = true;
 } else {
-  await list();
+  await unlessStopped(list());
   code = await unlessStopped(run());
   for (const t of targets.values()) {
     if (t.state === "running") {
