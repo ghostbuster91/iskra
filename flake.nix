@@ -473,19 +473,21 @@
             in
             pkgs.runCommand "iskra-tui-check" { } ''
               set -eu
+              # `set -e` does not count a command that starts with `!`.
+              fails() { if "$@"; then echo "did not fail: $*" >&2; exit 1; fi; }
               ${tui}/bin/iskra-tui check ${./contrib/tui/examples/approve.json}
               ${tui}/bin/iskra-tui preview ${./contrib/tui/examples/approve.json} --size 60x12 > screen
               grep -q 'No checks have run yet.' screen
               grep -q '\[ Merge \]' screen
               ${tui}/bin/iskra-tui prompt > prompt
               grep -q 'Show only real data' prompt
-              ! grep -qi 'realistic sample data' prompt
+              fails grep -qi 'realistic sample data' prompt
               echo '{"root":"x","elements":{"x":{"type":"Nope","props":{},"children":[]}}}' > bad.json
-              ! ${tui}/bin/iskra-tui check bad.json 2>/dev/null
-              ! grep -q 'secret' prompt
+              fails ${tui}/bin/iskra-tui check bad.json
+              fails grep -q 'secret' prompt
               grep -q 'iskra input --password' prompt
               echo '{"root":"x","elements":{"x":{"type":"Input","props":{"agent":"secret"},"children":[]}}}' > secret.json
-              ! ${tui}/bin/iskra-tui check secret.json 2>refused
+              fails ${tui}/bin/iskra-tui check secret.json 2>refused
               grep -q 'elements.x: .*iskra input --password' refused
               echo '{"op":"replace","path":"/state/branch","value":"feat/parser"}' > feed.jsonl
               printf '\r' | ${tui.nodejs}/bin/node ${tui}/share/iskra/tui-plugin/app.ts show \
