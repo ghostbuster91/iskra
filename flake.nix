@@ -516,6 +516,44 @@
               sleep 1
               grep -q '"closing":true' passed-on
 
+              # With one that makes the other calls, and presses the button at the end.
+              cat > calls <<'EOF'
+              #!${pkgs.runtimeShell}
+              ask() { # ask <id> <method> <params>
+                echo "{\"type\":\"call\",\"id\":$1,\"method\":\"$2\",\"params\":$3}"
+                while read -r line; do
+                  echo "$line" >> replies
+                  case "$line" in "{\"id\":$1,"*) return ;; esac
+                done
+                exit 1
+              }
+              id=1
+              ask $id snapshot '{}'
+              while tail -n 1 replies | grep -q '"not_ready"'; do
+                sleep 0.05
+                id=$((id + 1))
+                ask $id snapshot '{}'
+              done
+              ask 1001 patch '{"op":"replace","path":"/state/branch","value":"patched"}'
+              until ask $((id += 1)) snapshot '{}' && tail -n 1 replies | grep -q 'Merge patched'; do
+                sleep 0.05
+              done
+              ask 1002 nosuch '{}'
+              ask 1003 patch '{}'
+              ask 1004 act '{"ref":"merge","action":"activate"}'
+              EOF
+              chmod +x calls
+              ISKRA_PANE=1 ISKRA_BIN=./calls timeout 60 ${tui.nodejs}/bin/node \
+                ${tui}/share/iskra/tui-plugin/app.ts show ${./contrib/tui/examples/approve.json} \
+                pressed.json <&9 > /dev/null
+              grep -q '"result":"merge"' pressed.json
+              grep -q '"branch":"patched"' pressed.json
+              grep '^{"id":1,' replies | grep -q 'not_ready\|"ref":"merge"'
+              grep -q '^{"id":1001,"result":{"applied":1,' replies
+              grep -q '^{"id":1002,"code":"unknown_method"' replies
+              grep -q '^{"id":1003,"code":"invalid_params"' replies
+              grep '"type":"set_state"' replies | grep -q '"branch":"patched"'
+
               # With one that ends before the person answers.
               cat > gone <<'EOF'
               #!${pkgs.runtimeShell}
