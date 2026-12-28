@@ -1239,6 +1239,7 @@ impl ServerState {
         loop {
             let mut msgs = std::mem::take(&mut self.client_msgs_scratch);
             msgs.clear();
+            let mut undecodable = None;
             let status = {
                 let Some(client) = self.clients.get_mut(&client_id) else {
                     self.client_msgs_scratch = msgs;
@@ -1255,9 +1256,11 @@ impl ServerState {
                     match client.reader.next_message_sized::<ClientMsg>() {
                         Ok(Some((msg, len))) => msgs.push((msg, len)),
                         Ok(None) => break,
+                        // What came before it is answered first: a `Hello` of another version
+                        // is followed by frames of that version.
                         Err(e) => {
-                            self.client_msgs_scratch = msgs;
-                            return Err(format!("undecodable frame: {e}"));
+                            undecodable = Some(format!("undecodable frame: {e}"));
+                            break;
                         }
                     }
                 }
@@ -1289,7 +1292,7 @@ impl ServerState {
                 }
             }
             self.client_msgs_scratch = msgs;
-            if let Some(reason) = disconnect_reason {
+            if let Some(reason) = disconnect_reason.or(undecodable) {
                 return Err(reason);
             }
             match status {
@@ -13563,21 +13566,25 @@ mod tests {
         .unwrap();
         read_frame_blocking::<_, ServerMsg>(&mut ctl).unwrap();
 
-        // A client of another version reads the frozen `Error`, not a misdecoded frame.
-        let mut old = UnixStream::connect(srv.socket()).unwrap();
-        old.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
-        write_frame_blocking(
-            &mut old,
-            &ClientMsg::Hello {
-                protocol_version: PROTOCOL_VERSION - 1,
-            },
-        )
-        .unwrap();
-        match read_frame_blocking::<_, ServerMsg>(&mut old).unwrap() {
-            Some(ServerMsg::Error { message }) => {
-                assert!(message.contains("protocol mismatch"), "{message}");
+        // A client of another version reads the frozen `Error`, not a misdecoded frame, also when
+        // it sent a frame only its own version knows along with its `Hello`.
+        let mut hello = Vec::new();
+        let version = ClientMsg::Hello {
+            protocol_version: PROTOCOL_VERSION - 1,
+        };
+        write_frame_blocking(&mut hello, &version).unwrap();
+        let mut unknown = hello.clone();
+        unknown[4..].fill(0xff);
+        for sent in [hello.clone(), [hello, unknown].concat()] {
+            let mut old = UnixStream::connect(srv.socket()).unwrap();
+            old.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            std::io::Write::write_all(&mut old, &sent).unwrap();
+            match read_frame_blocking::<_, ServerMsg>(&mut old).unwrap() {
+                Some(ServerMsg::Error { message }) => {
+                    assert!(message.contains("protocol mismatch"), "{message}");
+                }
+                other => panic!("expected mismatch Error, got {other:?}"),
             }
-            other => panic!("expected mismatch Error, got {other:?}"),
         }
 
         // `iskra daemons` / the GUI see the session without a handshake.
