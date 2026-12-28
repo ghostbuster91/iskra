@@ -3741,6 +3741,24 @@ impl ServerState {
             } => {
                 self.handle_ask_human(client_id, pane, app, title, question, options, allow_custom);
             }
+            // The pane that was asked ended before this came, and did not reply.
+            ClientMsg::WaitMailReply { id }
+                if self.inbox.existing_reply(id).is_none()
+                    && self
+                        .inbox
+                        .get_mail(id)
+                        .and_then(|asked| asked.to_pane)
+                        .is_some_and(|pane| !self.panes.contains_key(&pane)) =>
+            {
+                self.send_to_client(
+                    client_id,
+                    &ServerMsg::MailReply {
+                        id,
+                        reply: None,
+                        gone: true,
+                    },
+                );
+            }
             ClientMsg::WaitMailReply { id } => match self.inbox.add_mail_waiter(client_id, id) {
                 Ok(Some(reply)) => {
                     self.send_to_client(
@@ -17375,13 +17393,19 @@ mod tests {
             }) => assert!(message.contains("exited"), "{message}"),
             other => panic!("expected an error reply, got {other:?}"),
         }
+        let gone = ServerMsg::MailReply {
+            id: sent,
+            reply: None,
+            gone: true,
+        };
         assert_eq!(
             read_frame_blocking::<_, ServerMsg>(&mut waiter).unwrap(),
-            Some(ServerMsg::MailReply {
-                id: sent,
-                reply: None,
-                gone: true,
-            })
+            Some(gone.clone())
+        );
+        // Nor does one that starts to wait only now wait for ever.
+        assert_eq!(
+            rpc(&mut waiter, &ClientMsg::WaitMailReply { id: sent }),
+            gone
         );
     }
 }
