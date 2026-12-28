@@ -30,8 +30,11 @@ local RETRY_MS = 250
 local function iskra_exec(args)
   local cmd = { M.iskra }
   vim.list_extend(cmd, args)
-  local out = vim.fn.system(cmd)
-  return vim.v.shell_error == 0, vim.trim(out)
+  local out = vim.trim(vim.fn.system(cmd))
+  if vim.v.shell_error == -1 then
+    out = "cannot run " .. M.iskra
+  end
+  return vim.v.shell_error == 0, out
 end
 
 -- How sure it is that an agent runs in `pane`: 2 for the configured one, 1 for one that reports its
@@ -128,7 +131,15 @@ function M.send_context(line1, line2)
   end
   local deadline = vim.uv.now() + (started and START_TIMEOUT_MS or 0)
   local function send()
-    local ok, out = iskra_exec({ "send", "--bracketed", tostring(pane), "--", payload })
+    -- In a file: an argument has at most 128 KiB.
+    local path = vim.fn.tempname()
+    local written = pcall(vim.fn.writefile, vim.split(payload, "\n", { plain = true }), path, "b")
+    if not written then
+      vim.notify("iskra: cannot write " .. path, vim.log.levels.WARN)
+      return
+    end
+    local ok, out = iskra_exec({ "send", "--bracketed", tostring(pane), "-f", path })
+    vim.fn.delete(path)
     if ok then
       vim.notify(string.format("Sent %s:%d-%d to iskra pane %d", shown, line1, line2, pane))
     elseif out:find("bracketed paste", 1, true) and vim.uv.now() < deadline then

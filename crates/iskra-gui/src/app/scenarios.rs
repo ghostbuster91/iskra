@@ -12591,6 +12591,12 @@ fn neovim_sends_a_selection_to_the_agent_that_runs_now() {
     h.wait_screen("the file in Neovim", |screen| screen.contains("three"));
     h.type_in_program(":2IskraSendSelection\n");
     h.wait_pane(shell, "the selection", |screen| screen.contains("two"));
+    // More than fits in one argument of a command.
+    h.type_in_program(":call append(3, map(range(1, 3000), 'repeat(\"x\", 60) .. v:val'))\n");
+    h.type_in_program(":1,$IskraSendSelection\n");
+    h.wait_pane(shell, "all of a large selection", |screen| {
+        screen.contains("xxx3000\n```")
+    });
 
     // That agent ends, and its shell is no agent.
     h.cli_send(&ClientMsg::FocusPane { pane: shell });
