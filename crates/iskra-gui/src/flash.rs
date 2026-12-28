@@ -307,7 +307,8 @@ impl FlashSession {
     }
 
     pub fn handle_enter(&self) -> FlashOutcome {
-        if let Some(first) = self.targets.first() {
+        let lit = |t: &&FlashTarget| self.label_prefix.is_none_or(|p| t.label.starts_with(p));
+        if let Some(first) = self.targets.iter().find(lit) {
             FlashOutcome::Picked {
                 target: first.clone(),
                 mode: self.mode,
@@ -1542,6 +1543,32 @@ mod tests {
             texts.contains(&"/nix/store/lb6c57bqv29hqbq7frl38n8hs5y4z7x1-libghostty-vt/include"),
             "got {texts:?}"
         );
+    }
+
+    #[test]
+    fn enter_after_the_first_letter_of_a_label_takes_one_that_has_it() {
+        let lines: Vec<String> = (0..35)
+            .map(|i| format!("commit {:07x}a", 0x100000 + i))
+            .collect();
+        let refs: Vec<&str> = lines.iter().map(String::as_str).collect();
+        let frame = frame_from_lines(&refs, 40);
+        let views = one_pane(&frame);
+        let mut sess = FlashSession::new_hints(&views, FlashScope::Pane, HintAction::Yank);
+        let typed = sess
+            .targets
+            .iter()
+            .filter(|t| t.label.len() == 2)
+            .filter_map(|t| t.label.chars().next())
+            .find(|c| !sess.targets[0].label.starts_with(*c))
+            .expect("another first letter");
+        assert!(matches!(
+            sess.handle_char(typed, &views),
+            FlashOutcome::Continue
+        ));
+        let FlashOutcome::Picked { target, .. } = sess.handle_enter() else {
+            panic!("nothing picked");
+        };
+        assert!(target.label.starts_with(typed), "{}", target.label);
     }
 
     #[test]
