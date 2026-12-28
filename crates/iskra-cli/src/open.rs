@@ -1367,6 +1367,40 @@ use = "editor"
     }
 
     #[test]
+    fn a_popup_starts_in_the_directory_of_the_pane_it_was_opened_from() {
+        let w = World::new("popup-dir");
+        let mut opener = w.opener(
+            r#"
+[[open.rules]]
+ext = "png"
+run = ["sh", "-c", "echo \"DIR $PWD\"; exec cat"]
+in = "popup"
+"#,
+        );
+        // The focus is on a pane somewhere else.
+        let split = ClientMsg::SplitPane {
+            session: Some("w".into()),
+            pane: Some(w.shell),
+            axis: SplitAxis::Horizontal,
+            ratio: 0.5,
+            cwd: Some("/".into()),
+            command: None,
+            focus: true,
+        };
+        let split = crate::rpc(w.server.socket(), split);
+        assert!(
+            matches!(split, Ok(ServerMsg::PaneCreated { .. })),
+            "{split:?}"
+        );
+        let done = opener.open_target(&w.args("shot.png", w.shell)).unwrap();
+        let screen = w.server.wait_capture_contains(done.pane.unwrap(), "DIR /");
+        assert!(
+            screen.contains(&format!("DIR {}", w.dir.display())),
+            "{screen}"
+        );
+    }
+
+    #[test]
     fn several_targets_never_close_a_popup_opened_for_an_earlier_one() {
         let w = World::new("several");
         let mut opener = w.opener(RULES);

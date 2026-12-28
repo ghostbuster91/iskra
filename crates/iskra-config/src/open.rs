@@ -405,7 +405,8 @@ pub struct Placement {
     pub height: Option<u8>,
     /// Focus the pane opened or reused; on unless said otherwise.
     pub focus: Option<bool>,
-    /// The new pane's directory, with placeholders (`"{dir}"`); the source pane's when `None`.
+    /// The new pane's directory, with placeholders (`"{dir}"`). When `None` it is the source
+    /// pane's, but a tab starts where `[terminal] new_tab_cwd` says.
     pub cwd: Option<String>,
     /// A new tab's name, with placeholders.
     pub tab_name: Option<String>,
@@ -938,6 +939,8 @@ pub struct SpawnSite {
     pub split_pane: Option<PaneId>,
     /// Given to the new pane as `ISKRA_SOURCE_PANE`.
     pub source_pane: Option<PaneId>,
+    /// The source pane's directory. The server knows it for a split, but not for a popup.
+    pub source_cwd: Option<String>,
 }
 
 impl SpawnSite {
@@ -946,6 +949,7 @@ impl SpawnSite {
         let Some(source) = source else {
             return Self::default();
         };
+        let source_cwd = pane_cwd(sessions, source);
         for s in sessions {
             if s.tabs
                 .iter()
@@ -955,6 +959,7 @@ impl SpawnSite {
                     session: Some(s.name.clone()),
                     split_pane: Some(source),
                     source_pane: Some(source),
+                    source_cwd,
                 };
             }
             if s.floating.as_ref().is_some_and(|p| p.id == source) {
@@ -962,6 +967,7 @@ impl SpawnSite {
                     session: Some(s.name.clone()),
                     split_pane: None,
                     source_pane: Some(source),
+                    source_cwd,
                 };
             }
         }
@@ -993,7 +999,7 @@ pub fn spawn_request(
             session: site.session.clone(),
             width_pct: placement.width(),
             height_pct: placement.height(),
-            cwd,
+            cwd: cwd.or_else(|| site.source_cwd.clone()),
             command,
             env,
         },
