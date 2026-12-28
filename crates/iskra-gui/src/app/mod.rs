@@ -69,8 +69,8 @@ use crate::platform::{CursorIcon, PasteTarget, PlatformEffect, Scale, WindowInfo
 use crate::projects::{ProjectEntry, ProjectWorkerEvent};
 use crate::renderer::{
     CURSOR_ALPHA_FOCUSED, CURSOR_ALPHA_UNFOCUSED, GpuRenderer, HoveredLink, SceneChrome,
-    SceneHitboxes, TabHitbox, ThemeRemap, TitlebarScene, YankHighlight, cursor_rect, cursor_text,
-    tab_bar_height,
+    SceneHitboxes, TabHitbox, ThemeRemap, TitlebarScene, YankHighlight, cursor_cells, cursor_rect,
+    cursor_text, tab_bar_height,
 };
 use crate::selection::SelectionMode;
 use crate::servers::{ServerId, Servers};
@@ -1683,10 +1683,13 @@ impl AppCore {
                         custom_shader::CURSOR_STYLE_BLOCK_HOLLOW
                     }
                 };
-                let [dx, dy, w, h] = cursor_rect(c.style, (m.width, m.height));
+                let row = usize::from(c.y) * usize::from(frame.cols);
+                let vis_cols = usize::from(frame.cols.min(p.cols));
+                let on = cursor_cells(&frame.cells[row..row + vis_cols], usize::from(c.x));
+                let [dx, dy, w, h] = cursor_rect(c.style, (m.width, m.height), on.len());
                 ShaderCursor {
                     rect: [
-                        grid_x - corner.0 + f32::from(c.x) * m.width + dx,
+                        grid_x - corner.0 + on.start as f32 * m.width + dx,
                         grid_y - corner.1 + f32::from(c.y) * m.height + dy,
                         w,
                         h,

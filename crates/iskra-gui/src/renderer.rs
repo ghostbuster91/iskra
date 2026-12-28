@@ -18,7 +18,9 @@ use iskra_proto::{
     WireImageLayer, WireMailDelivery, WirePickOption, WirePlacement, WireProgressState,
     WireScrollbar,
 };
-use iskra_vt::{CellWidth, CursorStyle, Frame, ROW_DECOR_BG, ROW_DECOR_LINE, Rgb, UnderlineStyle};
+use iskra_vt::{
+    Cell, CellWidth, CursorStyle, Frame, ROW_DECOR_BG, ROW_DECOR_LINE, Rgb, UnderlineStyle,
+};
 use raw_window_handle::{
     RawDisplayHandle, RawWindowHandle, WaylandDisplayHandle, WaylandWindowHandle,
 };
@@ -59,15 +61,29 @@ const KIND_IMAGE: u32 = 5;
 pub const CURSOR_ALPHA_FOCUSED: u8 = 255;
 pub const CURSOR_ALPHA_UNFOCUSED: u8 = 102;
 
-/// Where a cursor of `style` sits in its cell: left, top, width and height from the cell's
-/// top-left corner. A hollow block is an outline of the same extent.
-pub fn cursor_rect(style: CursorStyle, cell: (f32, f32)) -> [f32; 4] {
+/// Where a cursor of `style` sits on its `cells` cells of size `cell` ([`cursor_cells`]): left,
+/// top, width and height from the first one's top-left corner. A hollow block is an outline of the
+/// same extent.
+pub fn cursor_rect(style: CursorStyle, cell: (f32, f32), cells: usize) -> [f32; 4] {
     let line = light_stroke(cell.0);
+    let width = cells as f32 * cell.0;
     match style {
         CursorStyle::Bar => [0.0, 0.0, 2.0 * line, cell.1],
-        CursorStyle::Underline => [0.0, cell.1 - 2.5 * line, cell.0, 2.5 * line],
-        CursorStyle::Block | CursorStyle::BlockHollow => [0.0, 0.0, cell.0, cell.1],
+        CursorStyle::Underline => [0.0, cell.1 - 2.5 * line, width, 2.5 * line],
+        CursorStyle::Block | CursorStyle::BlockHollow => [0.0, 0.0, width, cell.1],
     }
+}
+
+/// The cells a cursor at `col` of `row` is on: both of a wide character.
+pub fn cursor_cells(row: &[Cell], col: usize) -> Range<usize> {
+    let width = |col: usize| row.get(col).map(Cell::width);
+    let first = if width(col) == Some(CellWidth::SpacerTail) {
+        col.saturating_sub(1)
+    } else {
+        col
+    };
+    let cells = 1 + usize::from(width(first) == Some(CellWidth::Wide));
+    first..(first + cells).min(row.len())
 }
 
 /// Vertex stage of the custom shader pass: one triangle covering the target.
@@ -1878,8 +1894,11 @@ impl GpuRenderer {
             && (cur.x as usize) < vis_cols
             && (cur.y as usize) < vis_rows
         {
-            let cx = origin_x + cur.x as f32 * m.width;
+            let row = cur.y as usize * cols;
+            let on = cursor_cells(&frame.cells[row..row + vis_cols], cur.x as usize);
+            let cx = origin_x + on.start as f32 * m.width;
             let cy = origin_y + cur.y as f32 * m.height;
+            let width = on.len() as f32 * m.width;
             let cur_rgb = theme_remap.map_or(cur.color, |rm| rm.map_rgb(cur.color));
             let color = pack_rgb(
                 cur_rgb,
@@ -1891,26 +1910,26 @@ impl GpuRenderer {
             );
             match cur.style {
                 CursorStyle::Bar | CursorStyle::Underline => {
-                    let [dx, dy, w, h] = cursor_rect(cur.style, cell);
+                    let [dx, dy, w, h] = cursor_rect(cur.style, cell, on.len());
                     instances.push(Instance::solid_rgba8(cx + dx, cy + dy, w, h, color));
                 }
                 // Drawn over the text, with its own.
                 CursorStyle::Block if pane_focused => {
-                    block_cursor = Some((cur.y as usize, cur.x as usize, cur_rgb));
+                    block_cursor = Some((cur.y as usize, on, cur_rgb));
                 }
                 CursorStyle::Block | CursorStyle::BlockHollow => {
                     let t = 1.5 * line;
-                    instances.push(Instance::solid_rgba8(cx, cy, m.width, t, color));
+                    instances.push(Instance::solid_rgba8(cx, cy, width, t, color));
                     instances.push(Instance::solid_rgba8(
                         cx,
                         cy + m.height - t,
-                        m.width,
+                        width,
                         t,
                         color,
                     ));
                     instances.push(Instance::solid_rgba8(cx, cy, t, m.height, color));
                     instances.push(Instance::solid_rgba8(
-                        cx + m.width - t,
+                        cx + width - t,
                         cy,
                         t,
                         m.height,
@@ -1946,16 +1965,9 @@ impl GpuRenderer {
             }
         }
 
-        if let Some((row, col, cur_rgb)) = block_cursor {
-            let row_cells = &frame.cells[row * cols..row * cols + vis_cols];
-            let first = if row_cells[col].width() == CellWidth::SpacerTail {
-                col.saturating_sub(1)
-            } else {
-                col
-            };
-            let wide = row_cells[first].width() == CellWidth::Wide;
-            let under = &row_cells[first..(first + 1 + usize::from(wide)).min(vis_cols)];
-            let cx = origin_x + first as f32 * m.width;
+        if let Some((row, on, cur_rgb)) = block_cursor {
+            let cx = origin_x + on.start as f32 * m.width;
+            let under = &frame.cells[row * cols..row * cols + vis_cols][on];
             let cy = origin_y + row as f32 * m.height;
             let end = cx + under.len() as f32 * m.width;
             instances.push(Instance::solid_rgba8(
@@ -1997,16 +2009,18 @@ impl GpuRenderer {
             && (cr as usize) < vis_rows
             && (cc as usize) < vis_cols
         {
-            let cx = origin_x + cc as f32 * m.width;
+            let row = cr as usize * cols;
+            let on = cursor_cells(&frame.cells[row..row + vis_cols], cc as usize);
+            let cx = origin_x + on.start as f32 * m.width;
             let cy = origin_y + cr as f32 * m.height;
             instances.push(Instance::solid(
                 cx,
                 cy,
-                m.width,
+                on.len() as f32 * m.width,
                 m.height,
                 colors.copy_cursor_bg,
             ));
-            if let Some(cell) = frame.cell(cr, cc)
+            if let Some(cell) = frame.cell(cr, on.start as u16)
                 && !cell.text.is_empty()
                 && cell.text != " "
             {
@@ -5724,8 +5738,34 @@ mod tests {
     }
 
     #[test]
+    fn a_cursor_covers_both_cells_of_a_wide_character() {
+        let row = ["a", "あ", "", "b"];
+        let mut row = row.map(|text| {
+            let mut cell = Cell::blank(Rgb::default(), Rgb::default(), false);
+            cell.text = iskra_vt::CellText::from_str_slice(text);
+            cell
+        });
+        row[1].set_width(CellWidth::Wide);
+        row[2].set_width(CellWidth::SpacerTail);
+        assert_eq!(cursor_cells(&row, 0), 0..1);
+        assert_eq!(cursor_cells(&row, 1), 1..3);
+        assert_eq!(cursor_cells(&row, 2), 1..3, "from its second cell too");
+        assert_eq!(cursor_cells(&row, 3), 3..4);
+        assert_eq!(cursor_cells(&row[..2], 1), 1..2, "cut off by the pane");
+
+        for (style, width) in [
+            (CursorStyle::Underline, 18.0),
+            (CursorStyle::BlockHollow, 18.0),
+            (CursorStyle::Block, 18.0),
+            (CursorStyle::Bar, 2.0),
+        ] {
+            assert_eq!(cursor_rect(style, (9.0, 20.0), 2)[2], width, "{style:?}");
+        }
+    }
+
+    #[test]
     fn a_bar_cursor_is_as_wide_for_its_cell_at_any_scale() {
-        let width = |cell| cursor_rect(CursorStyle::Bar, cell)[2];
+        let width = |cell| cursor_rect(CursorStyle::Bar, cell, 1)[2];
         assert_eq!(width((9.0, 20.0)), 2.0);
         assert_eq!(width((18.0, 40.0)), 4.0);
     }

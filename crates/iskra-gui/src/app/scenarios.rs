@@ -3003,6 +3003,14 @@ fn a_custom_shader_follows_the_cursor_and_animates_until_it_settles() {
     assert!(settled.time - settled.time_cursor_change >= 0.2);
     assert!(!h.core().needs_redraw, "and then the window is idle again");
 
+    // On a wide character it is told of both cells.
+    h.key("ctrl+c");
+    h.type_text("printf '\\343\\201\\202\\033[2D'; exec cat\n");
+    h.wait_until("the cursor uniform two cells wide", |core, _| {
+        let g = core.custom_shader.as_ref()?.globals();
+        ((g.current_cursor[2] - 2.0 * cell).abs() < 0.01).then_some(())
+    });
+
     // A shader that does not compile says so and is turned off.
     std::fs::write(
         &shader_file,
