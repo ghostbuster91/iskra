@@ -3350,16 +3350,17 @@ impl ServerState {
                     );
                     return true;
                 };
-                let mut moved_from = None;
+                let mut moved = Vec::new();
                 if let Some(s) = self.sessions.get_mut(&sid) {
                     let active_id = s.active_tab().id;
                     let old_slot = s.tabs.iter().find(|t| t.id == tab).map(|t| t.slot);
                     if let Some(old_slot) = old_slot {
                         if old_slot != new_slot {
-                            moved_from = Some(old_slot);
-                        }
-                        if let Some(other) = s.tabs.iter_mut().find(|t| t.slot == new_slot) {
-                            other.slot = old_slot;
+                            moved.push((tab, old_slot, new_slot));
+                            if let Some(other) = s.tabs.iter_mut().find(|t| t.slot == new_slot) {
+                                other.slot = old_slot;
+                                moved.push((other.id, new_slot, old_slot));
+                            }
                         }
                         if let Some(t) = s.tabs.iter_mut().find(|t| t.id == tab) {
                             t.slot = new_slot;
@@ -3370,7 +3371,7 @@ impl ServerState {
                         }
                     }
                 }
-                if let Some(old_slot) = moved_from {
+                for (tab, old_slot, new_slot) in moved {
                     self.emit_session_event(sid, || WireEventKind::TabMoved {
                         tab,
                         old_slot,
@@ -10892,6 +10893,18 @@ mod tests {
         );
         assert_eq!(moved(), (fifth.0, 5, 2));
         assert_eq!(moved(), (tenth.0, 10, 3));
+
+        // A tab that takes the slot of another swaps with it, and both are told of.
+        for (tab, from, to, other) in [(tenth.0, 3, 1, first.0), (first.0, 3, 1, tenth.0)] {
+            let swap = ClientMsg::MoveTab {
+                session: session(),
+                tab,
+                new_slot: to,
+            };
+            assert_eq!(rpc(&mut ctl, &swap), ServerMsg::Ok);
+            assert_eq!(moved(), (tab, from, to));
+            assert_eq!(moved(), (other, to, from));
+        }
 
         // Turned off, a closed tab leaves its gap.
         renumber(&mut ctl, false);
