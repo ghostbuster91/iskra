@@ -107,13 +107,10 @@ fn catalog_in(dirs: &[(ThemeSource, PathBuf)]) -> Vec<ThemeEntry> {
     let mut seen: BTreeSet<String> = BTreeSet::new();
     let mut out: Vec<ThemeEntry> = BUILTIN_THEME_NAMES
         .iter()
-        .map(|&name| {
-            seen.insert(name.to_string());
-            ThemeEntry {
-                name: name.to_string(),
-                source: ThemeSource::Builtin,
-                path: None,
-            }
+        .map(|&name| ThemeEntry {
+            name: name.to_string(),
+            source: ThemeSource::Builtin,
+            path: None,
         })
         .collect();
     for (source, dir) in dirs {
@@ -128,7 +125,8 @@ fn catalog_in(dirs: &[(ThemeSource, PathBuf)]) -> Vec<ThemeEntry> {
             .collect();
         found.sort();
         for (name, path) in found {
-            if seen.insert(name.clone()) {
+            // The same question as `resolve_in` asks, which would never get to this file.
+            if ThemePalette::by_name(&name).is_none() && seen.insert(name.clone()) {
                 out.push(ThemeEntry {
                     name,
                     source: *source,
@@ -590,7 +588,9 @@ selection-foreground = #ffffff
         std::fs::write(ghostty.join("Warm.itermcolors"), DRACULA_ITERM).unwrap();
         std::fs::write(ghostty.join(".hidden"), DRACULA_GHOSTTY).unwrap();
         // Shadows a built-in: the built-in wins.
-        std::fs::write(ghostty.join("nord"), "background = #000000\n").unwrap();
+        for name in ["nord", "Nord", "TokyoNight"] {
+            std::fs::write(ghostty.join(name), "background = #000000\n").unwrap();
+        }
         let dirs = vec![
             (ThemeSource::User, user.clone()),
             (ThemeSource::Ghostty, ghostty.clone()),
