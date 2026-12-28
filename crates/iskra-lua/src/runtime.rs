@@ -1658,16 +1658,14 @@ fn build_pane_set_state(args: MultiValue) -> Result<Pending, String> {
 fn build_pane_clear_state(args: MultiValue) -> Result<Pending, String> {
     let mut args = args.into_iter();
     let pane = self_pane(&mut args)?;
-    let (keys, _) = parse_state_keys_arg(args.next())?;
-    let (entries, replace) = if keys.is_empty() {
-        (Vec::new(), true)
-    } else {
-        (keys.into_iter().map(|k| (k, None)).collect(), false)
-    };
+    let keys = args.next();
+    // All of it, unless there is a list, also one that came out empty.
+    let replace = matches!(keys, None | Some(Value::Nil));
+    let (keys, _) = parse_state_keys_arg(keys)?;
     Ok(server(
         WireRequest::SetPaneState {
             pane,
-            entries,
+            entries: keys.into_iter().map(|k| (k, None)).collect(),
             replace,
         },
         Answer::Nothing,

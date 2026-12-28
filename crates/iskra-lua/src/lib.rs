@@ -1665,6 +1665,32 @@ return {}
     }
 
     #[test]
+    fn clearing_an_empty_list_of_state_keys_clears_none() {
+        let dir = Dir::new("pane-clear-state");
+        let lua = r#"
+local iskra = require("iskra")
+iskra.action("clear", function(ctx)
+  local p = iskra.pane(7)
+  p:clear_state({})
+  p:clear_state()
+end)
+return {}
+"#;
+        let mut run = Run::start(&dir, lua, "clear");
+        for replace in [false, true] {
+            assert_eq!(
+                run.request(),
+                WireRequest::SetPaneState {
+                    pane: PaneId(7),
+                    entries: Vec::new(),
+                    replace,
+                }
+            );
+            run.reply(WireReply::Ok);
+        }
+    }
+
+    #[test]
     fn pane_caps_state_and_rpc_round_trip_through_lua_actions() {
         let dir = Dir::new("pane-caps");
         let lua = r#"

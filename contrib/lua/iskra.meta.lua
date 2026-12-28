@@ -356,7 +356,7 @@ function Pane:state(keys) end
 ---@param opts? { replace?: boolean }
 function Pane:set_state(entries, opts) end
 
----Clear all structured state on the pane, or remove the named key(s).
+---Clear all structured state on the pane, or remove the named key(s): none for an empty list.
 ---@param keys? string|string[]
 function Pane:clear_state(keys) end
 

@@ -783,11 +783,9 @@ fn parse_serve_stdin_line(
                 }
                 None => Vec::new(),
             };
-            let (entries, replace) = if keys.is_empty() {
-                (Vec::new(), true)
-            } else {
-                (keys.into_iter().map(|k| (k, None)).collect(), false)
-            };
+            // All of it, unless there is a list, also one that came out empty.
+            let replace = !obj.contains_key("keys");
+            let entries = keys.into_iter().map(|k| (k, None)).collect();
             let id = RequestId(*next_req_id);
             *next_req_id = next_req_id.wrapping_add(1).max(1);
             Ok(ClientMsg::Request {
@@ -1596,6 +1594,18 @@ mod tests {
                     pane: PaneId(5),
                     entries: Vec::new(),
                     replace: true,
+                },
+            }
+        );
+        let none = r#"{"type":"clear_state","keys":[]}"#;
+        assert_eq!(
+            parse_serve_stdin_line(PaneId(5), &mut req_id, none).unwrap(),
+            ClientMsg::Request {
+                id: RequestId(4),
+                request: WireRequest::SetPaneState {
+                    pane: PaneId(5),
+                    entries: Vec::new(),
+                    replace: false,
                 },
             }
         );
