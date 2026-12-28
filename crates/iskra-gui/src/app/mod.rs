@@ -1996,10 +1996,8 @@ impl AppCore {
             },
             DecorationHit::Button(_) | DecorationHit::Titlebar => CursorIcon::Default,
             DecorationHit::Content => {
-                if self.modal.is_none()
-                    && !self.show_overlay
+                if !self.panes_covered()
                     && self.pane_pick.is_none()
-                    && !self.sidebar.switcher_open()
                     && self.pane_hit_at_physical(x, scene_y).is_some()
                 {
                     if self.hovered_link.is_some() {
@@ -2013,6 +2011,14 @@ impl AppCore {
             }
         };
         self.set_cursor(icon);
+    }
+
+    /// Whether something is drawn over the panes that has the pointer to itself.
+    fn panes_covered(&self) -> bool {
+        self.show_overlay
+            || self.modal.is_some()
+            || self.inbox.is_some()
+            || self.sidebar.switcher_open()
     }
 
     pub fn update_pointer_cursor(&mut self) {
@@ -2034,10 +2040,8 @@ impl AppCore {
     pub fn refresh_hovered_link(&mut self) {
         let (link_held, path_held) = (self.link_modifier_held(), self.path_modifier_held());
         if !(link_held || path_held)
-            || self.show_overlay
-            || self.modal.is_some()
+            || self.panes_covered()
             || self.pane_pick.is_some()
-            || self.sidebar.switcher_open()
             || self.mouse_drag.is_some()
             || self.mouse_captured_pane.is_some()
         {
@@ -8151,7 +8155,7 @@ impl AppCore {
         if self.modal.is_some() {
             return self.on_paste(PasteTarget::Modal, pasted);
         }
-        if !self.has_live_session() {
+        if self.panes_covered() || !self.has_live_session() {
             return;
         }
         let scale = self.scale.factor();
@@ -8500,11 +8504,7 @@ impl AppCore {
                 self.refresh_hovered_link();
             }
             PointerKind::Motion => {
-                if self.show_overlay
-                    || self.modal.is_some()
-                    || self.sidebar.switcher_open()
-                    || !self.has_live_session()
-                {
+                if self.panes_covered() || !self.has_live_session() {
                     return;
                 }
                 self.refresh_hovered_link();

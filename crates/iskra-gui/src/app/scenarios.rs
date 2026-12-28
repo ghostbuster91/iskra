@@ -23,7 +23,7 @@ use crate::keys::LocalAction;
 use crate::notify::Urgency;
 use crate::palette::{ModalKind, ModalOrigin};
 use crate::pasted::{Pasted, PastedImage};
-use crate::platform::{PlatformEffect, Scale, WindowInfo, WindowOp};
+use crate::platform::{CursorIcon, PlatformEffect, Scale, WindowInfo, WindowOp};
 use crate::servers::ServerId;
 use crate::sidebar::{SidebarRow, SidebarTarget};
 
@@ -11559,6 +11559,39 @@ fn a_button_held_when_the_pointer_leaves_is_let_go() {
     h.type_text("end\n");
     h.wait_screen("what was typed", |screen| screen.contains("end"));
     assert!(!h.screen().contains("^[[<32;"), "{}", h.screen());
+}
+
+#[test]
+fn a_pane_under_the_inbox_gets_no_pointer_and_no_drops() {
+    let mut h = Harness::start("a_pane_under_the_inbox_gets_no_pointer_and_no_drops");
+    let pane = h.core().focused_pane.expect("attached");
+    h.type_text("printf '\\033[?1003h\\033[?1006h'; echo ready; cat -v\n");
+    h.wait_line("ready");
+    let cursor = |h: &Harness| {
+        h.effects().iter().rev().find_map(|e| match e {
+            PlatformEffect::SetCursor(icon) => Some(*icon),
+            _ => None,
+        })
+    };
+    h.hover(3, 3, InputMods::default());
+    assert_eq!(cursor(&h), Some(CursorIcon::Text));
+    h.wait_screen("the motion in the program", |s| s.contains("^[[<35;4;4M"));
+
+    h.key("ctrl+b");
+    h.key("i");
+    h.wait_until("the Inbox", |core, _| core.inbox.as_ref().map(|_| ()));
+    h.hover(6, 6, InputMods::default());
+    assert_eq!(cursor(&h), Some(CursorIcon::Default));
+    h.drop_on(pane, Pasted::Text("dropped".to_string()));
+    h.key("escape");
+    assert!(h.core().inbox.is_none());
+    h.type_text("end\n");
+    h.wait_screen("what was typed", |screen| screen.contains("end"));
+    let screen = h.screen();
+    assert!(
+        !screen.contains("^[[<35;7;7M") && !screen.contains("dropped"),
+        "{screen}"
+    );
 }
 
 #[test]
