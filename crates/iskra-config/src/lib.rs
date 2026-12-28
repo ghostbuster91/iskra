@@ -2540,6 +2540,9 @@ fn parse_layouts_section(
             warnings.push(format!("`layouts.{name}` must be a table"));
             continue;
         };
+        for key in ltbl.keys().filter(|key| *key != "panes") {
+            warnings.push(format!("unknown key `layouts.{name}.{key}`"));
+        }
         let Some(panes_val) = ltbl.get("panes") else {
             warnings.push(format!("`layouts.{name}` is missing a `panes` array"));
             continue;
@@ -3121,6 +3124,15 @@ leader = "ctrl+a"
             let err = parse_action(bad).unwrap_err();
             assert!(err.contains("1 to 100000"), "{bad}: {err}");
         }
+    }
+
+    #[test]
+    fn a_misspelled_key_of_a_layout_is_reported() {
+        let (cfg, warnings) =
+            Config::parse_toml("[layouts.dev]\npanes = [{ command = \"nvim\" }]\nfocsu = 1\n")
+                .unwrap();
+        assert_eq!(warnings, ["unknown key `layouts.dev.focsu`"]);
+        assert_eq!(cfg.layouts["dev"].panes.len(), 1);
     }
 
     #[test]
