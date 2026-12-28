@@ -10581,7 +10581,15 @@ fn a_command_does_nothing_when_it_does_not_know_an_argument() {
     assert_eq!(run(&["new-session", "work", "--", "cat"]).0, Some(0));
     assert_eq!(run(&["split", "--", "cat"]).0, Some(0));
     assert_eq!(run(&["popup", "--", "cat"]).0, Some(0));
-    let (_, before) = run(&["layout", "--json"]);
+    // A pane has the name of the daemon's program until `cat` runs in it.
+    let deadline = Instant::now() + iskra_server::testing::WAIT_TIMEOUT;
+    let before = loop {
+        let (_, layout) = run(&["layout", "--json"]);
+        if layout.matches("\"process\":\"cat\"").count() == 3 {
+            break layout;
+        }
+        assert!(Instant::now() < deadline, "{layout}");
+    };
 
     let (code, out) = run(&["close-popup", "--help"]);
     assert_eq!(code, Some(0));
