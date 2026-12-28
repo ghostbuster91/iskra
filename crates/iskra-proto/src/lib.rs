@@ -2340,7 +2340,8 @@ pub enum WireRequest {
     DismissHumanQuestion { id: QuestionId, reason: String },
     /// Store a message in the server-side agent mailbox and (when `deliver_to_pty` is true and
     /// `to_pane` is `Some`) safely paste it into the target pane when not `waiting` (or queue
-    /// delivery until it leaves `waiting`). Answered with [`WireReply::MailSent`].
+    /// delivery until it leaves `waiting`). Without a `to_pane` it is for the user, a reply too.
+    /// Answered with [`WireReply::MailSent`].
     SendMail {
         from_pane: Option<PaneId>,
         from_app: Option<String>,

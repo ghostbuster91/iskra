@@ -11609,6 +11609,32 @@ fn a_daemon_that_does_not_answer_is_given_up_on() {
 }
 
 #[test]
+fn a_mail_reply_goes_to_the_sender_unless_it_names_someone_else() {
+    let server = TestServer::start();
+    let ok = |args: &[&str]| {
+        let (code, out) = run_cli(&server, None, args);
+        assert_eq!(code, Some(0), "{args:?}: {out}");
+        out
+    };
+    let mut panes = Vec::new();
+    for name in ["sender", "other"] {
+        ok(&["new-session", name, "--", "cat"]);
+        panes.push(panes_of(&server, name).0[0][0].0);
+    }
+    let (sender, other) = (panes[0].to_string(), panes[1].to_string());
+    ok(&["mail", "send", &other, "passed?", "--from", &sender]);
+    let to = |args: &[&str]| {
+        let reply = [&["mail", "reply", "1", "yes", "--json"], args].concat();
+        let sent: serde_json::Value = serde_json::from_str(&ok(&reply)).expect("JSON");
+        assert_eq!(sent["reply_to"], 1, "{sent}");
+        sent["to_pane"].as_u64()
+    };
+    assert_eq!(to(&[]), Some(panes[0]));
+    assert_eq!(to(&["--to", &other]), Some(panes[1]));
+    assert_eq!(to(&["--to", "human"]), None);
+}
+
+#[test]
 fn a_message_or_question_may_start_with_a_dash() {
     let server = TestServer::start();
     let run = |args: &[&str]| run_cli(&server, None, args);

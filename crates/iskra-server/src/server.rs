@@ -7808,13 +7808,6 @@ impl ServerState {
             ));
         }
 
-        // For a reply with no explicit `to_pane`, default to the original message's sender pane.
-        let to_pane = to_pane.or_else(|| {
-            reply_to
-                .and_then(|rid| self.inbox.get_mail(rid))
-                .and_then(|orig| orig.from_pane)
-        });
-
         let (to_sid, to_session_name, to_tab_name) = match to_pane {
             Some(pid) => match self.pane_inbox_meta(pid) {
                 Some((sid, sname, tname, _)) => (Some(sid), Some(sname), tname),
@@ -16552,7 +16545,7 @@ mod tests {
             read_frame_blocking::<_, ServerMsg>(&mut waiter).unwrap(),
             Some(ServerMsg::Sessions(_))
         ));
-        let reply = mail(&mut ctl, None, None, Some(question.id), "REPLY_BODY");
+        let reply = mail(&mut ctl, None, Some(asker), Some(question.id), "REPLY_BODY");
         assert_eq!(reply.delivery, WireMailDelivery::Delivered);
         match read_frame_blocking::<_, ServerMsg>(&mut waiter).unwrap() {
             Some(ServerMsg::MailReply { reply: Some(r), .. }) => assert_eq!(r.body, "REPLY_BODY"),
@@ -16560,7 +16553,13 @@ mod tests {
         }
         not_typed(&mut ctl, asker, "REPLY_BODY", "ASKER_OK");
         // With nobody waiting for it any more, the next one is.
-        let reply = mail(&mut ctl, None, None, Some(question.id), "SECOND_REPLY");
+        let reply = mail(
+            &mut ctl,
+            None,
+            Some(asker),
+            Some(question.id),
+            "SECOND_REPLY",
+        );
         assert_eq!(reply.delivery, WireMailDelivery::Delivered);
         srv.wait_capture_contains(asker, "SECOND_REPLY");
     }

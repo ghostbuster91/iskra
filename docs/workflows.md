@@ -369,7 +369,8 @@ iskra ask-human "Which migration?" --option a=v1 --option b=v2 --allow-custom --
 iskra mail send api-tests "Rebuild after schema change" --subject "Schema"
 iskra mail send human "Nightly suite finished with 2 warnings" --subject "CI"
 iskra mail ask worker "Did integration tests pass?" --timeout 600 --json
-iskra mail reply 4 "All 42 passed"
+iskra mail reply 4 "All 42 passed"                    # to whoever sent it, unless --to names another
+iskra mail reply 4 "Needs a decision" --to human
 iskra mail list --unread --json
 iskra mail read 4
 iskra mail dismiss 4

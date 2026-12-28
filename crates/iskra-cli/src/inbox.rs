@@ -16,7 +16,7 @@ use crate::{connect_handshake, env_pane, fail, fail_code, json, rpc_with_timeout
 pub(crate) const MAIL_USAGE: &str = "Usage:\n  \
   iskra mail send <target|human> <message> [--subject S] [--from PANE] [--app A] [--no-deliver] [--json]\n  \
   iskra mail ask <target> <question> [--subject S] [--from PANE] [--app A] [--no-deliver] [--timeout SEC] [--json]\n  \
-  iskra mail reply <id> <message> [--to TARGET] [--from PANE] [--app A] [--no-deliver] [--json]\n  \
+  iskra mail reply <id> <message> [--to TARGET|human] [--from PANE] [--app A] [--no-deliver] [--json]\n  \
   iskra mail list [--pane TARGET] [--unread] [--all] [--json]\n  \
   iskra mail read <id> [--no-mark-read] [--json]\n  \
   iskra mail dismiss <id>\n\
@@ -453,13 +453,23 @@ fn run_mail_reply(socket: &Path, args: &[String]) {
         .parse()
         .map(MailId)
         .unwrap_or_else(|_| fail(format!("invalid mail id `{id}`")));
-    let to_pane = to_target.as_deref().and_then(|t| {
-        if matches!(t, "human" | "inbox") {
-            None
-        } else {
-            Some(live_pane_or_fail(socket, t))
-        }
-    });
+    let to_pane = match to_target.as_deref() {
+        Some("human" | "inbox") => None,
+        Some(target) => Some(live_pane_or_fail(socket, target)),
+        // Whoever sent it.
+        None => match request_rpc(
+            socket,
+            WireRequest::ReadMail {
+                id: reply_to,
+                mark_read: false,
+            },
+        ) {
+            Ok(WireReply::MailMessage(original)) => original.from_pane,
+            Ok(WireReply::Error { message }) => fail(message),
+            Ok(other) => fail(format!("unexpected response: {other:?}")),
+            Err(e) => fail(e),
+        },
+    };
 
     let sent = match request_rpc(
         socket,
