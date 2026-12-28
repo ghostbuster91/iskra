@@ -12,8 +12,8 @@ use iskra_config::theme_file::{resolve_theme, theme_catalog};
 use iskra_config::{NamedLuaAction, ThemePalette, format_hex_rgb, value};
 use mlua::chunk::ChunkMode;
 use mlua::{
-    Error, Function, HookTriggers, Lua, LuaOptions, LuaString, MultiValue, StdLib, Table, Value,
-    VmState,
+    Error, FromLua, Function, HookTriggers, Lua, LuaOptions, LuaString, MultiValue, StdLib, Table,
+    Value, VmState,
 };
 
 use crate::runtime::{self, EventHandlerSpec, WindowCommand};
@@ -331,7 +331,8 @@ fn install_require(
     let dir = dir.to_path_buf();
     let tracked = tracked.map(Rc::clone);
     let shared = Rc::clone(shared);
-    let require = lua.create_function(move |lua, name: String| {
+    let require = lua.create_function(move |lua, name: Value| {
+        let name = string_arg(lua, name, "require")?;
         let cached: Value = loaded.raw_get(name.as_str())?;
         if !cached.is_nil() {
             return Ok(cached);
@@ -429,6 +430,18 @@ pub(crate) fn located(lua: &Lua, message: impl Display) -> Error {
     }
 }
 
+/// The name `function` was called with. mlua's own conversion fails before the function runs,
+/// too early for [`located`].
+fn string_arg(lua: &Lua, value: Value, function: &str) -> mlua::Result<String> {
+    let got = value.type_name();
+    String::from_lua(value, lua).map_err(|_| {
+        located(
+            lua,
+            format!("{function}: expected a name (text), got {got}"),
+        )
+    })
+}
+
 /// `require("iskra")`: what a config can ask about where it runs.
 fn iskra_module(lua: &Lua, dir: &Path) -> mlua::Result<Table> {
     let iskra = lua.create_table()?;
@@ -436,7 +449,10 @@ fn iskra_module(lua: &Lua, dir: &Path) -> mlua::Result<Table> {
     iskra.set("hostname", hostname())?;
     iskra.set(
         "env",
-        lua.create_function(|_, name: String| Ok(std::env::var(name).ok()))?,
+        lua.create_function(|lua, name: Value| {
+            let name = string_arg(lua, name, "iskra.env")?;
+            Ok(std::env::var(name).ok())
+        })?,
     )?;
     iskra.set(
         "config",
@@ -455,7 +471,8 @@ fn iskra_module(lua: &Lua, dir: &Path) -> mlua::Result<Table> {
     )?;
     themes.set(
         "resolve",
-        lua.create_function(|lua, name: String| {
+        lua.create_function(|lua, name: Value| {
+            let name = string_arg(lua, name, "iskra.themes.resolve")?;
             let theme = resolve_theme(&name).map_err(|e| located(lua, e))?;
             theme_table(lua, &theme)
         })?,

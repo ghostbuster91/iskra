@@ -445,6 +445,20 @@ return {
             err.message
         );
 
+        for (call, function) in [
+            ("require(nil)", "require"),
+            ("iskra.env({})", "iskra.env"),
+            ("iskra.themes.resolve()", "iskra.themes.resolve"),
+        ] {
+            let err = dir
+                .load(&format!(
+                    "local iskra = require('iskra')\nreturn {{ {call} }}"
+                ))
+                .unwrap_err();
+            let expected = format!("config.lua:2: {function}: expected a name");
+            assert!(err.message.starts_with(&expected), "{}", err.message);
+        }
+
         let err = dir.load("return 42").unwrap_err();
         assert!(
             err.message.contains("must return a table"),
