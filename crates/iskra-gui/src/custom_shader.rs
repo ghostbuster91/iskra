@@ -330,6 +330,7 @@ impl CustomShader {
         self.pane = Some(scene.pane);
         if restart {
             self.cursor_seeded = false;
+            self.cursor_changed_at = None;
         }
         if scene.focused && (restart || !self.focused) {
             self.focused_at = Some(now);
@@ -609,6 +610,8 @@ mod tests {
 
         // Another pane takes focus: its cursor did not travel from the first pane's.
         let t1 = t0 + Duration::from_secs(5);
+        let g = *s.frame(t1, &scene(1, 200.0));
+        assert_eq!(g.time_cursor_change, g.time);
         let g = *s.frame(t1, &scene(2, 300.0));
         assert_eq!(g.previous_cursor, g.current_cursor);
         assert_eq!(g.time_cursor_change, NEVER_SECS);
