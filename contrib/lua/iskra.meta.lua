@@ -604,7 +604,7 @@ function iskra.window.reset_shader() end
 ---@field pane_count? integer
 ---@field cleared? boolean (`status.changed`)
 ---@field record_id? string (`status.changed`)
----@field state? "idle"|"working"|"waiting"|"done"|"error"|"none"|"normal"|"indeterminate"|"paused"
+---@field state? "idle"|"working"|"waiting"|"done"|"error"|"none"|"normal"|"indeterminate"|"paused" `nil` in a `status.changed` that cleared the pane's last status.
 ---@field app? string
 ---@field message? string
 ---@field progress? integer

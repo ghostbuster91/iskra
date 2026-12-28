@@ -213,11 +213,11 @@ end)
 ```lua
 local iskra = require("iskra")
 
-iskra.on("status.changed", function(ev)
+iskra.on({ "status.changed", "pane.exited" }, function(ev)
   if ev.session ~= iskra.window.session_id() then return end
   if ev.state == "waiting" then
     iskra.window.set_chrome({ active_border = "#e0af68" })
-  elseif ev.state == "working" or ev.state == "done" then
+  else                                               -- nil when the status was cleared
     iskra.window.reset_chrome()
   end
 end)
