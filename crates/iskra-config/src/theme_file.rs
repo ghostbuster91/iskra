@@ -313,10 +313,9 @@ pub fn parse_ghostty_theme(text: &str, name: &str) -> Result<ThemePalette, Strin
                 out.foreground = color(value).ok_or_else(|| bad("foreground"))?;
                 any_color = true;
             }
-            "cursor-color" => cursor = Some(color(value).ok_or_else(|| bad("cursor-color"))?),
-            "selection-background" => {
-                out.selection = Some(color(value).ok_or_else(|| bad("selection-background"))?);
-            }
+            // Ghostty also takes `cell-foreground` and color names here. Both have a default.
+            "cursor-color" => cursor = color(value),
+            "selection-background" => out.selection = color(value),
             _ => {}
         }
     }
@@ -548,6 +547,10 @@ selection-foreground = #ffffff
         let err = parse_ghostty_theme("background = #12345\n", "x").unwrap_err();
         assert!(err.contains("line 1"), "{err}");
         assert!(parse_ghostty_theme("font-size = 12\n", "x").is_err());
+        let cell_colors = "foreground = #abcdef\ncursor-color = cell-foreground\n\
+                           selection-background = cell-background\n";
+        let t = parse_ghostty_theme(cell_colors, "x").unwrap();
+        assert_eq!((t.cursor, t.selection), (rgb(0xabcdef), None));
     }
 
     #[test]
