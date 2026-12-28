@@ -9941,31 +9941,41 @@ fn several_files_open_in_the_one_neovim_they_start() {
         file.display().to_string()
     });
 
-    let out = std::process::Command::new(workspace_cli())
-        .arg("open")
-        .args(&files)
-        .env("ISKRA_SOCKET", server.socket())
-        .env("ISKRA_PANE", shell.0.to_string())
-        .env("ISKRA_CONFIG", &config)
-        .output()
-        .expect("run `iskra open`");
-    assert!(out.status.success(), "{out:?}");
-    let popup = PaneId(
-        String::from_utf8_lossy(&out.stdout)
-            .trim()
-            .parse()
-            .expect("one new pane"),
-    );
-    h.wait_until("the popup", |core, _| {
-        (core.focused_pane == Some(popup)).then_some(())
-    });
-    h.wait_screen("the last file", |screen| screen.contains("text of three"));
-    h.type_in_program(":ls\n");
-    h.wait_screen("every file in the one Neovim", |screen| {
-        ["one.txt", "two.txt", "three.txt"]
-            .iter()
-            .all(|name| screen.contains(name))
-    });
+    // From a pane, and from outside iskra.
+    for source in [Some(shell), None] {
+        let mut open = std::process::Command::new(workspace_cli());
+        open.arg("open").args(&files);
+        for var in ["ISKRA_SESSION", "ISKRA_TAB", "ISKRA_PANE"] {
+            open.env_remove(var);
+        }
+        let out = open
+            .env("ISKRA_SOCKET", server.socket())
+            .env("ISKRA_CONFIG", &config)
+            .envs(source.map(|pane| ("ISKRA_PANE", pane.0.to_string())))
+            .output()
+            .expect("run `iskra open`");
+        assert!(out.status.success(), "{source:?}: {out:?}");
+        let popup = PaneId(
+            String::from_utf8_lossy(&out.stdout)
+                .trim()
+                .parse()
+                .expect("one new pane"),
+        );
+        h.wait_until("the popup", |core, _| {
+            (core.focused_pane == Some(popup)).then_some(())
+        });
+        h.wait_screen("the last file", |screen| screen.contains("text of three"));
+        h.type_in_program(":ls\n");
+        h.wait_screen("every file in the one Neovim", |screen| {
+            ["one.txt", "two.txt", "three.txt"]
+                .iter()
+                .all(|name| screen.contains(name))
+        });
+        h.type_in_program("\n:qa\n");
+        h.wait_until("the popup to close", |core, _| {
+            (core.focused_pane == Some(shell)).then_some(())
+        });
+    }
 }
 
 #[test]

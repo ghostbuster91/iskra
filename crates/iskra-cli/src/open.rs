@@ -736,8 +736,9 @@ impl Opener {
         match builtin {
             Builtin::Editor => {
                 // A placement asked for on the command line means a new pane.
+                let started = self.batch.as_ref().and_then(|b| b.editor);
                 if r.args.over.target.is_none()
-                    && let Some(source) = r.args.pane
+                    && let Some(source) = r.args.pane.or(started)
                 {
                     if let Some(pane) = find_rpc_pane(r.sessions, source, "open", RpcScope::Tab) {
                         let mut done = Done::new(t, name.clone(), "editor");
