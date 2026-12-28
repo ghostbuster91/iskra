@@ -618,8 +618,6 @@ impl Drop for Pty {
     }
 }
 
-/// Enable `IUTF8`, `ECHOK`, and `IMAXBEL` on a newly opened PTY master so UTF-8 backspace and
-/// shells such as `fish` behave properly. Credited to `btmux` (<https://github.com/btmux-dev/btmux>).
 /// Variables that describe the terminal, multiplexer, editor or agent a program runs in. The
 /// daemon has those of wherever it was started from, which say nothing about its panes.
 const OF_THE_LAUNCHER: &[&str] = &[
@@ -735,6 +733,8 @@ fn exec_pipe() -> Option<(OwnedFd, OwnedFd)> {
     (rc == 0).then(|| unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) })
 }
 
+/// Enable `IUTF8`, `ECHOK`, and `IMAXBEL` on a newly opened PTY master so UTF-8 backspace and
+/// shells such as `fish` behave properly. Credited to `btmux` (<https://github.com/btmux-dev/btmux>).
 fn configure_termios(fd: libc::c_int) {
     unsafe {
         let mut attrs: libc::termios = std::mem::zeroed();
