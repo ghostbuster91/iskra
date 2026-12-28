@@ -600,14 +600,14 @@ impl Opener {
                     .args
                     .pane
                     .and_then(|source| find_rpc_pane(r.sessions, source, method, *scope));
-                if r.args.dry_run {
-                    let mut done = Done::new(t, name, "rpc");
-                    done.pane = found;
-                    done.reused = found.is_some();
-                    done.dry_run = true;
-                    return Ok(done);
-                }
                 if let Some(pane) = found {
+                    if r.args.dry_run {
+                        let mut done = Done::new(t, name, "rpc");
+                        done.pane = Some(pane);
+                        done.reused = true;
+                        done.dry_run = true;
+                        return Ok(done);
+                    }
                     match self.call_rpc(pane, method, t, rpc_focus) {
                         Ok(()) => {
                             let mut done = Done::new(t, name, "rpc");
@@ -1617,6 +1617,41 @@ focus = false
         let mut opener = w.opener("");
         let err = opener.open_target(&w.args("typo/", w.shell)).unwrap_err();
         assert_eq!(err, format!("no such directory: {}", w.path("typo")));
+        assert_eq!(w.sessions()[0].tabs[0].panes.len(), 1, "nothing opened");
+    }
+
+    #[test]
+    fn a_dry_run_of_an_rpc_rule_says_what_happens_when_no_pane_serves_it() {
+        let w = World::new("dry-rpc");
+        let mut opener = w.opener(
+            r#"
+[[open.rules]]
+name = "falls-back"
+ext = "rs"
+rpc = { method = "open", fallback = { run = ["view", "{path}"] } }
+
+[[open.rules]]
+name = "fails"
+ext = "py"
+rpc = "open"
+"#,
+        );
+        let mut dry = |target: &str| {
+            let mut args = w.args(target, w.shell);
+            args.dry_run = true;
+            opener.open_target(&args)
+        };
+        let done = dry("a.rs").unwrap();
+        assert_eq!((done.action, done.argv[0].as_str()), ("run", "view"));
+        assert!(done.dry_run);
+        let err = dry("a.py").unwrap_err();
+        assert!(err.contains("serves the `open` method"), "{err}");
+
+        let _calls = serve_open(&w.server, w.shell);
+        for target in ["a.rs", "a.py"] {
+            let done = dry(target).unwrap();
+            assert_eq!((done.action, done.pane), ("rpc", Some(w.shell)));
+        }
         assert_eq!(w.sessions()[0].tabs[0].panes.len(), 1, "nothing opened");
     }
 
