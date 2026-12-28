@@ -1778,6 +1778,17 @@ fn parse_baseline_json(input: &str) -> Result<BTreeMap<String, f64>, String> {
         .collect()
 }
 
+/// The benchmarks of `baseline` that `--filter` wants and that have no result.
+fn not_run<'a>(
+    results: &[BenchResult],
+    baseline: &'a BTreeMap<String, f64>,
+    want: impl Fn(&str) -> bool,
+) -> Vec<&'a str> {
+    let ran = |name: &str| results.iter().any(|r| r.name == name);
+    let names = baseline.keys().map(String::as_str);
+    names.filter(|name| want(name) && !ran(name)).collect()
+}
+
 /// The p50 of each benchmark in the baseline at `path`.
 fn read_baseline(path: &Path) -> Result<BTreeMap<String, f64>, String> {
     let raw = fs::read_to_string(path)
@@ -2158,6 +2169,9 @@ fn main() -> ExitCode {
             );
             return ExitCode::FAILURE;
         }
+        for name in not_run(&results, baseline, want) {
+            println!("  {name:<35} NOT RUN: in the baseline, but has no result now");
+        }
         let failures = check_regressions(&results, baseline, cfg.max_regression_pct);
         if !failures.is_empty() {
             eprintln!("\nPERFORMANCE REGRESSION DETECTED:");
@@ -2207,6 +2221,10 @@ mod tests {
         assert_eq!(parsed.get("ipc_wire_decode_apply"), Some(&580.0));
 
         assert!(check_regressions(&sample, &parsed, 15.0).is_empty());
+
+        let rest = &sample[1..];
+        assert_eq!(not_run(rest, &parsed, |_| true), ["vt_snapshot_dirty_full"]);
+        assert!(not_run(rest, &parsed, |name| name.contains("ipc")).is_empty());
 
         let mut slower = sample.clone();
         slower[0].p50_us = 1400.0; // +21.7%

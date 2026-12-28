@@ -183,6 +183,7 @@ Key takeaways:
   # Verify changes stay within +15% p50 regression budget
   nix run .#bench -- --check /tmp/iskra-bench-baseline.json
   ```
+  A benchmark of the baseline that did not run (renamed, or no font to shape with) is listed as `NOT RUN` and does not fail the gate.
 - **Live GPU + server latency telemetry (zero overhead when unset):**
   ```bash
   ISKRA_DEBUG_RENDER=1 iskra-gui
