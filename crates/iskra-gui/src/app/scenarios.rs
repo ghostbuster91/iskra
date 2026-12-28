@@ -9722,6 +9722,10 @@ fn wt_finish_types_nothing_into_the_shell_an_agent_left() {
         work.expect("the session").tabs[0].panes[0].id.0.to_string()
     };
     let pane = pane();
+    // Until the shell runs, the pane has the name of the daemon's program.
+    iskra_server::testing::wait_until("the shell's prompt", || {
+        (!run(&["capture", &pane]).trim().is_empty()).then_some(())
+    });
     let id = "0b0e8e5c-0000-4000-8000-000000000000";
     run(&[
         "set-agent-session",
