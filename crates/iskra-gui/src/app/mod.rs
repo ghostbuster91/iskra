@@ -4643,6 +4643,9 @@ impl AppCore {
                     self.show_toast("Session root not updated", err, Duration::from_secs(3));
                 }
                 PendingRequest::Open(id, _) => self.open_unsent(id, err),
+                PendingRequest::InboxAction(_, failed) => {
+                    self.show_toast(failed, err, Duration::from_secs(3));
+                }
                 _ => {}
             }
             return;
@@ -5097,6 +5100,12 @@ impl AppCore {
                 value,
                 option_index,
             } => {
+                // Before the request, which says so when it cannot be sent.
+                self.show_toast(
+                    "Answered",
+                    "Verified reply sent",
+                    Duration::from_millis(1600),
+                );
                 self.request_on(
                     server,
                     WireRequest::AnswerHumanQuestion {
@@ -5105,11 +5114,6 @@ impl AppCore {
                         option_index,
                     },
                     PendingRequest::InboxAction(server, "Answer failed"),
-                );
-                self.show_toast(
-                    "Answered",
-                    "Verified reply sent",
-                    Duration::from_millis(1600),
                 );
             }
             InboxCommand::DismissQuestion { server, id } => {
@@ -5128,6 +5132,11 @@ impl AppCore {
                 to_pane,
                 body,
             } => {
+                self.show_toast(
+                    "Reply sent",
+                    format!("Verified reply to mail #{}", reply_to.0),
+                    Duration::from_millis(1800),
+                );
                 self.request_on(
                     server,
                     WireRequest::SendMail {
@@ -5149,11 +5158,6 @@ impl AppCore {
                         mark_read: true,
                     },
                     PendingRequest::InboxAction(server, "Read mail failed"),
-                );
-                self.show_toast(
-                    "Reply sent",
-                    format!("Verified reply to mail #{}", reply_to.0),
-                    Duration::from_millis(1800),
                 );
             }
             InboxCommand::MarkMailRead { server, id } => {

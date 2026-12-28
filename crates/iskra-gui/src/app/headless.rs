@@ -155,7 +155,18 @@ impl Harness {
     /// Cut the window's connection to `host`, as a dropped ssh link does: the window reads
     /// its end, and the server there drops the client and keeps its sessions.
     pub fn drop_link(&mut self, host: &str) {
-        let _ = writeln!(self.transcript, "drop the link to {host}");
+        self.shut_link(host, Shutdown::Both);
+        self.pump();
+    }
+
+    /// [`Self::drop_link`] that the window finds out about on its next turn: until then it can
+    /// still send, and hears no answer.
+    pub fn stop_hearing(&mut self, host: &str) {
+        self.shut_link(host, Shutdown::Read);
+    }
+
+    fn shut_link(&mut self, host: &str, how: Shutdown) {
+        let _ = writeln!(self.transcript, "shut the link to {host}: {how:?}");
         let id = self
             .state
             .core
@@ -171,8 +182,7 @@ impl Harness {
         let dup = unsafe { BorrowedFd::borrow_raw(fd) }
             .try_clone_to_owned()
             .expect("duplicate the connection");
-        let _ = UnixStream::from(dup).shutdown(Shutdown::Both);
-        self.pump();
+        let _ = UnixStream::from(dup).shutdown(how);
     }
 
     /// [`Self::start`] for a window that reached its server through `iskra remote <host>`. The

@@ -9118,6 +9118,52 @@ return { remote = { hosts = { "box" } }, keys = { leader_bindings = { z = "lua:s
 }
 
 #[test]
+fn an_answer_that_may_be_lost_with_its_host_is_mentioned() {
+    let mut h = Harness::start_with_hosts(
+        "an_answer_that_may_be_lost_with_its_host_is_mentioned",
+        &["box"],
+    );
+    let lost = |h: &mut Harness| {
+        h.wait_until("the notice that box is lost", |core, _| {
+            let toast = core.toast.as_ref()?;
+            (toast.title == "Lost box").then(|| toast.body.clone())
+        })
+    };
+    wait_host_up(&mut h, "box");
+    h.drop_link("box");
+    assert!(!lost(&mut h).contains("may not have arrived"));
+
+    wait_host_up(&mut h, "box");
+    let remote = h.host_server("box");
+    let mut asker = remote.connect();
+    let ask = ClientMsg::AskHuman {
+        pane: None,
+        app: Some("codex".to_string()),
+        title: None,
+        question: "Deploy?".to_string(),
+        options: vec![iskra_proto::WirePickOption {
+            value: "yes".to_string(),
+            label: "Yes".to_string(),
+            detail: None,
+        }],
+        allow_custom: false,
+    };
+    write_frame_blocking(&mut asker, &ask).expect("ask the human");
+    h.wait_until("the badge to count box's question", |core, _| {
+        (core.inbox_badge_count == 1).then_some(())
+    });
+    h.key("ctrl+b");
+    h.key("i");
+    h.wait_until("box's question in the Inbox", |core, _| {
+        core.inbox.as_ref()?.selected_entry().map(|_| ())
+    });
+    h.stop_hearing("box");
+    h.key("1");
+    let said = lost(&mut h);
+    assert!(said.contains("may not have arrived"), "{said}");
+}
+
+#[test]
 fn a_lua_action_window_commands_stay_on_the_host_it_started_on() {
     let config = r#"
 local iskra = require("iskra")

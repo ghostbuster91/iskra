@@ -736,6 +736,13 @@ impl AppCore {
             reason: reason.clone(),
             retry_at: Some(Instant::now() + retry_delay(srv.attempts)),
         };
+        // The window may have said already that it was sent.
+        let unanswered = self.pending_requests.values().any(|r| match r {
+            PendingRequest::AgentSend { server: s, .. } | PendingRequest::InboxAction(s, _) => {
+                *s == server
+            }
+            _ => false,
+        });
         self.forget_server_state(server);
         self.answer_host_requests(server, WireHostOp::Connect, Some(&reason));
         if server == self.servers.shown {
@@ -744,8 +751,13 @@ impl AppCore {
         }
         self.show_toast(
             format!("Lost {label}"),
-            "Its sessions keep running there; reconnecting.",
-            Duration::from_secs(4),
+            if unanswered {
+                "What you sent last may not have arrived. Its sessions keep running there; \
+                 reconnecting."
+            } else {
+                "Its sessions keep running there; reconnecting."
+            },
+            Duration::from_secs(if unanswered { 8 } else { 4 }),
         );
         self.sync_sidebar_overview();
         self.apply_inbox_parts();
