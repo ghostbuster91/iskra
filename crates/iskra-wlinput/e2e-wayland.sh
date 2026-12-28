@@ -726,5 +726,17 @@ MULTI_PID=
 check "the window leaves connect-host's master to end by itself" ctl_open
 ISKRA_SSH="$RUN/bin/ssh-e2e" "$BIN/iskra" remote e2ehost --close >/dev/null 2>&1
 
+log "the compositor quits"
+"$BIN/iskra-gui" --session e2e --socket "$ISKRA_SOCKET" --config "$ISKRA_CONFIG" > "$OUT/last-gui.log" 2>&1 &
+GUI_PID=$!
+check "a window is open" until_true window_focused
+swaymsg exit > /dev/null 2>&1
+gui_status=0
+wait "$GUI_PID" || gui_status=$?
+GUI_PID=
+check "it exits 1" test "$gui_status" -eq 1
+check "it says why, without a panic" \
+  bash -c "grep -q 'iskra-gui: lost the compositor' '$OUT/last-gui.log' && ! grep -q panicked '$OUT/last-gui.log'"
+
 log "$PASS passed, $FAIL failed; artifacts in $OUT"
 [ "$FAIL" -eq 0 ]

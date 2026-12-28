@@ -1582,9 +1582,15 @@ fn main() -> std::process::ExitCode {
             (Some(idle), Some(renderer)) => Some(idle.min(renderer)),
             (idle, renderer) => idle.or(renderer),
         };
-        event_loop
-            .dispatch(timeout, &mut app)
-            .expect("calloop dispatch");
+        if let Err(e) = event_loop.dispatch(timeout, &mut app) {
+            // The compositor quit, or cut this window off for breaking the protocol.
+            match conn.protocol_error() {
+                Some(broken) => eprintln!("iskra-gui: the compositor closed the window: {broken}"),
+                None => eprintln!("iskra-gui: lost the compositor: {e}"),
+            }
+            app.core.exit_error = true;
+            break;
+        }
         let now = Instant::now();
         app.core.tick(now);
         // A window can stay open for weeks; keep the log it writes to bounded meanwhile.
