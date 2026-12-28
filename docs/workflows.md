@@ -655,7 +655,7 @@ sent to another pane is labelled with the pane it came from. iskra keeps the las
 A long reply often asks several things at once. Answer each one where it's written, then send every
 answer back in one paste.
 
-- **Add a note:** in copy mode, select text (`v`, `V`, `Ctrl+V` or the mouse) and press `c`. With no
+- **Add a note:** in copy mode, select text (`v`, `V`, `Ctrl+V` or a mouse drag) and press `c`. With no
   selection, `c` quotes the line under the cursor. A prompt asks for the note; `Enter` saves it, `Esc`
   drops it. Shorthands for the usual verdicts: `y` → *yes*, `n` → *no*, `?` → *explain this to me*,
   `~` → *not sure*. Anything else is kept as written. Copy mode stays open for the next note, and its
