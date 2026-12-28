@@ -7276,6 +7276,28 @@ fn a_unicode_placeholder_shows_its_slice_of_the_image() {
 }
 
 #[test]
+fn turning_graphics_off_takes_the_images_off_the_screen() {
+    let mut h = Harness::start("turning_graphics_off_takes_the_images_off_the_screen");
+    let pane = h.core().focused_pane.expect("a pane");
+    let seq = escape_file(
+        "graphics-off",
+        "\x1b_Ga=T,f=32,s=2,v=2,i=7,q=2;/wAA/wD/AP8AAP//////gA==\x1b\\\nshown\n",
+    );
+    h.type_text(&format!("cat {}\n", seq.display()));
+    h.wait_line("shown");
+    let placed = |core: &super::AppCore| {
+        let placements = core.pane_placements.get(&pane);
+        placements.is_some_and(|p| p.iter().any(|p| p.image_id == 7))
+    };
+    h.wait_until("the image", |core, _| placed(core).then_some(()));
+    h.wait_prompt();
+    h.edit_config("[graphics]\nenabled = false\n");
+    h.wait_until("no image, with nothing printed", |core, _| {
+        (!placed(core)).then_some(())
+    });
+}
+
+#[test]
 fn a_gpu_reset_brings_the_images_back_and_turns_the_shader_off() {
     let mut h = Harness::start("a_gpu_reset_brings_the_images_back_and_turns_the_shader_off");
     let pane = h.core().focused_pane.expect("a pane");

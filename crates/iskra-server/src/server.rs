@@ -5390,6 +5390,9 @@ impl ServerState {
                     pane.terminal.set_kitty_graphics(&graphics);
                 }
             }
+            if graphics_changed {
+                self.dirty_panes.extend(self.panes.keys());
+            }
         }
         if let Some(theme) = theme {
             self.apply_theme_to_all_panes(wire_theme_to_vt(&theme));
