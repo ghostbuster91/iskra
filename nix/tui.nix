@@ -19,7 +19,7 @@ buildNpmPackage {
   version = (lib.importJSON ../contrib/tui/package.json).version;
   src = ../contrib/tui;
 
-  npmDepsHash = "sha256-m4QiVAppgdXZpyuDeIt9itWJSp9ezZJn+m47lrfjAaM=";
+  npmDepsHash = "sha256-YfIvykJ22VbrlfpmvAmsovMRz2RKVhB/2P43ADkz+lg=";
   nodejs = nodejs_24;
   npmFlags = [ "--ignore-scripts" ];
   # app.ts runs as TypeScript on Node.js 24; there is nothing to build.

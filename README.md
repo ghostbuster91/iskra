@@ -28,11 +28,13 @@ In `iskra` a daemon (`iskra-server`) owns every PTY and all layout, parses each 
 
 ## What you get
 
-- **Sessions that outlive the window.** Sessions, numbered tabs, split trees, zoom and a floating popup layer, all owned by a per-user daemon. Close the window and your shells keep running.
+- **Sessions that outlive the window.** Sessions, numbered tabs, split trees, zoom and a floating popup layer, all owned by a per-user daemon. Close the window and your shells keep running. After a reboot the layout comes back, with a shell in each pane's directory and Claude Code in the conversation it was in.
 - **Modern protocols that just work.** Kitty keyboard and graphics, hyperlinks, clipboard, shell prompt marks and synchronized output, with no passthrough hacks, because nothing sits between the program and the parser.
 - **Agents at a glance.** A sidebar shows each agent as `working`, `waiting`, `stalled`, `done` or `error`. One key jumps to the next agent that needs you, desktop notifications carry an **Approve** button, and an Inbox collects approvals, questions and finished turns.
 - **Fork, review, hand off.** Fork an agent's conversation into a split or a fresh git worktree, have a second agent review the changes, and merge the worktree back, each on one key.
 - **Everything on the keyboard.** Command palette, fuzzy pickers, Vi copy mode, `flash.nvim`-style jump labels, and hints that pick URLs, `path:line:col`, git SHAs and Nix store paths off the screen.
+- **A history that knows where a command ran.** `Ctrl+R` in zsh searches the commands of this project, directory, session, host or all connected hosts, with their exit codes and durations. Failed commands get a red bar beside them, and `Ctrl+b t` shows when each one ran.
+- **Paths and links that open where you want.** Shift+click a path to open it at its line in your editor. `[open]` rules send any file or address to a program, a pane or your own Lua.
 - **Scriptable from outside.** Every operation is a CLI verb, with `--json` output wherever it returns something, `iskra events --json` streams every state change, and the config can be Lua with your own actions and event handlers.
 - **Remote attach.** `iskra remote <host>` runs the window against a daemon on another machine over one ssh connection, so agents keep working on the server while you come and go. With `[remote] hosts`, one window shows sessions of several machines, and its sidebar, attention queue and Inbox cover the agents on all of them. Files and screenshots dropped or pasted on a remote pane are copied to its machine first.
 - **Fast by design.** Zero-delay input, one frame in flight, content-addressed shaping caches, and a benchmark gate that fails the build on regressions ([docs/performance.md](docs/performance.md)).
@@ -123,6 +125,9 @@ Defaults follow `tmux`, with a `Ctrl+b` leader, plus `Ctrl+Shift` chords for the
 | `Ctrl+Shift+B` | Toggle Agent Sidebar |
 | `Ctrl+Shift+A` | Jump to Next Agent Needing Attention |
 | `Ctrl+b i` | Inbox |
+| `Ctrl+b O` | Project Picker |
+| `Ctrl+R` in zsh | Search the Command History |
+| `Ctrl+b t` | Time Marks: When Each Command Ran |
 | `Ctrl+Shift+Space` | Flash Jump Labels |
 | `Ctrl+Shift+H` | Hints (URLs, paths, hashes, …) |
 | `Ctrl+Shift+X` | Vi Copy Mode |

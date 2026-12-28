@@ -1,6 +1,6 @@
 {
   "name": "iskra-tui",
-  "version": "0.1.0",
+  "version": "0.3.0",
   "private": true,
   "type": "module",
   "description": "Agent-made TUIs for iskra: draws a json-render spec in a pane and serves it to the agent through `iskra pane`",
