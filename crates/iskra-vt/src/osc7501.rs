@@ -14,6 +14,8 @@
 //! Enforces the full Program Status Protocol bounds and validation rules:
 //! - Total sequence length <= 4,096 bytes (discarded whole on overflow)
 //! - Key length <= 16 bytes; duplicate keys use last-value-wins (all values validated)
+//! - A `kind`, `progress` or `app` that is not valid counts as absent; anything else that is not,
+//!   and an `app` that is too long, discards the report
 //! - Unknown keys are ignored for forward compatibility
 //! - `state` required: `idle | working | blocked | done | error | clear`
 //! - `id`: optional hierarchical path, 1..=8 `/`-separated segments, 1..=32 bytes each,
@@ -310,20 +312,15 @@ pub fn parse_payload(payload: &str) -> Option<ProgramStatusReport> {
                 kind = BlockedKind::parse_strict(val);
             }
             "progress" => {
-                if val.is_empty() || !val.bytes().all(|b| b.is_ascii_digit()) {
-                    return None;
-                }
-                let pct: u8 = val.parse().ok()?;
-                if pct > 100 {
-                    return None;
-                }
-                progress = Some(pct);
+                let digits = val.bytes().all(|b| b.is_ascii_digit());
+                let pct = val.parse().ok().filter(|pct| digits && *pct <= 100);
+                progress = pct;
             }
             "app" => {
-                if !is_valid_app(val) {
+                if val.len() > MAX_APP_BYTES {
                     return None;
                 }
-                app = Some(val.to_string());
+                app = is_valid_app(val).then(|| val.to_string());
             }
             "title" => {
                 let decoded = decode_b64_text(val, MAX_TITLE_B64_BYTES, MAX_TITLE_DECODED_BYTES)?;
@@ -1108,9 +1105,20 @@ mod tests {
         assert!(!is_valid_id("bad space"));
         assert!(!is_valid_id(&"x".repeat(33)));
         assert_eq!(parse_payload("state=working:id=bad/seg/with/space "), None);
-        assert_eq!(parse_payload("state=working:progress=101"), None);
-        assert_eq!(parse_payload("state=working:progress=-1"), None);
-        assert_eq!(parse_payload("state=working:app=bad app"), None);
+        // A bad value of these is as good as none; the state still counts.
+        let plain = parse_payload("state=working");
+        assert!(plain.is_some());
+        for bad in ["progress=101", "progress=-1", "progress=+1", "progress=300"] {
+            assert_eq!(parse_payload(&format!("state=working:{bad}")), plain);
+        }
+        for bad in ["progress=", "app=", "app=bad app", "progress=5:progress=x"] {
+            assert_eq!(parse_payload(&format!("state=working:{bad}")), plain);
+        }
+        let long_app = "a".repeat(MAX_APP_BYTES + 1);
+        assert_eq!(
+            parse_payload(&format!("state=working:app={long_app}")),
+            None
+        );
         assert_eq!(parse_payload("state=unknown"), None);
         assert_eq!(parse_payload("app=cargo"), None); // missing state
         assert_eq!(
