@@ -9626,6 +9626,34 @@ fn wt_merge_brings_the_commits_over_and_leaves_no_worktree_or_branch() {
 }
 
 #[test]
+fn wt_merge_takes_the_branch_when_a_tag_has_its_name() {
+    for strategy in ["--rebase", "--squash", "--merge"] {
+        let repo = WtRepo::new("");
+        repo.ok("repo", &["add", "feat", "--headless"]);
+        repo.commit(&repo.wt("feat"), "first", "1\n");
+        // Both names, each on a commit its branch has left behind.
+        repo.git("repo", &["tag", "feat", "refs/heads/feat"]);
+        repo.git("repo", &["tag", "main", "refs/heads/main"]);
+        repo.commit(&repo.wt("feat"), "second", "2\n");
+        repo.commit("repo", "other", "meanwhile\n");
+        let out = repo.ok("repo", &["merge", "feat", strategy]);
+        for file in ["first", "second", "other"] {
+            assert!(
+                repo.read(&format!("repo/{file}")).is_some(),
+                "{strategy}: {file}: {out}"
+            );
+        }
+        let on = repo.git("repo", &["symbolic-ref", "HEAD"]);
+        assert_eq!(on, "refs/heads/main", "{strategy}");
+        let left = repo.git(
+            "repo",
+            &["for-each-ref", "--format=%(refname)", "refs/heads"],
+        );
+        assert_eq!(left, "refs/heads/main", "{strategy}: {out}");
+    }
+}
+
+#[test]
 fn wt_merge_refuses_the_main_checkout_by_name() {
     let repo = WtRepo::new("");
     repo.ok("repo", &["add", "dev", "--headless"]);

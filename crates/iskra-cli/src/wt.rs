@@ -1468,6 +1468,13 @@ fn delete_branch(main_root: &Path, branch: &str, target: Option<&str>, force: bo
     }
 }
 
+/// The shortest name git reads as `branch` and nothing else: `heads/x` when there is a tag `x`,
+/// which it takes for plain `x`.
+fn ref_of_branch(main_root: &Path, branch: &str) -> Result<String, String> {
+    let full = format!("refs/heads/{branch}");
+    git_output(main_root, &["rev-parse", "--abbrev-ref=strict", &full])
+}
+
 /// What `iskra wt merge` did to a checkout before merging there, to take back if that fails.
 struct MergeUndo<'a> {
     dir: &'a Path,
@@ -1604,9 +1611,15 @@ fn cmd_wt_merge(socket: &Path, cwd: &Path, args: &[String]) -> Result<(), String
             wt.handle()
         ));
     }
+    let branch_ref = ref_of_branch(&main_root, &branch)?;
+    let target_ref = ref_of_branch(&main_root, &target_branch)?;
     let ahead = git_output(
         &main_root,
-        &["rev-list", "--count", &format!("{target_branch}..{branch}")],
+        &[
+            "rev-list",
+            "--count",
+            &format!("{target_ref}..{branch_ref}"),
+        ],
     )?;
     if ahead == "0" {
         return Err(format!(
@@ -1624,7 +1637,7 @@ fn cmd_wt_merge(socket: &Path, cwd: &Path, args: &[String]) -> Result<(), String
 
     // A rebase meets them in the worktree of the branch, where they are resolved.
     if strategy != MergeStrategy::Rebase {
-        let conflicts = merge_conflicts(&main_root, &target_branch, &branch);
+        let conflicts = merge_conflicts(&main_root, &target_ref, &branch_ref);
         if !conflicts.is_empty() {
             return Err(format!(
                 "merging `{branch}` into `{target_branch}` conflicts in {}. Merge \
@@ -1635,7 +1648,7 @@ fn cmd_wt_merge(socket: &Path, cwd: &Path, args: &[String]) -> Result<(), String
         }
     }
 
-    let lost = ignored_files_lost_by_merge(&merge_dir, &target_branch, &branch)?;
+    let lost = ignored_files_lost_by_merge(&merge_dir, &target_ref, &branch_ref)?;
     if !lost.is_empty() {
         let shown: Vec<&str> = lost.iter().take(10).map(String::as_str).collect();
         return Err(format!(
@@ -1663,7 +1676,7 @@ fn cmd_wt_merge(socket: &Path, cwd: &Path, args: &[String]) -> Result<(), String
     .ok()
     .filter(|c| !c.is_empty());
     let check_superseded = |dirty: &[String]| -> Result<(), String> {
-        let tip = git_output(&main_root, &["rev-parse", &branch])?;
+        let tip = git_output(&main_root, &["rev-parse", &branch_ref])?;
         let tip_blobs = read_commit_blobs(&merge_dir, &tip, dirty);
         let carried_blobs = carried
             .as_deref()
@@ -1708,7 +1721,7 @@ fn cmd_wt_merge(socket: &Path, cwd: &Path, args: &[String]) -> Result<(), String
     }
 
     if strategy == MergeStrategy::Rebase {
-        git_output(&wt.path, &["rebase", &target_branch])?;
+        git_output(&wt.path, &["rebase", &target_ref])?;
     }
 
     let mut undo = MergeUndo {
@@ -1743,12 +1756,12 @@ fn cmd_wt_merge(socket: &Path, cwd: &Path, args: &[String]) -> Result<(), String
     // The options go against a `merge.ff` in the user's git config.
     let message = format!("Merge branch '{branch}'");
     let steps: &[&[&str]] = match strategy {
-        MergeStrategy::Rebase => &[&["merge", "--ff-only", &branch]],
+        MergeStrategy::Rebase => &[&["merge", "--ff-only", &branch_ref]],
         MergeStrategy::Squash => &[
-            &["merge", "--squash", "--ff", &branch],
+            &["merge", "--squash", "--ff", &branch_ref],
             &["commit", "-m", &message],
         ],
-        MergeStrategy::Merge => &[&["merge", "--no-ff", "--no-edit", &branch]],
+        MergeStrategy::Merge => &[&["merge", "--no-ff", "--no-edit", &branch_ref]],
     };
     for args in steps {
         if let Err(e) = git_output(&merge_dir, args) {
