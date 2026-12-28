@@ -209,6 +209,14 @@ pub fn default_config_lua() -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_type_file_lists_every_event() {
+        let types = include_str!("../../../contrib/lua/iskra.meta.lua");
+        for name in iskra_proto::WireEventKind::ALL_NAMES {
+            assert!(types.contains(&format!("---| \"{name}\"\n")), "{name}");
+        }
+    }
     use iskra_config::{CommandTarget, ThemePalette, default_config_toml, format_hex_rgb};
 
     /// A config directory of its own, removed afterwards.

@@ -441,15 +441,15 @@ function iskra.new_session(opts) end
 ---@field focus boolean Whether the opened pane should take the focus.
 ---@field has_window boolean False under `iskra open` and `iskra do`.
 
----@alias iskra.OpenerFn fun(target: iskra.OpenTarget, ctx: iskra.OpenerContext): (false|iskra.OpenAction|nil)
+---@alias iskra.OpenerFn fun(target: iskra.OpenTarget, ctx: iskra.OpenerContext): (false|{ pass: true }|iskra.OpenAction|iskra.Pane|nil)
 
 ---@class iskra.OpenerSpec: iskra.OpenMatch
 ---@field run iskra.OpenerFn
 
 ---Register an opener while the config loads. With match keys it is a rule, tried before
 ---`open.rules`; a bare function is used by rules that say `lua = "<name>"`. The function returns
----false to let the next rule have the target, an action table to have it carried out, or nothing
----once it opened the target itself.
+---false (or `{ pass = true }`) to let the next rule have the target, an action table to have it
+---carried out, or the pane, or nothing, once it opened the target itself.
 ---@param name string Letters, digits, `_`, `-` and `.`.
 ---@param spec iskra.OpenerFn|iskra.OpenerSpec
 function iskra.opener(name, spec) end
@@ -469,7 +469,7 @@ function iskra.opener(name, spec) end
 function iskra.open(target, opts) end
 
 ---Open the floating popup (replacing an open one).
----@param opts? { width?: integer, height?: integer, cwd?: string, cmd?: iskra.Cmd, env?: table<string, string|number> } Width and height in percent of the window (85 and 80).
+---@param opts? { width?: integer, height?: integer, session?: string, cwd?: string, cmd?: iskra.Cmd, env?: table<string, string|number> } Width and height in percent of the window (85 and 80).
 ---@return iskra.Pane
 function iskra.popup(opts) end
 
@@ -542,6 +542,7 @@ function iskra.window.reset_shader() end
 -- as an action.
 
 ---@alias iskra.EventFilter
+---| "*"
 ---| "session.attached"
 ---| "window.focused"
 ---| "window.unfocused"
@@ -575,7 +576,15 @@ function iskra.window.reset_shader() end
 ---| "status.changed"
 ---| "status.stalled"
 ---| "agent.*"
+---| "agent.session_changed"
 ---| "agent.turn_finished"
+---| "inbox.*"
+---| "inbox.question_added"
+---| "inbox.question_resolved"
+---| "mail.*"
+---| "mail.sent"
+---| "mail.delivered"
+---| "mail.updated"
 ---| "config.reloaded"
 ---| string
 
@@ -591,6 +600,8 @@ function iskra.window.reset_shader() end
 ---@field old_slot? integer Previous 1-based tab slot (`tab.moved`).
 ---@field new_slot? integer New 1-based tab slot (`tab.moved`).
 ---@field name? string Tab name.
+---@field custom? boolean `tab.renamed`: named by the user, not after its program.
+---@field attached_clients? integer `client.*`: windows now showing the session.
 ---@field pane? integer Pane id.
 ---@field previous_pane? integer Previously focused pane id (`pane.focused`).
 ---@field floating? boolean
@@ -608,7 +619,7 @@ function iskra.window.reset_shader() end
 ---@field app? string
 ---@field message? string
 ---@field progress? integer
----@field kind? "permission"|"question"|"auth"
+---@field kind? "permission"|"question"|"auth"|"message"|"reply" What a `waiting` agent asks for, or the kind of a mail (`mail.sent`).
 ---@field stalled? boolean
 ---@field quiet_since_ms? integer
 ---@field status? iskra.AgentStatus
@@ -616,6 +627,18 @@ function iskra.window.reset_shader() end
 ---@field changed? string[] `pane.state_changed`: state keys added or updated.
 ---@field removed? string[] `pane.state_changed`: state keys removed.
 ---@field methods? string[] `pane.capabilities_changed`: sorted RPC method names now registered on the pane.
+---@field agent_session? { app: string, id: string, transcript?: string, cwd?: string } `agent.session_changed`: `nil` when it ended.
+---@field turn? { app?: string, prompt?: string, bytes: integer, truncated: boolean } `agent.turn_finished`.
+---@field id? integer The question (`inbox.*`) or the message (`mail.*`).
+---@field question? string `inbox.question_added`.
+---@field answered? boolean `inbox.question_resolved`: `false` when it was dismissed.
+---@field verified? boolean `inbox.question_resolved`: answered in a window, not by a program.
+---@field from_pane? integer `mail.sent`.
+---@field to_pane? integer `mail.sent`, `mail.delivered`: `nil` for mail to the user.
+---@field from_human? boolean `mail.sent`.
+---@field delivery? string `mail.sent`: how it gets to the pane, such as `"pending"` or `"delivered"`.
+---@field read? boolean `mail.updated`.
+---@field dismissed? boolean `mail.updated`.
 
 ---Register an event handler for one event name, a category glob (`"pane.*"`), or a list of filters.
 ---Returns a handler id that can be passed to `iskra.off(id)`.
