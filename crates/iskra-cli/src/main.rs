@@ -701,7 +701,7 @@ pub(crate) const USAGE: &str = "Usage:\n  \
            iskra stdio [--socket PATH] [--no-spawn] Bridge stdin/stdout to the local iskra-server socket\n  \
            iskra server [--socket PATH] [--config PATH]  Run iskra-server in foreground\n  \
            iskra --version                          Print the release, commit and protocol version (also iskra-gui, iskra-server)\n\n\
-           A <target> is a pane id (42 or %42), @focused, a tab name or slot, or session:tab.\n\
+           A <target> is a pane id (42 or %42), @focused, a tab name, or session:tab with a name or slot.\n\
            @focused is the focused pane of this pane's session, or outside iskra of the window used last;\n\
            session:@focused is that session's. It also works wherever a pane id does (--pane, focus, swap, close-pane).";
 
