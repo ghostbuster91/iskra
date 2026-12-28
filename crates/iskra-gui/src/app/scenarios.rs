@@ -4748,6 +4748,91 @@ fn a_search_begun_in_copy_mode_starts_at_the_cursor() {
 }
 
 #[test]
+fn a_search_finds_the_newest_match_and_goes_through_the_others() {
+    let mut h = Harness::start("a_search_finds_the_newest_match_and_goes_through_the_others");
+    h.wait_prompt();
+    h.type_text("i=0; while [ $i -lt 200 ]; do i=$((i+1)); echo nee''dle $i; done; echo d''one\n");
+    h.wait_line("done");
+    h.key("ctrl+shift+f");
+    h.type_text("needle");
+    // The line under the cursor, once the view is there.
+    let on_match = |h: &mut Harness, line: &str| {
+        h.wait_until(line, |core, _| {
+            let copy_mode = core.copy_mode.as_ref()?;
+            let frame = core.frames.get(&copy_mode.pane)?;
+            let sb = core.pane_scrollbar(copy_mode.pane, frame);
+            let (row, _) = copy_mode.visible_cursor(frame, sb)?;
+            let text: String = (0..frame.cols)
+                .filter_map(|col| Some(frame.cell(row, col)?.text.as_str().to_string()))
+                .collect();
+            (text.trim_end() == line).then_some(())
+        });
+    };
+    on_match(&mut h, "needle 200");
+    let found = |h: &Harness| h.core().copy_mode.as_ref().map(|c| c.search.matches.len());
+    assert_eq!(found(&h), Some(200));
+    h.key("enter");
+    // On in the direction of the search, back again, and round from one end to the other.
+    h.type_text("nn");
+    on_match(&mut h, "needle 198");
+    h.type_text("NN");
+    on_match(&mut h, "needle 200");
+    h.type_text("N");
+    on_match(&mut h, "needle 1");
+    h.type_text("n");
+    on_match(&mut h, "needle 200");
+}
+
+#[test]
+fn a_pane_is_swapped_with_the_one_whose_label_is_pressed_or_clicked() {
+    let mut h = Harness::start("a_pane_is_swapped_with_the_one_whose_label_is_pressed_or_clicked");
+    let (left, middle) = split_in_two(&mut h);
+    h.key("ctrl+b");
+    h.key("%");
+    let right = h.wait_until("a third pane with focus", |core, _| {
+        let layout = core.layout.as_ref()?;
+        let focused = core.focused_pane?;
+        (layout.panes.len() == 3 && focused != middle).then_some(focused)
+    });
+    let order = |core: &super::AppCore| {
+        let mut panes = core.layout.as_ref()?.panes.clone();
+        panes.sort_by_key(|p| p.area.x);
+        Some(panes.iter().map(|p| p.pane).collect::<Vec<_>>())
+    };
+    let label = |h: &mut Harness, pane: PaneId| {
+        h.key("ctrl+b");
+        h.key("S");
+        h.wait_until("the labels", |core, _| {
+            core.pane_pick.as_ref()?.label_for(pane)
+        })
+    };
+    assert_eq!(order(h.core()), Some(vec![left, middle, right]));
+
+    // With Alt it is no label, and any other key ends the pick too.
+    let key = label(&mut h, left);
+    h.key(&format!("alt+{key}"));
+    assert!(h.core().pane_pick.is_none());
+
+    let key = label(&mut h, left);
+    h.type_in_program(&key.to_string());
+    h.wait_until("the outer panes swapped", |core, _| {
+        (order(core)? == [right, middle, left]).then_some(())
+    });
+    assert_eq!(h.core().focused_pane, Some(right));
+
+    label(&mut h, middle);
+    let (x, y, _, _) = h
+        .core()
+        .pane_origin_and_size(middle)
+        .expect("the middle pane");
+    h.click_scene_px(x + 5.0, y + 5.0);
+    h.wait_until("the first two swapped", |core, _| {
+        (order(core)? == [middle, right, left]).then_some(())
+    });
+    assert_eq!(h.core().focused_pane, Some(right));
+}
+
+#[test]
 fn a_binding_takes_every_spelling_of_a_key_and_a_misspelled_one_is_reported() {
     let mut h =
         Harness::start("a_binding_takes_every_spelling_of_a_key_and_a_misspelled_one_is_reported");
