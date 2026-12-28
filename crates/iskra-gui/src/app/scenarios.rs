@@ -9626,6 +9626,19 @@ fn wt_merge_brings_the_commits_over_and_leaves_no_worktree_or_branch() {
 }
 
 #[test]
+fn wt_merge_refuses_the_main_checkout_by_name() {
+    let repo = WtRepo::new("");
+    repo.ok("repo", &["add", "dev", "--headless"]);
+    let dev = repo.git("repo", &["rev-parse", "dev"]);
+    repo.commit("repo", "new", "from main\n");
+    for handle in ["repo", "main"] {
+        let (ok, out) = repo.run("repo", &["merge", handle, "--into", "dev"]);
+        assert!(!ok && out.contains("the main worktree"), "{handle}: {out}");
+        assert_eq!(repo.git("repo", &["rev-parse", "dev"]), dev, "{handle}");
+    }
+}
+
+#[test]
 fn wt_merge_into_the_branch_of_another_worktree_deletes_the_merged_one() {
     let repo = WtRepo::new("");
     repo.ok("repo", &["add", "dev", "--headless"]);

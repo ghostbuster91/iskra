@@ -1566,6 +1566,9 @@ fn cmd_wt_merge(socket: &Path, cwd: &Path, args: &[String]) -> Result<(), String
                 .ok_or_else(|| "current directory is not a secondary worktree".to_string())?
         }
     };
+    if wt.path == main_root {
+        return Err("refusing to merge the main worktree; pass another <handle>".to_string());
+    }
     let branch = wt
         .branch
         .clone()
