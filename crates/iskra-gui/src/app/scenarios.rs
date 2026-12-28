@@ -6897,8 +6897,7 @@ fn failed_commands_are_marked_and_can_be_jumped_to() {
     h.wait_line("held");
     h.key("ctrl+z");
     h.wait_prompt();
-    h.type_text("kill %1; wait\n");
-    h.wait_prompt();
+    h.run_line("kill %1; wait");
     h.type_text("(print two; exit 1)\n");
     h.wait_line("two");
     h.wait_until("a bar beside the second failure", |core, _| {

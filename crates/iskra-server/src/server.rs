@@ -14121,6 +14121,16 @@ mod tests {
         let script = "cd /dev; printf '\\033]7;file://localhost/dev\\007'; \
             printf '\\033]7;file://build-box.example/etc\\007READY'; read _";
         let watcher = watched_script(&srv, &mut ctl, script);
+        // Until its program is known to run, a pane is where it was to start. A process another
+        // test forks at the same time can hold that back.
+        crate::testing::wait_until("the pane's directory", || {
+            let ServerMsg::OverviewUpdate(sessions) = rpc(&mut ctl, &ClientMsg::GetOverview) else {
+                return None;
+            };
+            let mut panes = sessions.iter().flat_map(|s| &s.tabs).flat_map(|t| &t.panes);
+            let pane = panes.find(|p| p.id == watcher.pane)?;
+            (pane.cwd.as_deref() == Some("/dev")).then_some(())
+        });
         let split = ClientMsg::SplitPane {
             session: None,
             pane: Some(watcher.pane),
