@@ -832,8 +832,8 @@ fn parse_serve_stdin_line(
 
 /// `argv` with each `{name}` in its arguments replaced by the param of that name: text as it is,
 /// anything else as JSON. The command itself is never taken from a call. A param that is not
-/// given, or is `null`, is an error. An argument that is only a placeholder and would start with
-/// `-` gets a `--` before it, so a program does not read a caller's text as an option. After an
+/// given, or is `null`, is an error. An argument that starts with `-` only because of a text gets
+/// a `--` before it, so a program does not read a caller's text as an option. After an
 /// option it is an error: the `--` could be taken as the option's value, and the text as an option.
 fn expand_command(argv: &[String], params: &Value) -> Result<Vec<String>, String> {
     let mut missing = None;
@@ -846,7 +846,7 @@ fn expand_command(argv: &[String], params: &Value) -> Result<Vec<String>, String
             continue;
         }
         ended_options |= arg == "--";
-        let mut whole_text = false;
+        let mut has_text = false;
         let expanded = expand_placeholders(arg, |name| {
             validate_cap_name("param", name).ok()?;
             match params.get(name) {
@@ -855,13 +855,13 @@ fn expand_command(argv: &[String], params: &Value) -> Result<Vec<String>, String
                     None
                 }
                 Some(Value::String(s)) => {
-                    whole_text = arg.len() == name.len() + 2;
+                    has_text = true;
                     Some(s.clone())
                 }
                 Some(other) => Some(other.to_string()),
             }
         });
-        if whole_text && expanded.starts_with('-') && !ended_options {
+        if has_text && expanded.starts_with('-') && !arg.starts_with('-') && !ended_options {
             let before = &argv[i - 1];
             if before.starts_with('-') {
                 refused.get_or_insert_with(|| {
@@ -1485,6 +1485,19 @@ mod tests {
         assert_eq!(
             run("ed {path} {other}", json!({"path": "-rf", "other": "-x"})).unwrap(),
             ["ed", "--", "-rf", "-x"]
+        );
+        assert_eq!(
+            run(
+                "ed {path}:{line} -{path}",
+                json!({"path": "-rf", "line": 4})
+            )
+            .unwrap(),
+            ["ed", "--", "-rf:4", "--rf"]
+        );
+        assert_eq!(
+            run("ed -{path} {line}:x", json!({"path": "v", "line": -4})).unwrap(),
+            ["ed", "-v", "-4:x"],
+            "the command's own option, and a number"
         );
         assert_eq!(
             run("ed -- {path}", json!({"path": "-rf"})).unwrap(),
