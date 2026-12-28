@@ -457,6 +457,19 @@ return {
             .load("while true do xpcall(function() while true do end end, tostring) end")
             .unwrap_err();
         assert!(err.message.contains("ran too long"), "{}", err.message);
+        // Bounded, so that the test fails instead of hanging when `load` swallows the error.
+        for args in ["", ", 'name', 't', {}"] {
+            let reader = "function() while true do end end";
+            let err = dir
+                .load(&format!(
+                    "for _ = 1, 3 do load({reader}{args}) end return {{}}"
+                ))
+                .unwrap_err();
+            assert!(err.message.contains("ran too long"), "{}", err.message);
+        }
+        // Text that is wrong is still an answer, not an error.
+        dir.load("local f, e = load('x =')\nassert(not f and e)\nreturn {}")
+            .expect("a syntax error to handle");
     }
 
     #[test]

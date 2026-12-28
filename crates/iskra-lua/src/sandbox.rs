@@ -120,9 +120,9 @@ impl Shared {
 /// How often the budget hook runs, in VM instructions.
 const HOOK_INTERVAL: u32 = 10_000;
 
-/// Runs before the config, with the budget's "exhausted" flag as its argument. A `pcall` must
-/// not swallow the error that ends a config which ran too long, or `while true do pcall(f) end`
-/// would never end; and `load` takes source text only, because crafted bytecode can crash Lua.
+/// Runs before the config, with the budget's "exhausted" flag as its argument. A `pcall`, or a
+/// `load` that calls a function for its text, must not swallow the error that ends a config which
+/// ran too long, or `while true do pcall(f) end` would never end; and `load` takes source text only, because crafted bytecode can crash Lua.
 const PRELUDE: &str = r##"
 local exhausted = ...
 local raw_pcall, raw_xpcall, raw_load, error, select = pcall, xpcall, load, error, select
@@ -133,8 +133,8 @@ end
 pcall = function(...) return pass(raw_pcall(...)) end
 xpcall = function(...) return pass(raw_xpcall(...)) end
 load = function(chunk, name, _, ...)
-  if select("#", ...) > 0 then return raw_load(chunk, name, "t", ...) end
-  return raw_load(chunk, name, "t")
+  if select("#", ...) > 0 then return pass(raw_load(chunk, name, "t", ...)) end
+  return pass(raw_load(chunk, name, "t"))
 end
 "##;
 
