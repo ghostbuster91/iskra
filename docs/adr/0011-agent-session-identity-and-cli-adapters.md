@@ -40,6 +40,10 @@ id and the right argv.
    reusing the `iskra wt` worktree code. The GUI only runs the CLI and shows its outcome.
 5. **No keystroke injection into an agent TUI.** First prompts travel as argv. Delivery into an
    existing pane uses `SendText { bracketed: true, refuse_if_waiting: true }`.
+   *(Amended 2026-12-28: with two exceptions, both only when the user asks for it. `iskra wt finish`
+   types the slash command `/iskra:merge` and Enter.
+   `iskra handoff --submit` presses Enter after the paste. Both refuse an agent that waits for an
+   answer.)*
 
 ## Consequences
 
