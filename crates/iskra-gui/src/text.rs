@@ -531,7 +531,7 @@ impl TextEngine {
             // Single-pass scan for the dominant case: contiguous printable ASCII without adjacent
             // ligature operators or spacer cells. Avoids populating `run_text` and `byte_to_col`.
             let mut ascii_fast = true;
-            let mut prev_lig = false;
+            let mut prev = 0;
             while col < cols {
                 let c = &row_cells[col];
                 let cw = c.width();
@@ -555,11 +555,10 @@ impl TextEngine {
                 }
                 if ascii_fast {
                     if bytes.len() == 1 && (ASCII_MIN..=ASCII_MAX).contains(&bytes[0]) {
-                        let is_lig = is_ligature_punct(bytes[0]);
-                        if is_lig && prev_lig {
+                        if LIGATING_PAIRS[usize::from(prev)] >> bytes[0] & 1 != 0 {
                             ascii_fast = false;
                         }
-                        prev_lig = is_lig;
+                        prev = bytes[0];
                     } else {
                         ascii_fast = false;
                     }
@@ -1117,9 +1116,41 @@ fn builtin_glyph_char(cell: &Cell) -> Option<char> {
     builtin.then_some(ch)
 }
 
+/// Whether `a` followed by `b` can be (part of) a ligature in fonts such as JetBrains Mono and Fira
+/// Code: any two operators, and the pairs with a delimiter in them that these fonts have.
+const fn may_ligate(a: u8, b: u8) -> bool {
+    (is_ligature_punct(a) && is_ligature_punct(b))
+        || matches!(
+            (a, b),
+            (b'#', b'(' | b'[' | b'_' | b'{')
+                | (b'>' | b'|', b']')
+                | (b'@' | b'|' | b'_', b'_')
+                | (b'_', b'|')
+                | (b'[', b'<' | b'|')
+                | (b']', b'#')
+                | (b'{', b'{' | b'|')
+                | (b'|' | b'}', b'}')
+                | (b';', b';')
+                | (b'`', b'`')
+        )
+}
+
+/// [`may_ligate`] for every pair: bit `b` of entry `a`. The scan of a row asks it for each cell.
+static LIGATING_PAIRS: [u128; 128] = {
+    let mut pairs = [0; 128];
+    let mut i = 0;
+    while i < 128 * 128 {
+        let (a, b) = (i / 128, i % 128);
+        if may_ligate(a as u8, b as u8) {
+            pairs[a] |= 1 << b;
+        }
+        i += 1;
+    }
+    pairs
+};
+
 /// Operator characters that commonly participate in JetBrains Mono / Fira Code ligatures.
-/// Delimiters like `()`, `{}`, `[]`, `,`, `;`, `"`, `'`, `_` do not form ligatures with each other.
-fn is_ligature_punct(b: u8) -> bool {
+const fn is_ligature_punct(b: u8) -> bool {
     matches!(
         b,
         b'!' | b'#'
@@ -1145,21 +1176,12 @@ fn is_ligature_punct(b: u8) -> bool {
 }
 
 /// Returns `true` when every byte is printable ASCII (`0x21..=0x7E`) and there are no adjacent
-/// operator characters that could form a programming ligature (`->`, `!=`, `===`, `::`, `//`, etc.).
+/// characters that could form a programming ligature (`->`, `!=`, `===`, `::`, `#[`, etc.).
 #[cfg(test)]
 fn is_ascii_fast_run(s: &str) -> bool {
-    let mut prev_op = false;
-    for &b in s.as_bytes() {
-        if !(ASCII_MIN..=ASCII_MAX).contains(&b) {
-            return false;
-        }
-        let is_op = is_ligature_punct(b);
-        if is_op && prev_op {
-            return false;
-        }
-        prev_op = is_op;
-    }
-    true
+    let bytes = s.as_bytes();
+    bytes.iter().all(|b| (ASCII_MIN..=ASCII_MAX).contains(b))
+        && !bytes.windows(2).any(|p| may_ligate(p[0], p[1]))
 }
 
 /// Returns `Some(ch)` when `s` is a single Unicode scalar (e.g. `│`, `󰈔`, `ą`) or a repetition of
@@ -1460,6 +1482,8 @@ mod tests {
         assert!(!is_ascii_fast_run("a->b"));
         assert!(!is_ascii_fast_run("!="));
         assert!(!is_ascii_fast_run("==="));
+        assert!(!is_ascii_fast_run("#[test]"));
+        assert!(!is_ascii_fast_run("a;;"));
         assert!(!is_ascii_fast_run("zażółć"));
         assert!(!is_ascii_fast_run("───┬───"));
         assert_eq!(single_or_repeated_non_ligature_char("│"), Some('│'));
@@ -1547,6 +1571,30 @@ mod tests {
             out.len()
         };
         assert_eq!(glyphs("🇪🇪"), glyphs("🇪🇺"));
+    }
+
+    /// With whatever font is installed; one without ligatures passes too.
+    #[test]
+    fn two_punctuation_characters_are_drawn_as_the_font_shapes_them() {
+        let mut text = TextEngine::new(14.0, 1.0);
+        let fg = Rgb::new(255, 255, 255);
+        let punctuation: Vec<char> = ('!'..='~').filter(char::is_ascii_punctuation).collect();
+        let mut wrong = Vec::new();
+        for &a in &punctuation {
+            for &b in &punctuation {
+                let pair = format!("{a}{b}");
+                let mut shaped = Vec::new();
+                text.shape_grid_run_relative(&pair, &[0, 1], (false, false), [1.0; 4], &mut shaped);
+                let mut drawn = Vec::new();
+                let row = [make_cell(a, fg), make_cell(b, fg)];
+                text.shape_row_cached(0, 0, &row, 0.0, 0.0, &mut drawn);
+                let shaped = shaped.iter().map(|g| (g.entry.x, g.entry.y));
+                if !drawn.iter().map(|g| (g.entry.x, g.entry.y)).eq(shaped) {
+                    wrong.push(pair);
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:?} in {}", text.family_name());
     }
 
     #[test]
