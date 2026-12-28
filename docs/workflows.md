@@ -1065,6 +1065,10 @@ panes = [
 ]
 ```
 
+A project's `.iskra.toml` can start commands, so iskra uses it only after you have read it and run
+`iskra trust` in that directory. Every change to the file, a `git pull` included, needs that again; until
+then `iskra wt add`, `iskra wt merge` and `iskra layout-apply` stop and say so. `iskra untrust` takes it back.
+
 `<agent>` is the pane that runs the agent. `iskra fork --wt` and `iskra handoff --wt` need a layout that
 has one: the forked session or the brief goes to it.
 

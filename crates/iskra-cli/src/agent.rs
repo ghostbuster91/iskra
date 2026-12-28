@@ -1448,8 +1448,15 @@ pub fn run_review(socket: &Path, args: &[String]) -> Result<(), CliError> {
     let cwd_path = Path::new(&cwd);
     let top = toplevel(cwd_path).map_err(|_| format!("{cwd} is not inside a git repository"))?;
     let mut cfg = load_config()?;
-    // Apply trusted project `.iskra.toml` if present (ignore untrusted or absent project configs).
-    let _ = cfg.apply_project_override_trusted(&top.join(".iskra.toml"));
+    // A review needs nothing from an `.iskra.toml`, so it goes on without one that is not trusted.
+    match cfg.apply_project_override_trusted(&top.join(".iskra.toml")) {
+        Ok(warnings) => {
+            for w in warnings {
+                eprintln!("iskra project config warning: {w}");
+            }
+        }
+        Err(e) => eprintln!("iskra: reviewing without the project config: {e}"),
+    }
     let scope = scope.unwrap_or(if is_linked_worktree(cwd_path) {
         ReviewScope::Branch
     } else {

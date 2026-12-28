@@ -12125,7 +12125,12 @@ fn fork_review_and_handoff_start_the_other_agent_with_what_it_needs() {
     assert_eq!(read("added").as_deref(), Some("new\n"));
     assert_eq!(repo.branches("repo"), ["main", "try"]);
 
-    run(&["review", &pane, "--agent", "stand-in"]);
+    // Without a project config that nobody has trusted, and it says so.
+    let project = repo.at("repo/.iskra.toml");
+    std::fs::write(&project, "[worktree]\nbase_branch = \"main\"\n").expect("write .iskra.toml");
+    let out = run(&["review", &pane, "--agent", "stand-in"]);
+    assert!(out.contains("`iskra trust "), "{out}");
+    std::fs::remove_file(&project).expect("remove .iskra.toml");
     let (dir, what, rest) = started();
     assert_eq!((dir.as_str(), what.as_str()), (checkout.as_str(), "review"));
     assert!(rest.contains("`git diff HEAD`"), "{rest}");
