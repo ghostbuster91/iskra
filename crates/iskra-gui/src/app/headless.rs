@@ -1021,18 +1021,21 @@ impl Harness {
             }
         }
         let core = &mut self.state.core;
-        let modifier_key = |modifier| KeyInput::new(modifier, None, None);
+        let modifier_key =
+            |modifier, action| compositor_key(InputMods::default(), modifier, None, action);
         for &(modifier, down) in &held {
-            core.handle_key_tagged(modifier_key(modifier), WireKeyAction::Press, "(headless)");
+            let press = WireKeyAction::Press;
+            core.handle_key_tagged(modifier_key(modifier, press), press, "(headless)");
             core.on_modifiers(down);
         }
         for &action in actions {
-            let input = KeyInput::new(key, ch, ch.map(String::from));
+            let input = compositor_key(mods, key, ch, action);
             core.handle_key_tagged(input, action, "(headless)");
         }
         for i in (0..held.len()).rev() {
             let (modifier, _) = held[i];
-            core.handle_key_tagged(modifier_key(modifier), WireKeyAction::Release, "(headless)");
+            let release = WireKeyAction::Release;
+            core.handle_key_tagged(modifier_key(modifier, release), release, "(headless)");
             let up = i
                 .checked_sub(1)
                 .map_or_else(InputMods::default, |j| held[j].1);
@@ -1144,7 +1147,41 @@ fn at_shell_prompt(core: &AppCore, pane: PaneId) -> bool {
     before.ends_with("$ ") || before.ends_with("# ")
 }
 
-/// `"ctrl+shift+h"` → modifiers, physical key and the text it types (none with Ctrl/Alt/Logo).
+/// What the Wayland shell (`wayland/keys.rs`) makes of the key a US layout has at `key`, where it
+/// is for `ch` with the Shift state in `mods`.
+fn compositor_key(mods: InputMods, key: Key, ch: Option<char>, action: WireKeyAction) -> KeyInput {
+    let layout_char = ch.filter(|c| !mods.shift || c.is_alphabetic());
+    let text = (action != WireKeyAction::Release).then(|| xkb_text(mods, key, ch));
+    KeyInput {
+        ctrl_char: ch.filter(|c| matches!(c, ' '..='~')),
+        ..KeyInput::new(key, layout_char, text)
+    }
+}
+
+/// The text libxkbcommon gives for a key, empty when it types nothing. Alt and Super do not
+/// change it; Ctrl makes a control character where there is one.
+fn xkb_text(mods: InputMods, key: Key, ch: Option<char>) -> String {
+    let typed = match key {
+        Key::Enter => Some('\r'),
+        Key::Tab if !mods.shift => Some('\t'),
+        Key::Escape => Some('\x1b'),
+        Key::Backspace => Some('\x08'),
+        Key::Delete => Some('\x7f'),
+        _ => ch,
+    };
+    let text = typed.map(|c| match c {
+        '@'..='~' | ' ' if mods.ctrl => char::from(c as u8 & 0x1f),
+        '2' if mods.ctrl => '\0',
+        '3'..='7' if mods.ctrl => char::from(c as u8 - b'3' + 0x1b),
+        '8' if mods.ctrl => '\x7f',
+        '/' if mods.ctrl => '\x1f',
+        c => c,
+    });
+    text.map(String::from).unwrap_or_default()
+}
+
+/// `"ctrl+shift+h"` → modifiers, physical key and the character it is for, whatever Ctrl or Alt
+/// make of it (none for a named key).
 fn parse_chord(chord: &str) -> (InputMods, Key, Option<char>) {
     let mut mods = InputMods::default();
     // Handle literal `+` ("+") and modified `+` ("ctrl++", "ctrl+shift++") without producing
@@ -1200,14 +1237,9 @@ fn parse_chord(chord: &str) -> (InputMods, Key, Option<char>) {
     let (key, needs_shift) =
         us_key(ch).unwrap_or_else(|| panic!("no US key for {ch:?} in chord {chord:?}"));
     mods.shift |= needs_shift;
-    let typed = if mods.ctrl || mods.alt || mods.logo {
-        None
-    } else if mods.shift {
-        Some(ch.to_ascii_uppercase())
-    } else {
-        Some(ch)
-    };
-    (mods, key, typed)
+    let shifted = (' '..='~').find(|c| us_key(*c) == Some((key, true)));
+    let typed = shifted.filter(|_| mods.shift).unwrap_or(ch);
+    (mods, key, Some(typed))
 }
 
 /// The US-layout key that types `ch`, and whether it needs Shift.
@@ -1303,12 +1335,35 @@ mod tests {
         assert!(mods.ctrl);
         assert!(mods.shift);
         assert_eq!(key, Key::Equal);
-        assert_eq!(ch, None);
+        assert_eq!(ch, Some('+'));
 
         let (mods, key, ch) = parse_chord("+");
         assert!(!mods.ctrl);
         assert!(mods.shift);
         assert_eq!(key, Key::Equal);
         assert_eq!(ch, Some('+'));
+    }
+
+    #[test]
+    fn a_chord_comes_with_the_text_xkb_gives_it() {
+        for (chord, text) in [
+            ("a", "a"),
+            ("shift+a", "A"),
+            ("shift+1", "!"),
+            ("alt+a", "a"),
+            ("ctrl+b", "\x02"),
+            ("ctrl+shift+b", "\x02"),
+            ("ctrl+/", "\x1f"),
+            ("enter", "\r"),
+            ("backspace", "\x08"),
+            ("shift+tab", ""),
+            ("left", ""),
+        ] {
+            let (mods, key, ch) = parse_chord(chord);
+            let pressed = compositor_key(mods, key, ch, WireKeyAction::Press);
+            assert_eq!(pressed.utf8.as_deref(), Some(text), "{chord}");
+            let released = compositor_key(mods, key, ch, WireKeyAction::Release);
+            assert_eq!(released.utf8, None, "{chord}");
+        }
     }
 }
