@@ -2339,9 +2339,17 @@ branch refs/heads/feat/auth
         // What decides where it is merged is there already.
         assert_eq!(merge_target(&repo, "feat").as_deref(), Some("dev"));
 
+        // A process that another test forks can hold a copy of a lock for a moment longer.
+        fn unlocked<T>(try_it: impl Fn() -> Result<T, String>) -> T {
+            iskra_server::testing::wait_until("the lock on the setup", || match try_it() {
+                Err(e) if e.contains("still setting up") => None,
+                other => Some(other.unwrap()),
+            })
+        }
+
         // Another iskra that is still at it is left alone.
         let wt = repo.with_file_name("wts").join("feat");
-        let running = SetupPending::start(&wt).unwrap();
+        let running = unlocked(|| SetupPending::start(&wt));
         let err = add().err().expect("the setup is running");
         assert!(err.contains("still setting up"), "{err}");
         drop(running);
@@ -2352,10 +2360,10 @@ branch refs/heads/feat/auth
             log.lines().count()
         };
         assert_eq!(hooks_ran(), 1);
-        assert_eq!(add().unwrap().path, wt);
+        assert_eq!(unlocked(add).path, wt);
         assert_eq!(hooks_ran(), 2);
         assert!(wt.join("local.env").exists());
-        add().unwrap();
+        unlocked(add);
         assert_eq!(hooks_ran(), 2);
         let _ = std::fs::remove_dir_all(repo.parent().unwrap());
     }

@@ -531,8 +531,8 @@ impl Harness {
             .find(|e| matches!(e, PlatformEffect::SetCursor(_)))
     }
 
-    /// Pump until `probe` returns `Some`, failing the test with the screen and the effects so
-    /// far after [`WAIT_TIMEOUT`]. `what` completes "timed out waiting for …".
+    /// Pump until `probe` returns `Some`, failing the test with the screen and the transcript
+    /// so far after [`WAIT_TIMEOUT`]. `what` completes "timed out waiting for …".
     pub fn wait_until<T>(
         &mut self,
         what: &str,
@@ -547,9 +547,9 @@ impl Harness {
             if Instant::now() >= deadline {
                 let _ = writeln!(self.transcript, "TIMEOUT waiting for {what}");
                 panic!(
-                    "timed out waiting for {what}\n--- screen ---\n{}\n--- effects ---\n{:#?}",
+                    "timed out waiting for {what}\n--- screen ---\n{}\n--- transcript ---\n{}",
                     self.screen(),
-                    self.effects
+                    self.transcript
                 );
             }
             self.pump();

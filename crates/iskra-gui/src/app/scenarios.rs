@@ -2144,6 +2144,9 @@ fn an_agent_asking_for_permission_notifies_and_can_be_approved_from_the_notifica
         notification.actions.iter().any(|(key, _)| key == "approve"),
         "a permission prompt offers Approve: {notification:?}"
     );
+    h.wait_screen("the shell back at its prompt", |screen| {
+        screen.trim_end().ends_with("\nISKRA_P>")
+    });
 
     // The harness answered as the notification service would, with id 1. Approving sends the
     // agent's approve key ("1" for claude-code) to the pane, which here is still the shell.
@@ -2312,7 +2315,7 @@ fn keys_and_the_palette_jump_to_the_ends_of_scrollback_and_scroll_by_a_set_amoun
 fn become_agent(h: &mut Harness, state: &str) -> TabId {
     let agent = h.core().focused_pane.expect("a focused pane");
     h.type_text(&format!(
-        "printf '\\033]7501;state={state}:app=claude-code\\033\\\\\\033[?2004h'; cat\n"
+        "(printf '\\033]7501;state={state}:app=claude-code\\033\\\\\\033[?2004h'; cat)\n"
     ));
     h.wait_until("the server to report the agent", |core, _| {
         let layout = core.layout.as_ref()?;
@@ -2373,10 +2376,11 @@ fn notes_on_an_agent_reply_go_back_to_it_in_one_paste() {
     };
     // A stand-in agent that replies with two claims and asks a question. Once answered (any
     // line), it reports `done` and echoes what it is sent.
+    // It is one program: between two commands the pane would be back at its shell.
     h.type_text(concat!(
-        "printf '\\033]7501;state=blocked:kind=question:app=claude-code\\033\\\\\\033[?2004h'; ",
+        "(printf '\\033]7501;state=blocked:kind=question:app=claude-code\\033\\\\\\033[?2004h'; ",
         "printf 'claim-alpha\\nclaim-beta\\n'; read x; ",
-        "printf '\\033]7501;state=done:app=claude-code\\033\\\\'; cat\n",
+        "printf '\\033]7501;state=done:app=claude-code\\033\\\\'; cat)\n",
     ));
     h.wait_line("claim-beta");
     h.wait_until("the agent waiting on its question", |core, _| {
