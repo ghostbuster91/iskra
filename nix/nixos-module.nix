@@ -79,8 +79,8 @@ in
       tui = {
         enable = lib.mkEnableOption ''
           the `iskra-tui` plugin as well: Claude opens TUIs and live dashboards it writes as
-          json-render specs in a pane beside its own, and reads and presses them over MCP. It
-          brings Node.js 24 into the wrapper's closure
+          json-render specs in a pane beside its own, and reads and presses them through
+          `iskra pane`. It brings Node.js 24 into the wrapper's closure
         '';
 
         package = lib.mkOption {
