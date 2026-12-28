@@ -1555,7 +1555,7 @@ hosts = ["build-box", "gpu"]          # connected in the background when the win
   made from the switcher or the palette's `Session: New Session…` goes to the host its row or
   `host:name` names. Everything else acts on the host on screen: other new sessions, `Open Project…`, fork, review, handoff and `wt finish`
   (run on that host), send-to-agent (only to an agent on the same host) and Lua actions (each run
-  stays with the host it started on). Agent notifications name the host (`box:work`).
+  stays with the host it started on, but `iskra.action_run` acts on what is on screen, as a key would). Agent notifications name the host (`box:work`).
 - **What a host that is not on screen cannot do:** its programs cannot open an `iskra input` /
   `iskra pick` prompt in the window, set the clipboard (OSC 52), or raise an OSC 9/777
   notification; they reach you through their agent status, the attention queue and

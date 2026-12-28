@@ -406,7 +406,8 @@ function iskra.action(name, spec) end
 ---@return iskra.Pane
 function iskra.pane(id) end
 
----Run a built-in action, as a key bound to it would (`"toggle_sidebar"`, `"equalize"`, ...).
+---Run a built-in action, as a key bound to it would (`"toggle_sidebar"`, `"equalize"`, ...): on what
+---the window shows by then, also when that is a session of another host than the run started on.
 ---@param name string
 function iskra.action_run(name) end
 
