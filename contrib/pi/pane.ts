@@ -53,7 +53,7 @@ export function servePane(pi: ExtensionAPI) {
 				return;
 			}
 			const queued = !ctx.isIdle();
-			pi.sendUserMessage(text, { deliverAs: "followUp" });
+			pi.sendUserMessage(text, { deliverAs: queued ? "followUp" : undefined });
 			send({ id, result: { queued } });
 		} catch (error) {
 			send({ id, error: String(error) });

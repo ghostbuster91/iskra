@@ -13010,9 +13010,9 @@ fn pi_reports_its_status_conversation_and_turns() {
     wait_agent_state(&mut h, pane, WireAgentState::Waiting);
     h.key("ctrl+b");
     h.key("c");
-    h.wait_until("a second tab with focus", |core, _| {
+    let other_pane = h.wait_until("a second tab with focus", |core, _| {
         let layout = core.layout.as_ref()?;
-        (layout.tabs.len() == 2 && layout.focused_pane != pane).then_some(())
+        (layout.tabs.len() == 2 && layout.focused_pane != pane).then_some(layout.focused_pane)
     });
     assert!(run(&["attention", "--json"]).contains(r#""app":"pi""#));
     let waiting = h
@@ -13081,6 +13081,26 @@ fn pi_reports_its_status_conversation_and_turns() {
     iskra_server::testing::wait_until("the conversation to end", || {
         conversation(&server, pane).is_none().then_some(())
     });
+
+    // Even after Pi exits (leaving no live session or status app), handoff still uses its kept turns.
+    let run_dir = dir.join("run");
+    std::fs::create_dir(&run_dir).expect("create run dir");
+    let env = vec![("XDG_RUNTIME_DIR", run_dir.display().to_string())];
+    let other = other_pane.0.to_string();
+    run(&["send", &other, &format!("{exports}; pi"), "--enter"]);
+    wait_pi_conversation(&server, other_pane, "");
+    let (code, out) = run_cli_in(
+        &server,
+        &dir,
+        &env,
+        &["handoff", &target, "--to-pane", &other, "--json"],
+    );
+    assert_eq!(code, Some(0), "{out}");
+    let made: serde_json::Value = serde_json::from_str(&out).expect("JSON");
+    let brief =
+        std::fs::read_to_string(made["brief"].as_str().expect("brief path")).expect("read brief");
+    assert!(brief.contains("## Reply"), "{brief}");
+    assert!(!brief.contains("Last screen"), "{brief}");
 }
 
 #[test]
@@ -13237,12 +13257,35 @@ fn pi_is_back_in_its_conversation_after_a_restart() {
         let (code, out) = run_cli(server, None, &["send", &target, text, "--enter"]);
         assert_eq!(code, Some(0), "{out}");
     };
-    send(&server, "pi");
+    let pid_file = home.path().join("pi.pid");
+    send(
+        &server,
+        &format!("sh -c 'echo $$ > \"{}\"; exec pi'", pid_file.display()),
+    );
     let id = wait_pi_conversation(&server, pane, "");
     send(&server, "remember me");
     server.wait_capture_contains(pane, "• to remember me");
 
-    // Pi is told to end with the daemon. The user did not quit it, so it does not say so.
+    // Simulate logout: SIGTERM hits Pi moments before the daemon stops. The extension must see the
+    // signal before Pi's shutdown handler runs so it does not clear the conversation.
+    let pid = std::fs::read_to_string(&pid_file)
+        .expect("read pi pid")
+        .trim()
+        .to_string();
+    let status = std::process::Command::new("kill")
+        .args(["-TERM", &pid])
+        .status()
+        .expect("send SIGTERM to pi");
+    assert!(status.success(), "kill -TERM {pid}: {status}");
+    iskra_server::testing::wait_until("pi to exit on SIGTERM", || {
+        (!std::path::Path::new(&format!("/proc/{pid}")).exists()).then_some(())
+    });
+    assert_eq!(
+        conversation(&server, pane).map(|s| s.id),
+        Some(id.clone()),
+        "SIGTERM must not clear the conversation while the daemon is still running"
+    );
+
     server.restart();
     let mut h =
         Harness::start_with_server("pi_is_back_in_its_conversation_after_a_restart", server);

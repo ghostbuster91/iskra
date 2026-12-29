@@ -50,8 +50,8 @@ function reportSession(pi: ExtensionAPI) {
 
 	// Pi shuts down in the same way when it is told to end or loses its terminal as when the user
 	// quits. Only the user ends a conversation: after a reboot, or when the daemon goes, `iskra
-	// resume` is to bring it back. Pi has handlers for all of these, so more listeners keep nothing
-	// from happening, and they run before Pi gets to `session_shutdown`.
+	// resume` is to bring it back. Pi has handlers for all of these, so prepending keeps nothing
+	// from happening and ensures `killed` is set before Pi's own handler runs `session_shutdown`.
 	let killed = false;
 	const onKilled = () => {
 		killed = true;
@@ -66,8 +66,8 @@ function reportSession(pi: ExtensionAPI) {
 		// Without a file (`--no-session`) there is nothing to fork or resume.
 		if (ctx.mode !== "tui" || !file) return;
 		id = ctx.sessionManager.getSessionId();
-		for (const signal of signals) process.on(signal, onKilled);
-		for (const stream of streams) stream.on("error", onKilled);
+		for (const signal of signals) process.prependListener(signal, onKilled);
+		for (const stream of streams) stream.prependListener("error", onKilled);
 		const session = ["--app", "pi", "--id", id, "--transcript", file, "--cwd", ctx.cwd];
 		iskra(["set-agent-session", ...session, "--owner", owner]);
 	});
@@ -118,7 +118,9 @@ function reportTurns(pi: ExtensionAPI) {
 	pi.on("message_end", (event) => {
 		if (!open || event.message.role !== "assistant") return;
 		stopReason = event.message.stopReason;
-		reply = textOf(event.message.content, "") || reply;
+		if (stopReason !== "aborted" && stopReason !== "error") {
+			reply = textOf(event.message.content, "\n\n") || reply;
+		}
 	});
 
 	// Not `agent_end`: after that one Pi may still try again, compact, or go on with a queued
@@ -164,7 +166,7 @@ function reportEdits(pi: ExtensionAPI) {
 			iskra(["set-status", "clear", "--id", "still-working"]);
 		}
 
-		if (event.isError || typeof event.input.path !== "string") return;
+		if (event.isError || typeof event.input?.path !== "string") return;
 		const path = resolve(ctx.cwd, event.input.path.replace(/^~(?=\/)/, homedir()));
 		let lines: [number, number];
 		if (event.toolName === "write") {

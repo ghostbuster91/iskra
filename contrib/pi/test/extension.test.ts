@@ -133,8 +133,8 @@ test("ends the conversation when the user quits, and only then", async () => {
 	const ended = ["--clear", "--id", ID, "--owner", PID];
 	assert.deepEqual((await callsOf("set-agent-session")).at(-1), ended);
 
-	// Told to end, or without its terminal: only what the extension listens with is called, since
-	// the test runner has listeners of its own that end it.
+	// Told to end, or without its terminal: the extension's listener must come before Pi's own,
+	// so even a synchronous `session_shutdown` from Pi's handler sees `killed` and skips `--clear`.
 	const sources: [EventEmitter, string][] = [
 		[process, "SIGTERM"],
 		[process, "SIGHUP"],
@@ -145,8 +145,10 @@ test("ends the conversation when the user quits, and only then", async () => {
 		rmSync(log, { force: true });
 		const before = source.listeners(event);
 		const killed = await start();
-		const added = source.listeners(event).filter((listener) => !before.includes(listener));
+		const listeners = source.listeners(event);
+		const added = listeners.filter((listener) => !before.includes(listener));
 		assert.equal(added.length, 1, event);
+		assert.equal(listeners[0], added[0], `${event} listener must be prepended ahead of Pi's`);
 		added[0]();
 		await killed.emit("session_shutdown", { reason: "quit" });
 		assert.equal((await callsOf("set-agent-session")).length, 1, event);
@@ -233,6 +235,29 @@ test("a run that was stopped, failed or said nothing leaves no reply", async () 
 		await settled();
 	});
 	assert.deepEqual(retried, [["--end", "--app", "pi", "--stdin", "All of it."]]);
+	// An errored partial reply must not leak if a retry finishes with no text.
+	const retriedSilent = await outcome(async () => {
+		await assistant("Half a rep", "error");
+		await emit("agent_end", { messages: [] });
+		await assistant("", "stop");
+		await settled();
+	});
+	assert.deepEqual(retriedSilent, [["--abort"]]);
+	// Multiple text blocks in one assistant message stay separated.
+	const multiBlock = await outcome(async () => {
+		await emit("message_end", {
+			message: {
+				role: "assistant",
+				content: [
+					{ type: "text", text: "First." },
+					{ type: "text", text: "Second." },
+				],
+				stopReason: "stop",
+			},
+		});
+		await settled();
+	});
+	assert.deepEqual(multiBlock, [["--end", "--app", "pi", "--stdin", "First.\n\nSecond."]]);
 	const left = await outcome(() => emit("session_shutdown", { reason: "quit" }));
 	assert.deepEqual(left, [["--abort"]]);
 });
@@ -274,6 +299,7 @@ test("shows what Pi edits in the editor beside it", async () => {
 	await write("/tmp/b.txt", "1\n2\n3\n");
 	await write("~/c.txt", "x\n".repeat(100));
 	await emit("tool_result", { toolName: "read", isError: false, input: { path: "d" } });
+	await emit("tool_result", { toolName: "custom", isError: false, input: undefined });
 
 	const at = (path: string, from: string, to: string) =>
 		["reveal", path, "--line", from, "--end-line", to, "--flash"];
@@ -336,6 +362,21 @@ test("shows its state on the pane and takes prompts there until the session clos
 		{ id: 2, code: "invalid_params", error: "`text` must be a prompt" },
 		{ id: 3, result: null },
 	]);
+
+	// When idle, `prompt` sends directly without `followUp`.
+	rmSync(bridgeLog, { force: true });
+	process.env.FAKE_CALLS = call(4, "prompt", { text: "now" });
+	let gotPrompt: () => void = () => {};
+	const prompted = new Promise<void>((resolve) => {
+		gotPrompt = resolve;
+	});
+	const idlePi = load();
+	idlePi.onUserMessage = () => gotPrompt();
+	const idleCtx = contextOf(session({ idle: true }));
+	await idlePi.emit("session_start", { reason: "startup" }, idleCtx);
+	await prompted;
+	await idlePi.emit("session_shutdown", { reason: "quit" });
+	assert.deepEqual(idlePi.sent, [{ text: "now", options: { deliverAs: undefined } }]);
 });
 
 test("an iskra that fails or hangs does not disturb Pi", async () => {
