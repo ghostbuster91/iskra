@@ -1,0 +1,10 @@
+{
+  "iskra": {
+    "PreInvocation": [
+      { "type": "command", "command": "./hooks/report.sh", "timeout": 5 }
+    ],
+    "Stop": [
+      { "type": "command", "command": "./hooks/report.sh", "timeout": 5 }
+    ]
+  }
+}

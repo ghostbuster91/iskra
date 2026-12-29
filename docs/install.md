@@ -88,7 +88,7 @@ The binaries land in `target/release/`. Run them from the dev shell, which provi
 
 ## Integrations
 
-The integrations are shipped in `contrib/` and installed into the `iskra` Nix package (`$out/share/zsh/plugins/iskra/`, `$out/share/iskra/claude-plugin/`, `$out/share/iskra/pi-extension/`, `$out/share/iskra/nvim/`, `$out/share/iskra/shaders/`). Full details and manual hook configs live in [docs/workflows.md](workflows.md).
+The integrations are shipped in `contrib/` and installed into the `iskra` Nix package (`$out/share/zsh/plugins/iskra/`, `$out/share/iskra/claude-plugin/`, `$out/share/iskra/pi-extension/`, `$out/share/iskra/agy-plugin/`, `$out/share/iskra/nvim/`, `$out/share/iskra/shaders/`). Full details and manual hook configs live in [docs/workflows.md](workflows.md).
 
 ### Shell integration (zsh)
 
@@ -123,6 +123,13 @@ For [Pi](https://pi.dev) 1.1 or later, which reports its status by itself: turns
 - **NixOS:** `programs.iskra.pi.enable = true`; `programs.iskra.pi.tui.enable = true` adds the skill for agent-made TUIs, with Node.js 24.
 - **Home Manager / Nix:** list `inputs.iskra.packages.<system>.pi-extension` (or `${iskra}/share/iskra/pi-extension`) under `extensions` in `~/.pi/agent/settings.json`. It calls that build's `iskra`; `ISKRA_BIN` overrides it.
 - **Non-Nix:** `pi install /path/to/iskra/contrib/pi`.
+
+### Antigravity CLI plugin
+
+For `agy`, which reports its status by itself: the conversation (`resume`) and clean turns (`handoff`, `iskra capture --last-turn`). It also needs an adapter in `config.toml`. Details are in [docs/workflows.md §4.9](workflows.md#49-antigravity-cli-plugin).
+
+- **Home Manager / Nix:** link `${inputs.iskra.packages.<system>.agy-plugin}/hooks.json` to `~/.gemini/config/hooks.json`.
+- **Non-Nix:** `agy plugin install /path/to/iskra/contrib/agy`; needs `jq`.
 
 ### Neovim shims
 

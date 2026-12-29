@@ -78,3 +78,18 @@ resuming after a restart of the daemon were then tried in Pi 1.6.0, with a scrip
   of the last one, or a long run would count as stalled.
 - Pi asks for no permission of its own, and the dialogs of its extensions have no common key, so it has no
   built-in approval keys.
+
+## Antigravity CLI (added 2026-12-29)
+
+`contrib/agy` is a hook for `agy` that calls the generic verbs `set-agent-session` and `set-turn`; it is no
+built-in agent, only an adapter in the user's config. Facts from its bundled docs and from runs of agy 1.5.16:
+
+- `SessionStart` is not sent for a conversation that is opened again, and there is no event for its end. So
+  `PreInvocation` reports the conversation at each prompt, with agy as the owner
+  ([ADR-0037](0037-conversations-resumed-after-a-restore.md)), whose exit ends it.
+- `PreInvocation` comes before every call of the model; `invocationNum` is 0 at the first of a turn. A cancelled
+  run sends no `Stop`.
+- Subagents run the same hooks in the same process, with a `conversationId` of their own and an empty
+  `lastUserInput`. That is how the hook tells them apart.
+- agy trusts exact paths, so `iskra-cli` (`agy.rs`) carries the trust of a checkout into its new worktrees, as it
+  does direnv's.
