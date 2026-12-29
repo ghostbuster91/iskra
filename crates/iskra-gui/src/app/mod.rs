@@ -40,7 +40,7 @@ mod open;
 #[cfg(test)]
 mod scenarios;
 
-use crate::agent_cli::{AgentCliDone, AgentCliKind, AgentCliOutcome, CliRunner};
+use crate::agent_cli::{AgentCliDone, AgentCliKind, AgentCliOutcome, CliRunner, LayoutApplied};
 use crate::agent_send;
 use crate::client::{ServerClient, apply_wire_update};
 use crate::copymode::{CopyCommand, CopyMode, VisualSelection};
@@ -2688,7 +2688,12 @@ impl AppCore {
             }
         }
         match ev {
-            ProjectWorkerEvent::Listed(Ok(list)) => {
+            ProjectWorkerEvent::Listed(Ok(mut list)) => {
+                // Why a host has no projects is about its config, not this window's.
+                let host = self.servers.get(server).and_then(|s| s.host.as_deref());
+                if let (Some(host), Some(hint)) = (host, list.hint.as_mut()) {
+                    *hint = format!("On {host}: {hint}");
+                }
                 self.project_known_sessions
                     .insert(server, list.sessions.clone());
                 self.replace_modal(UiModal::open_project_picker(server, list));
@@ -6342,6 +6347,23 @@ impl AppCore {
             session: self.session_name.clone(),
             cwd: focused_cwd,
         });
+    }
+
+    /// How the `iskra layout-apply` of a [`PlatformEffect::ApplyLayout`] for `server` ended. A
+    /// layout that opened shows itself; one that did not says why, and on which machine: the
+    /// palette lists this window's layouts, and the host's config decides.
+    pub fn layout_applied(&mut self, server: ServerId, done: LayoutApplied) {
+        let Some(srv) = self.servers.get(server) else {
+            return;
+        };
+        if let AgentCliOutcome::Failed(msg) = done.outcome {
+            let title = match &srv.host {
+                Some(host) => format!("Layout `{}` failed on {host}", done.layout),
+                None => format!("Layout `{}` failed", done.layout),
+            };
+            self.show_toast(title, msg, Duration::from_secs(5));
+            self.request_redraw();
+        }
     }
 
     fn search_from(&self) -> SearchFrom<'_> {

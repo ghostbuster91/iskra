@@ -9,7 +9,7 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use iskra_config::{Config, ConfigFormat, default_config_path, searched_config_dir};
-use iskra_gui::agent_cli::{self, AgentCliDone, CliRunner};
+use iskra_gui::agent_cli::{self, AgentCliDone, CliRunner, LayoutApplied};
 use iskra_gui::app::{
     AgentSendPrepared, AppCore, AppInit, ThemeWorkerEvent, Toast, initial_window_title,
 };
@@ -198,6 +198,8 @@ impl Startup {
 /// A result a worker thread hands back to the thread that owns the [`AppCore`].
 pub enum WorkerEvent {
     AgentCli(AgentCliDone),
+    /// How an `iskra layout-apply` run for a server ended.
+    LayoutApplied(ServerId, LayoutApplied),
     /// How an `iskra projects` run for a server ended.
     Project(ServerId, ProjectWorkerEvent),
     /// How `iskra remote <host> --detach --batch` for a server ended (ADR-0029).
@@ -215,6 +217,7 @@ impl WorkerEvent {
     pub fn deliver(self, core: &mut AppCore) {
         match self {
             Self::AgentCli(done) => core.handle_agent_cli_done(done),
+            Self::LayoutApplied(server, done) => core.layout_applied(server, done),
             Self::Project(server, ev) => core.handle_project_worker_event(server, ev),
             Self::Tunnel(server, result) => core.tunnel_opened(server, result),
             Self::PasteStaged(server, pane, staged) => core.paste_staged(server, pane, staged),
@@ -341,14 +344,11 @@ impl Workers {
                 cwd,
             } => {
                 let runner = core.runner(server)?;
-                let mut args = vec!["layout-apply".to_string(), "--session".into(), session];
-                if let Some(cwd) = cwd {
-                    args.push("--cwd".into());
-                    args.push(cwd);
-                }
-                args.push("--".into());
-                args.push(layout);
-                spawn_and_reap(runner.command(&args, &core.config_path));
+                let args = agent_cli::layout_args(&layout, &session, cwd.as_deref());
+                let tx = self.events.clone();
+                agent_cli::spawn_layout(runner, &core.config_path, layout, &args, move |done| {
+                    tx.send(WorkerEvent::LayoutApplied(server, done));
+                });
             }
             PlatformEffect::SetTitle(title) => return Some(ShellEffect::SetTitle(title)),
             PlatformEffect::SetCursor(icon) => return Some(ShellEffect::SetCursor(icon)),
@@ -415,20 +415,6 @@ pub fn server_watch_fd(core: &AppCore, server: ServerId) -> Option<OwnedFd> {
 /// to be watched any more.
 pub fn server_ready(core: &mut AppCore, server: ServerId, readable: bool, writable: bool) -> bool {
     (!writable || core.flush_server(server)) && (!readable || core.read_server(server))
-}
-
-/// Run `cmd` with no input or output, and collect it when it ends.
-fn spawn_and_reap(mut cmd: std::process::Command) {
-    cmd.stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null());
-    if let Ok(mut child) = cmd.spawn() {
-        let _ = std::thread::Builder::new()
-            .name("iskra-reap".to_string())
-            .spawn(move || {
-                let _ = child.wait();
-            });
-    }
 }
 
 fn parse_args() -> (String, PathBuf, PathBuf, bool) {

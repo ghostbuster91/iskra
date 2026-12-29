@@ -21,7 +21,7 @@ use iskra_server::testing::{TestHome, TestServer, WAIT_TIMEOUT};
 use iskra_vt::Key;
 
 use super::{AppCore, AppInit};
-use crate::agent_cli::CliRunner;
+use crate::agent_cli::{self, CliRunner, LayoutApplied};
 use crate::client::ServerClient;
 use crate::input::{AxisInput, InputMods, KeyInput, PointerButton, PointerInput, PointerKind};
 use crate::notify::NotifierEvent;
@@ -495,6 +495,23 @@ impl Harness {
                         let cli = self.cli.clone().unwrap_or_else(|| PathBuf::from("iskra"));
                         let staged = crate::staging::stage(&cli, &runner, pasted.clone());
                         self.state.core.paste_staged(*server, *pane, staged);
+                    }
+                    // With the real CLI at hand (`reach_home_by_ssh`), as `main` does.
+                    PlatformEffect::ApplyLayout {
+                        server,
+                        layout,
+                        session,
+                        cwd,
+                    } if self.cli.is_some() => {
+                        let runner = self.state.core.runner(*server).cloned();
+                        let runner = runner.expect("a layout for a connected server");
+                        let args = agent_cli::layout_args(layout, session, cwd.as_deref());
+                        let config = self.state.core.config_path.clone();
+                        let outcome = agent_cli::apply_layout(&runner, &config, &args);
+                        let _ = writeln!(self.transcript, "  iskra {args:?}: {outcome:?}");
+                        let layout = layout.clone();
+                        let done = LayoutApplied { layout, outcome };
+                        self.state.core.layout_applied(*server, done);
                     }
                     PlatformEffect::WatchServer(server) => {
                         let handle = self.event_loop.handle();

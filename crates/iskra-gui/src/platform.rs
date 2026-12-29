@@ -75,7 +75,8 @@ pub enum PlatformEffect {
         kind: AgentCliKind,
         pane: PaneId,
     },
-    /// Run `iskra layout-apply` for `server`.
+    /// Run `iskra layout-apply` for `server`, where its host's config says what the layout is, and
+    /// report a failure (`AppCore::layout_applied`).
     ApplyLayout {
         server: ServerId,
         layout: String,

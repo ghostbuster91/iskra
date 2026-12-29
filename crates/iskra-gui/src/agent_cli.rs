@@ -165,30 +165,77 @@ pub fn spawn(
     pane: PaneId,
     done: impl FnOnce(AgentCliDone) + Send + 'static,
 ) {
+    let cmd = runner.command(&kind.args(pane), config);
+    spawn_command(cmd, move |outcome| done(AgentCliDone { kind, outcome }));
+}
+
+/// A layout the window asked `iskra layout-apply` for, and how that ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LayoutApplied {
+    pub layout: String,
+    pub outcome: AgentCliOutcome,
+}
+
+/// The `iskra` arguments that open `layout` as a tab of `session`, starting in `cwd`. The `iskra`
+/// that runs them reads the layout from its own config: on another host, that host's.
+pub fn layout_args(layout: &str, session: &str, cwd: Option<&str>) -> Vec<String> {
+    let mut args = vec![
+        "layout-apply".to_string(),
+        "--session".to_string(),
+        session.to_string(),
+    ];
+    if let Some(cwd) = cwd {
+        args.extend(["--cwd".to_string(), cwd.to_string()]);
+    }
+    args.extend(["--".to_string(), layout.to_string()]);
+    args
+}
+
+/// Run `iskra layout-apply` with `args` ([`layout_args`]) through `runner`, wait for it here and
+/// say how it ended.
+pub fn apply_layout(runner: &CliRunner, config: &Path, args: &[String]) -> AgentCliOutcome {
+    run(runner.command(args, config))
+}
+
+/// [`apply_layout`] in the background; `done` is called from the waiting thread. Shares the cap
+/// of [`spawn`].
+pub fn spawn_layout(
+    runner: &CliRunner,
+    config: &Path,
+    layout: String,
+    args: &[String],
+    done: impl FnOnce(LayoutApplied) + Send + 'static,
+) {
+    let cmd = runner.command(args, config);
+    spawn_command(cmd, move |outcome| done(LayoutApplied { layout, outcome }));
+}
+
+fn run(mut cmd: Command) -> AgentCliOutcome {
+    match cmd.stdin(Stdio::null()).output() {
+        Ok(out) => classify(
+            out.status.code(),
+            &String::from_utf8_lossy(&out.stdout),
+            &String::from_utf8_lossy(&out.stderr),
+        ),
+        Err(e) => AgentCliOutcome::Failed(format!(
+            "cannot run {}: {e}",
+            cmd.get_program().to_string_lossy()
+        )),
+    }
+}
+
+fn spawn_command(cmd: Command, done: impl FnOnce(AgentCliOutcome) + Send + 'static) {
     let Some(slot) = ActiveSlot::try_acquire() else {
-        done(AgentCliDone {
-            kind,
-            outcome: AgentCliOutcome::Failed("too many agent commands already running".to_string()),
-        });
+        done(AgentCliOutcome::Failed(
+            "too many iskra commands already running".to_string(),
+        ));
         return;
     };
-    let mut cmd = runner.command(&kind.args(pane), config);
     let spawned = std::thread::Builder::new()
         .name("iskra-agent-cli".to_string())
         .spawn(move || {
             let _slot = slot;
-            let outcome = match cmd.stdin(Stdio::null()).output() {
-                Ok(out) => classify(
-                    out.status.code(),
-                    &String::from_utf8_lossy(&out.stdout),
-                    &String::from_utf8_lossy(&out.stderr),
-                ),
-                Err(e) => AgentCliOutcome::Failed(format!(
-                    "cannot run {}: {e}",
-                    cmd.get_program().to_string_lossy()
-                )),
-            };
-            done(AgentCliDone { kind, outcome });
+            done(run(cmd));
         });
     if let Err(e) = spawned {
         eprintln!("iskra-gui: cannot start agent CLI thread: {e}");

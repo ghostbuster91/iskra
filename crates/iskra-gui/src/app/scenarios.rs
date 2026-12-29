@@ -5824,6 +5824,115 @@ fn kept_pastes(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
 }
 
 #[test]
+fn a_layout_and_the_projects_of_another_host_are_what_its_config_says() {
+    let mut h = Harness::start_remote(
+        "a_layout_and_the_projects_of_another_host_are_what_its_config_says",
+        "build-box",
+    );
+    let home = Rc::clone(h.home_server());
+    let first = h.core().focused_pane.expect("attached");
+    // build-box has a config of its own, with a layout of the window's name and no projects.
+    // ssh runs its command here as it would there: with that config and the host's daemon, in no
+    // pane.
+    let box_config = h.server_dir().join("box.toml");
+    std::fs::write(
+        &box_config,
+        r#"[layouts.dev]
+panes = [
+  { command = "sh -c 'echo box-left-$((40+2)); cat'", focus = true },
+  { split = "horizontal", ratio = 0.3, command = "sh -c 'echo box-right-$((40+2)); cat'" },
+]
+"#,
+    )
+    .expect("write build-box's config");
+    let ssh = h.server_dir().join("ssh");
+    write_script(
+        &ssh,
+        &format!(
+            r#"#!/bin/sh
+case " $* " in *" -O check "*) exit 0 ;; esac
+while [ "$1" != -- ]; do shift; done
+shift 2
+unset ISKRA_SESSION ISKRA_TAB ISKRA_PANE
+export ISKRA_SOCKET='{socket}' ISKRA_CONFIG='{config}'
+exec sh -c "$*"
+"#,
+            socket = home.socket().display(),
+            config = box_config.display(),
+        ),
+    );
+    h.reach_home_by_ssh("build-box", &ssh, &workspace_cli());
+    // The window's config: its own `dev`, and a layout build-box does not have.
+    h.edit_config(
+        r#"[layouts.dev]
+panes = [{ command = "sh -c 'echo from-the-window; cat'" }]
+
+[layouts.mine]
+panes = [{ command = "cat" }]
+
+[projects]
+dirs = ["~/workspace"]
+"#,
+    );
+
+    // A layout the host does not have opens nothing, and says where it is missing.
+    run_from_palette(&mut h, "layout mine", "Layout: Apply `mine`");
+    assert_eq!(
+        wait_toast_body(&mut h, "Layout `mine` failed on build-box"),
+        "layout `mine` not found in config or .iskra.toml"
+    );
+    assert_eq!(panes_of(&home, "main").0.len(), 1);
+
+    // One it has opens as the host's config has it, not as the window's.
+    run_from_palette(&mut h, "layout dev", "Layout: Apply `dev`");
+    let (left, right) = h.wait_until("the host's two panes in a new tab", |core, _| {
+        let layout = core.layout.as_ref()?;
+        match layout.panes.as_slice() {
+            [left, right] if left.pane != first => Some((left.clone(), right.clone())),
+            _ => None,
+        }
+    });
+    iskra_server::testing::wait_until("both commands to run on build-box", || {
+        (capture_on(&home, left.pane).contains("box-left-42")
+            && capture_on(&home, right.pane).contains("box-right-42"))
+        .then_some(())
+    });
+    assert_eq!(h.core().focused_pane, Some(left.pane));
+    assert!(left.cols < right.cols, "{left:?} {right:?}");
+
+    // The project picker lists the host's projects. It has none configured, whatever the
+    // window's config says, and the hint names the machine whose config that is.
+    h.key("ctrl+b");
+    h.key("O");
+    h.wait_until(
+        "the picker to ask build-box for its projects",
+        |_, effects| {
+            let asked = PlatformEffect::ListProjects {
+                server: ServerId::HOME,
+            };
+            effects.contains(&asked).then_some(())
+        },
+    );
+    let runner = h.core().runner(ServerId::HOME).cloned().expect("a runner");
+    let listed = runner
+        .command(&["projects", "list", "--json"], &h.core().config_path)
+        .output()
+        .expect("run iskra projects on build-box");
+    let list = crate::projects::parse_project_list(&String::from_utf8_lossy(&listed.stdout));
+    h.deliver_project_event(crate::projects::ProjectWorkerEvent::Listed(list));
+    let hint = h.wait_until("the picker to open", |core, _| {
+        match &core.modal.as_ref()?.kind {
+            crate::palette::ModalKind::Pick(pick) => pick.empty_message.clone(),
+            _ => None,
+        }
+    });
+    assert_eq!(
+        hint,
+        "On build-box: Set `[projects] dirs = [\"~/workspace\"]` in your config."
+    );
+}
+
+#[test]
 fn files_of_this_machine_are_copied_to_the_host_of_the_pane() {
     let (mut h, kept) = on_build_box("files_of_this_machine_are_copied_to_the_host_of_the_pane");
     let pane = h.core().focused_pane.expect("attached");
