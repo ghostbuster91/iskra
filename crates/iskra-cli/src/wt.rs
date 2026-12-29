@@ -1084,11 +1084,17 @@ fn set_up_worktree(
             apply_file_ops(main_root, wt_path, cfg)?;
         }
         // After the file ops, which may be what brings `.envrc` here, and before the hooks, which
-        // may need its environment. Failing only means the user has to allow it by hand.
-        if let Ok(src_root) = toplevel(cwd)
-            && let Err(e) = crate::direnv::carry_permission(&src_root, wt_path)
-        {
-            eprintln!("iskra: {e}");
+        // may need its environment. Failing only means the user has to allow it by hand, as with
+        // the trust of agy.
+        if let Ok(src_root) = toplevel(cwd) {
+            for carried in [
+                crate::direnv::carry_permission(&src_root, wt_path),
+                crate::agy::carry_trust(&src_root, wt_path),
+            ] {
+                if let Err(e) = carried {
+                    eprintln!("iskra: {e}");
+                }
+            }
         }
         if !opts.no_hooks {
             run_post_create_hooks(wt_path, cfg)?;

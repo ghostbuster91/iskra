@@ -1107,6 +1107,12 @@ the same `.envrc` at its root and you have allowed it there. If the two differ, 
 original, direnv asks as usual. This covers everything that makes a worktree: `wt add`, `fork --wt`,
 `handoff --wt`.
 
+Antigravity CLI (`agy`) trusts a directory by its exact path, so it would ask "Do you trust the contents of
+this project?" in every new worktree. When you have trusted the checkout a worktree is made from, iskra adds
+the worktree to `trustedWorkspaces` in `~/.gemini/antigravity-cli/settings.json`. As in that checkout, the
+trust holds for whatever branch is there, so think twice before `wt add` of a branch from somebody else: agy
+runs the hooks of a project it trusts.
+
 Then manage isolated git worktrees paired with `iskra` tabs:
 
 ```bash
