@@ -266,7 +266,7 @@ pub struct OpenReport {
     pub pane: Option<PaneId>,
 }
 
-/// What a Lua opener (`iskra.opener`) decided.
+/// What an opener, the function an `open` rule runs, decided.
 #[derive(Debug, Clone, PartialEq)]
 pub enum OpenerOutcome {
     /// It declined (`return false`): the rules after its own are tried.
@@ -444,19 +444,14 @@ impl LuaRuntime {
         }
     }
 
-    /// The names of the openers registered with `iskra.opener`, in order.
+    /// The functions the config has as the `run` of an `open` rule, by where they stand.
     pub fn openers(&self) -> Vec<String> {
         self.shared.openers.borrow().clone()
     }
 
-    /// Whether `iskra.opener` registered any opener.
+    /// Whether a rule of the config runs a function.
     pub fn has_openers(&self) -> bool {
         !self.shared.openers.borrow().is_empty()
-    }
-
-    /// The rules of openers registered with match fields, each naming its opener (`lua`).
-    pub(crate) fn opener_rules(&self) -> Vec<value::Table> {
-        self.shared.opener_rules.borrow().clone()
     }
 
     /// Start a run of the opener `name` as `task` for `target`, up to its first wait. It ends
@@ -681,7 +676,7 @@ impl LuaRuntime {
                 if !self.opener_tasks.remove(&task) {
                     return Step::Finished;
                 }
-                return match opener_outcome(&self.shared, values) {
+                return match opener_outcome(values) {
                     Ok(outcome) => Step::Opened(outcome),
                     Err(e) => Step::Failed(e),
                 };
@@ -727,13 +722,6 @@ pub(crate) fn install(
         "action",
         lua.create_function(move |lua, (name, spec): (Value, Value)| {
             register_action(lua, &reg, name, spec).map_err(|e| located(lua, e))
-        })?,
-    )?;
-    let opener_shared = Rc::clone(shared);
-    iskra.set(
-        "opener",
-        lua.create_function(move |lua, (name, spec): (Value, Value)| {
-            register_opener(lua, &opener_shared, name, spec).map_err(|e| located(lua, e))
         })?,
     )?;
     let on_shared = Rc::clone(shared);
@@ -863,109 +851,33 @@ fn register_action(lua: &Lua, shared: &Shared, name: Value, spec: Value) -> Resu
     Ok(())
 }
 
-/// `iskra.opener(name, fn)`, used by rules that say `lua = "<name>"`; or
-/// `iskra.opener(name, { ext = ..., match = ..., run = fn })`, a rule of its own tried before
-/// `open.rules`.
-fn register_opener(lua: &Lua, shared: &Shared, name: Value, spec: Value) -> Result<(), String> {
-    if shared.script_mode {
-        return Err("iskra.opener: openers are for config.lua, not `iskra do`".into());
-    }
-    if !shared.loading.get() {
-        return Err("iskra.opener: openers are registered while the config loads".into());
-    }
-    let Value::String(name) = name else {
-        return Err("iskra.opener: the first argument is the opener's name".into());
-    };
-    let name = name.to_string_lossy();
-    if !iskra_config::open::valid_name(&name) {
-        return Err(format!(
-            "iskra.opener: `{name}` is not a name of letters, digits, `_`, `-` and `.`"
-        ));
-    }
-    if shared.openers.borrow().contains(&name) {
-        return Err(format!("iskra.opener: `{name}` is registered twice"));
-    }
-    let (run, rule) = match spec {
-        Value::Function(run) => (run, None),
-        Value::Table(spec) => {
-            let matchers = lua.create_table().map_err(|e| describe(&e))?;
-            let mut run = None;
-            for pair in spec.pairs::<Value, Value>() {
-                let (key, value) = pair.map_err(|e| describe(&e))?;
-                let key = match &key {
-                    Value::String(k) => k.to_string_lossy(),
-                    other => {
-                        return Err(format!(
-                            "iskra.opener(\"{name}\"): fields are named, got a {} key",
-                            other.type_name()
-                        ));
-                    }
-                };
-                match (key.as_str(), value) {
-                    ("run", Value::Function(f)) => run = Some(f),
-                    ("kind" | "match" | "ext" | "scheme" | "source", value) => {
-                        matchers
-                            .set(key.as_str(), value)
-                            .map_err(|e| describe(&e))?;
-                    }
-                    (other, _) => {
-                        return Err(format!(
-                            "iskra.opener(\"{name}\"): unknown field `{other}` (known: kind, \
-                             match, ext, scheme, source, run)"
-                        ));
-                    }
-                }
-            }
-            let Some(run) = run else {
-                return Err(format!(
-                    "iskra.opener(\"{name}\"): `run` must be the function that opens"
-                ));
-            };
-            let mut warnings = Vec::new();
-            let mut rule = crate::convert::config_tree(&matchers, &mut warnings);
-            rule.insert("name".into(), value::Value::String(name.clone()));
-            rule.insert("lua".into(), value::Value::String(name.clone()));
-            let key = format!("iskra.opener(\"{name}\")");
-            if let Err(problems) =
-                iskra_config::open::parse_rule(&key, &rule, std::slice::from_ref(&name))
-            {
-                warnings.extend(problems);
-            }
-            if !warnings.is_empty() {
-                return Err(warnings.join("; "));
-            }
-            (run, Some(rule))
-        }
-        other => {
-            return Err(format!(
-                "iskra.opener(\"{name}\"): expected a function or {{ ext = ..., run = function }}, \
-                 got {}",
-                other.type_name()
-            ));
-        }
-    };
-    let openers: Table = lua
-        .named_registry_value(OPENERS_KEY)
-        .map_err(|e| describe(&e))?;
-    openers.set(name.as_str(), run).map_err(|e| describe(&e))?;
-    shared.openers.borrow_mut().push(name);
-    if let Some(rule) = rule {
-        shared.opener_rules.borrow_mut().push(rule);
+/// Keep the functions a config has as the `run` of an `open` rule, each under the name of where
+/// it stands, which its rule's action carries.
+pub(crate) fn keep_openers(
+    lua: &Lua,
+    shared: &Shared,
+    functions: Vec<(String, Function)>,
+) -> mlua::Result<()> {
+    let openers: Table = lua.named_registry_value(OPENERS_KEY)?;
+    for (name, run) in functions {
+        openers.set(name.as_str(), run)?;
+        shared.openers.borrow_mut().push(name);
     }
     Ok(())
 }
 
 /// What an opener's return values decide: `false` (or `{ pass = true }`) declines, a table with
-/// `run`, `use`, `rpc` or `lua` is a route, a `Pane` handle means it opened the target into that
-/// pane, and anything else (`nil`, `true`) means it opened the target itself.
-fn opener_outcome(shared: &Shared, values: MultiValue) -> Result<OpenerOutcome, String> {
+/// `run`, `use` or `rpc` is a route, a `Pane` handle means it opened the target into that pane,
+/// and anything else (`nil`, `true`) means it opened the target itself. A route is settings
+/// only: a function in it is refused.
+fn opener_outcome(values: MultiValue) -> Result<OpenerOutcome, String> {
     match values.into_iter().next() {
         Some(Value::Boolean(false)) => Ok(OpenerOutcome::Pass),
         Some(Value::Table(t)) => {
             if matches!(t.get::<Value>("pass"), Ok(Value::Boolean(true))) {
                 return Ok(OpenerOutcome::Pass);
             }
-            let is_route = ["run", "use", "rpc", "lua"]
+            let is_route = ["run", "use", "rpc"]
                 .iter()
                 .any(|k| !matches!(t.get::<Value>(*k), Ok(Value::Nil)));
             if !is_route {
@@ -979,13 +891,8 @@ fn opener_outcome(shared: &Shared, values: MultiValue) -> Result<OpenerOutcome, 
                 &tree,
                 &mut problems,
             );
-            let openers = shared.openers.borrow();
-            let action = iskra_config::open::parse_action(
-                "the opener's answer",
-                &tree,
-                &openers,
-                &mut problems,
-            );
+            let action =
+                iskra_config::open::parse_action("the opener's answer", &tree, &mut problems);
             match action {
                 Some(action) if problems.is_empty() => Ok(OpenerOutcome::Route(action)),
                 _ => Err(problems.join("; ")),

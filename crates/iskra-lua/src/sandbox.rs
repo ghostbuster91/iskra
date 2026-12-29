@@ -76,11 +76,8 @@ pub(crate) struct Shared {
     pub window_session: RefCell<Option<(u64, String)>>,
     /// The actions registered, in order.
     pub actions: RefCell<Vec<NamedLuaAction>>,
-    /// The openers registered with `iskra.opener`, in order.
+    /// The functions the config has as the `run` of an `open` rule, by where they stand.
     pub openers: RefCell<Vec<String>>,
-    /// The rules of openers registered with match fields (`iskra.opener(name, { ext = ... })`),
-    /// each with `lua = <name>`, in order: they go before `open.rules`.
-    pub opener_rules: RefCell<Vec<value::Table>>,
     /// Event handlers registered with `iskra.on`, in registration order.
     pub handlers: RefCell<Vec<EventHandlerSpec>>,
     pub next_handler_id: Cell<u64>,
@@ -100,7 +97,6 @@ impl Shared {
             window_session: RefCell::new(None),
             actions: RefCell::new(Vec::new()),
             openers: RefCell::new(Vec::new()),
-            opener_rules: RefCell::new(Vec::new()),
             handlers: RefCell::new(Vec::new()),
             next_handler_id: Cell::new(1),
             handlers_changed: Cell::new(false),
@@ -200,7 +196,8 @@ fn run(
         ));
     };
     let mut warnings = Vec::new();
-    let tree = convert::config_tree(&table, &mut warnings);
+    let (tree, openers) = convert::config_tree_with_functions(&table, &mut warnings);
+    crate::runtime::keep_openers(&lua, &shared, openers).map_err(|e| describe(&e))?;
     Ok(Ran {
         lua,
         shared,

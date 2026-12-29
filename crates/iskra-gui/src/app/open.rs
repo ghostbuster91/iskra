@@ -60,6 +60,17 @@ pub struct OpenStart {
     pub depth: u32,
     /// `iskra open` asked for it and waits for the answer.
     pub asked: Option<AskedOpen>,
+    /// A program wants it opened, not the user at the window.
+    pub program: Option<ProgramOpen>,
+}
+
+/// An open a program asked for: `iskra open` in a pane (ADR-0039), and what an opener of such
+/// an open opens in turn with `iskra.open`. It reaches the desktop and the clipboard only while
+/// its session is on screen, and never takes the window to another session.
+#[derive(Debug, Clone, Copy)]
+pub struct ProgramOpen {
+    /// The popup an earlier target of the same command is in: not to be replaced.
+    pub keep_popup: Option<PaneId>,
 }
 
 /// What `iskra open` in a pane asked this window to route by its rules (ADR-0039).
@@ -70,8 +81,6 @@ pub struct AskedOpen {
     pub file: Option<WireOpenFile>,
     /// Answer with what would be done, and do nothing.
     pub dry_run: bool,
-    /// The popup an earlier target of the same command is in: not to be replaced.
-    pub keep_popup: Option<PaneId>,
     /// The editor an earlier target of the same command started: files for the editor go to it.
     pub editor: Option<PaneId>,
 }
@@ -90,6 +99,7 @@ impl OpenStart {
             waiter: None,
             depth: 0,
             asked: None,
+            program: None,
         }
     }
 }
@@ -192,8 +202,10 @@ impl AppCore {
         let opener = self
             .open_lua_tasks
             .get(&task)
-            .and_then(|id| self.open_flows.get(id))
-            .map(|f| (f.start.source, f.start.cd_pane));
+            .and_then(|id| self.open_flows.get(id));
+        // What an opener opens for a program is the program's as well.
+        let program = opener.and_then(|f| f.start.program);
+        let opener = opener.map(|f| (f.start.source, f.start.cd_pane));
         let focused = || {
             (server == self.servers.shown)
                 .then_some(self.focused_pane)
@@ -227,6 +239,7 @@ impl AppCore {
                 waiter: Some(task),
                 depth,
                 asked: None,
+                program,
             },
         );
     }
@@ -269,8 +282,10 @@ impl AppCore {
                     id,
                     file: ask.file,
                     dry_run: ask.dry_run,
-                    keep_popup: ask.keep_popup,
                     editor: ask.editor,
+                }),
+                program: Some(ProgramOpen {
+                    keep_popup: ask.keep_popup,
                 }),
             },
         );
@@ -415,6 +430,10 @@ impl AppCore {
         }
         match parse_open_target(&flow.start.raw) {
             Err(e) => self.open_failed(id, e),
+            // A link to a pane takes the window there: not for a program.
+            Ok(ParsedTarget::PaneLink(_)) if flow.start.program.is_some() => {
+                self.open_failed(id, "a pane link is not routed".to_string());
+            }
             Ok(ParsedTarget::PaneLink(pane)) => {
                 let sessions = std::mem::take(&mut flow.sessions);
                 let has_waiter = flow.start.waiter.is_some();
@@ -613,7 +632,7 @@ impl AppCore {
         // an `rpc` rule waited for its pane, or a Lua opener for the user.
         if matches!(builtin, Builtin::Desktop | Builtin::Yank)
             && let Some(flow) = self.open_flows.get(&id)
-            && flow.start.asked.is_some()
+            && flow.start.program.is_some()
             && !flow.shown_in(self.servers.shown, &self.session_name)
         {
             let what = match builtin {
@@ -691,12 +710,13 @@ impl AppCore {
                     TargetKind::Uri => t.uri.clone(),
                     TargetKind::File | TargetKind::Dir => t.location(),
                 };
-                // A program asked: whoever is selecting text goes on selecting.
-                let asked = self
+                // A program asked: whoever is selecting text goes on selecting. The toast stays,
+                // since nothing else on screen says that the clipboard changed.
+                let program = self
                     .open_flows
                     .get(&id)
-                    .is_some_and(|f| f.start.asked.is_some());
-                self.finish_yank(text, !asked);
+                    .is_some_and(|f| f.start.program.is_some());
+                self.finish_yank(text, !program);
                 self.open_done(id, WireOpenAction::Yank, None);
             }
         }
@@ -804,7 +824,7 @@ impl AppCore {
         let site = SpawnSite::of(&flow.sessions, Some(flow.start.source));
         let where_to = placement.target.unwrap_or(fallback);
         if where_to == CommandTarget::Popup {
-            let kept = flow.start.asked.as_ref().and_then(|a| a.keep_popup);
+            let kept = flow.start.program.and_then(|p| p.keep_popup);
             let shown = |s: &SessionOverview| s.floating.as_ref().map(|p| p.id) == kept;
             if kept.is_some() && flow.sessions.iter().any(shown) {
                 let msg = "the popup shows an earlier one of these targets and opening another \
@@ -849,7 +869,7 @@ impl AppCore {
             return;
         };
         flow.reused = true;
-        let asked = flow.start.asked.is_some();
+        let program = flow.start.program.is_some();
         let rule_focus = match &flow.action {
             Some(OpenAction::Use { placement, .. }) => placement.focus,
             Some(OpenAction::Rpc { focus, .. }) => *focus,
@@ -858,23 +878,22 @@ impl AppCore {
         let focus = flow.start.over.focus.or(rule_focus).unwrap_or(true);
         let server = flow.server;
         let session = session_of(&flow.sessions, pane).map(str::to_string);
+        if program {
+            // What a program asked for does not take the window to another session, and ends
+            // nothing the user is doing in this one (a selection, a switch on its way): the
+            // server is told of the focus, as `iskra open` told it before the window routed
+            // for it. Under a popup, which keeps the focus, the tab below turns to the pane.
+            // The focus goes out before the answer, so the asker finds it moved.
+            let on_screen =
+                server == self.servers.shown && session.as_deref() == Some(&*self.session_name);
+            if focus && on_screen {
+                self.send_focus_pane(pane);
+            }
+            return self.open_done(id, action, Some(pane));
+        }
         self.open_toast(id, title);
         self.open_done(id, action, Some(pane));
-        let Some(session) = session.filter(|_| focus) else {
-            return;
-        };
-        if !asked {
-            return self.focus_pane_on(server, &session, pane);
-        }
-        // What a program asked for does not take the window to another session. Under a popup,
-        // which keeps the focus, the tab below still turns to the pane, as `iskra open` had it
-        // before the window routed for it.
-        if server != self.servers.shown || session != self.session_name {
-            return;
-        }
-        if self.popup_covers(server, &session) {
-            self.send_focus_pane(pane);
-        } else {
+        if let Some(session) = session.filter(|_| focus) {
             self.focus_pane_on(server, &session, pane);
         }
     }
@@ -910,14 +929,7 @@ impl AppCore {
                 None => self.open_failed(id, "the Lua opener declined and no rule follows".into()),
             },
             Ok(OpenerOutcome::Handled(pane)) => self.open_done(id, WireOpenAction::Lua, pane),
-            Ok(OpenerOutcome::Route(action)) => {
-                if matches!(action, OpenAction::Lua(_))
-                    && let Some(flow) = self.open_flows.get_mut(&id)
-                {
-                    flow.start.depth += 1;
-                }
-                self.open_carry_out(id, action);
-            }
+            Ok(OpenerOutcome::Route(action)) => self.open_carry_out(id, action),
         }
     }
 

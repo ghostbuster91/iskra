@@ -113,11 +113,10 @@
 
 ---@alias iskra.Placement "popup"|"split_horizontal"|"split_vertical"|"tab"
 
----@class iskra.OpenAction One of `run`, `use`, `rpc` or `lua`, with where a new pane goes.
----@field run? string|string[] Start it in a new pane. Placeholders: `{path}` `{raw}` `{uri}` `{dir}` `{name}` `{stem}` `{ext}` `{line}` `{col}` `{scheme}` `{source_pane}`; an argument `"{+line}"` is `+<line>` or left out.
+---@class iskra.OpenAction One of `run`, `use` or `rpc`, with where a new pane goes.
+---@field run? string|string[]|iskra.OpenerFn Start it in a new pane. In the config (not in what a function returns) also a function that decides when the target is opened; the placement keys do not go with one. Placeholders: `{path}` `{raw}` `{uri}` `{dir}` `{name}` `{stem}` `{ext}` `{line}` `{col}` `{scheme}` `{source_pane}`; an argument `"{+line}"` is `+<line>` or left out.
 ---@field use? "editor"|"editor_spawn"|"cd"|"desktop"|"yank" A built-in.
 ---@field rpc? string|{ method: string, scope?: "tab"|"session", fallback?: iskra.OpenAction } Call a method of a pane serving it (ADR-0030).
----@field lua? string An opener registered with `iskra.opener`.
 ---@field ["in"]? iskra.Placement
 ---@field ratio? number Split ratio, 0.1 to 0.9.
 ---@field width? integer Popup width in percent.
@@ -446,20 +445,12 @@ function iskra.new_session(opts) end
 ---@class iskra.OpenerContext: iskra.ActionContext
 ---@field focus boolean Whether the opened pane should take the focus.
 ---@field host string "local" when the pane it was opened from is on the machine that runs the opener, else the name of its host as `remote.hosts` has it.
----@field has_window boolean False under `iskra do`, and under an `iskra open` that no window routes.
+---@field has_window boolean False when the `iskra` CLI runs the opener: for an `iskra open`, or an `iskra.open` of an `iskra do` script, that no window routes.
 
+---What a rule of `open.rules` (or a default, or an `rpc` fallback) has as its `run` to decide
+---in Lua. It returns false (or `{ pass = true }`) to let the next rule have the target, an
+---action table to have it carried out, or the pane, or nothing, once it opened the target itself.
 ---@alias iskra.OpenerFn fun(target: iskra.OpenTarget, ctx: iskra.OpenerContext): (false|{ pass: true }|iskra.OpenAction|iskra.Pane|nil)
-
----@class iskra.OpenerSpec: iskra.OpenMatch
----@field run iskra.OpenerFn
-
----Register an opener while the config loads. With match keys it is a rule, tried before
----`open.rules`; a bare function is used by rules that say `lua = "<name>"`. The function returns
----false (or `{ pass = true }`) to let the next rule have the target, an action table to have it
----carried out, or the pane, or nothing, once it opened the target itself.
----@param name string Letters, digits, `_`, `-` and `.`.
----@param spec iskra.OpenerFn|iskra.OpenerSpec
-function iskra.opener(name, spec) end
 
 ---@class iskra.OpenOptions
 ---@field pane? iskra.Pane|integer Opened from this pane (default: in an opener the pane its target was opened from, else the focused one).

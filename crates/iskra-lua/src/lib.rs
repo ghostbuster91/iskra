@@ -143,19 +143,14 @@ pub fn load_lua_config(path: &Path) -> Result<LoadedConfig, ConfigError> {
         Ok(sandbox::Ran {
             lua,
             shared,
-            mut tree,
+            tree,
             mut warnings,
         }) => {
             let runtime = LuaRuntime::new(lua, shared);
             let actions = runtime.actions();
-            let openers = runtime.openers();
             let keep_runtime =
                 !actions.is_empty() || runtime.has_handlers() || runtime.has_openers();
-            if let Err(w) = prepend_opener_rules(&mut tree, runtime.opener_rules()) {
-                warnings.push(w);
-            }
-            let (config, schema_warnings) =
-                Config::from_table_in(&tree, Some(dir), actions, &openers);
+            let (config, schema_warnings) = Config::from_table_in(&tree, Some(dir), actions);
             warnings.extend(schema_warnings);
             Ok(LoadedConfig {
                 runtime: keep_runtime.then_some(runtime),
@@ -166,39 +161,6 @@ pub fn load_lua_config(path: &Path) -> Result<LoadedConfig, ConfigError> {
         }
         Err(message) => Err(ConfigError { message, files }),
     }
-}
-
-/// Put the rules of openers registered with match fields ahead of `open.rules`: they are
-/// tried first, in the order they were registered.
-fn prepend_opener_rules(
-    tree: &mut iskra_config::value::Table,
-    rules: Vec<iskra_config::value::Table>,
-) -> Result<(), String> {
-    use iskra_config::value::{Table, Value};
-    if rules.is_empty() {
-        return Ok(());
-    }
-    let open = tree
-        .entry("open".to_string())
-        .or_insert_with(|| Value::Table(Table::new()));
-    let Value::Table(open) = open else {
-        return Err("`open` must be a table; the matched openers are left out".to_string());
-    };
-    let mut all: Vec<Value> = rules.into_iter().map(Value::Table).collect();
-    match open.remove("rules") {
-        None => {}
-        Some(Value::Array(items)) => all.extend(items),
-        Some(Value::Table(t)) if t.is_empty() => {}
-        Some(other) => {
-            open.insert("rules".to_string(), other);
-            return Err(
-                "`open.rules` must be a list of rules; the matched openers are left out"
-                    .to_string(),
-            );
-        }
-    }
-    open.insert("rules".to_string(), Value::Array(all));
-    Ok(())
 }
 
 /// The well-commented starter `config.lua` written by `iskra config init --lua`.
@@ -2015,63 +1977,79 @@ in = "popup"
     }
 
     #[test]
-    fn openers_decline_answer_with_a_route_or_open_the_target_themselves() {
+    fn a_rule_that_runs_a_function_declines_answers_with_a_route_or_opens_the_target_itself() {
         use iskra_config::open::{Builtin, OpenAction, Placement, ResolvedTarget, TargetKind};
         let dir = Dir::new("openers");
         let loaded = dir
             .load(
                 r#"
-local iskra = require("iskra")
-iskra.opener("smart-csv", {
-  ext = { "csv" },
-  run = function(target, ctx)
-    if target.dir:find("/prod", 1, true) then
-      return { run = { "vd", "--readonly", target.path }, ["in"] = "popup" }
-    end
-    if target.name == "skip.csv" then
-      return false
-    end
-    return ctx.pane:split("horizontal", { cmd = { "vd", target.path }, focus = ctx.focus })
-  end,
-})
-iskra.opener("editor-or-yank", function(target)
+local function editor_or_yank(target)
   if target.line > 0 then return { use = "editor" } end
   return { use = "yank" }
-end)
-return { open = { rules = {
-  { name = "logs", ext = "log", lua = "editor-or-yank" },
-} } }
+end
+return { open = {
+  default_uri = { run = editor_or_yank },
+  rules = {
+    {
+      name = "smart-csv",
+      ext = { "csv" },
+      run = function(target, ctx)
+        if target.dir:find("/prod", 1, true) then
+          return { run = { "vd", "--readonly", target.path }, ["in"] = "popup" }
+        end
+        if target.name == "skip.csv" then
+          return false
+        end
+        return ctx.pane:split("horizontal", { cmd = { "vd", target.path }, focus = ctx.focus })
+      end,
+    },
+    { ext = "log", run = editor_or_yank },
+    { ext = "txt", rpc = { method = "open", fallback = { run = editor_or_yank } } },
+  },
+} }
 "#,
             )
             .unwrap();
         assert!(loaded.warnings.is_empty(), "{:?}", loaded.warnings);
-        // The matched opener comes first, as a rule of its own.
-        let names: Vec<_> = loaded
-            .config
-            .open
+        // The rules stand where the config has them, each function under the name of its place.
+        let open = &loaded.config.open;
+        let rules: Vec<_> = open
             .rules
             .iter()
-            .map(|r| (r.name.clone(), r.action.clone()))
+            .map(|r| (r.name.clone(), &r.action))
             .collect();
+        let lua = |place: &str| OpenAction::Lua(place.to_string());
         assert_eq!(
-            names,
+            rules,
             [
+                (Some("smart-csv".to_string()), &lua("open.rules[1]")),
+                (None, &lua("open.rules[2]")),
                 (
-                    Some("smart-csv".to_string()),
-                    OpenAction::Lua("smart-csv".into())
-                ),
-                (
-                    Some("logs".to_string()),
-                    OpenAction::Lua("editor-or-yank".into())
+                    None,
+                    &OpenAction::Rpc {
+                        method: "open".into(),
+                        scope: iskra_config::open::RpcScope::Tab,
+                        focus: None,
+                        fallback: Some(Box::new(lua("open.rules[3].rpc.fallback"))),
+                    }
                 ),
             ]
         );
-        let mut runtime = loaded.runtime.expect("openers keep the Lua state");
-        assert_eq!(runtime.openers(), ["smart-csv", "editor-or-yank"]);
+        assert_eq!(open.default_uri, lua("open.default_uri"));
+        let mut runtime = loaded.runtime.expect("functions keep the Lua state");
+        assert_eq!(
+            runtime.openers(),
+            [
+                "open.default_uri",
+                "open.rules[1]",
+                "open.rules[2]",
+                "open.rules[3].rpc.fallback"
+            ]
+        );
 
         let prod = ResolvedTarget::path("a.csv", "/prod/a.csv", false, 0, 0);
         assert_eq!(
-            decide(&mut runtime, "smart-csv", &prod, |r| panic!("{r:?}")),
+            decide(&mut runtime, "open.rules[1]", &prod, |r| panic!("{r:?}")),
             Step::Opened(OpenerOutcome::Route(OpenAction::Run {
                 argv: vec!["vd".into(), "--readonly".into(), "/prod/a.csv".into()],
                 placement: Placement {
@@ -2082,13 +2060,13 @@ return { open = { rules = {
         );
         let skip = ResolvedTarget::path("skip.csv", "/w/skip.csv", false, 0, 0);
         assert_eq!(
-            decide(&mut runtime, "smart-csv", &skip, |r| panic!("{r:?}")),
+            decide(&mut runtime, "open.rules[1]", &skip, |r| panic!("{r:?}")),
             Step::Opened(OpenerOutcome::Pass)
         );
         let mut asked = Vec::new();
         let here = ResolvedTarget::path("b.csv", "/w/b.csv", false, 0, 0);
         assert_eq!(here.kind, TargetKind::File);
-        let step = decide(&mut runtime, "smart-csv", &here, |r| {
+        let step = decide(&mut runtime, "open.rules[1]", &here, |r| {
             asked.push(r);
             WireReply::PaneCreated {
                 session: SessionId(1),
@@ -2102,92 +2080,84 @@ return { open = { rules = {
             [WireRequest::SplitPane { pane: Some(PaneId(4)), command: Some(cmd), focus: true, .. }]
                 if cmd == &["vd", "/w/b.csv"]
         ));
+        // One function serves the rule, the fallback and the default.
         let log = ResolvedTarget::path("x.log:3", "/w/x.log", false, 3, 0);
-        assert_eq!(
-            decide(&mut runtime, "editor-or-yank", &log, |r| panic!("{r:?}")),
-            Step::Opened(OpenerOutcome::Route(OpenAction::builtin(Builtin::Editor)))
-        );
+        for place in [
+            "open.rules[2]",
+            "open.rules[3].rpc.fallback",
+            "open.default_uri",
+        ] {
+            assert_eq!(
+                decide(&mut runtime, place, &log, |r| panic!("{r:?}")),
+                Step::Opened(OpenerOutcome::Route(OpenAction::builtin(Builtin::Editor))),
+                "{place}"
+            );
+        }
     }
 
     #[test]
-    fn openers_are_checked_where_they_are_registered() {
+    fn a_function_is_a_setting_only_as_what_an_open_rule_runs() {
         let dir = Dir::new("bad-openers");
         for (lua, expected) in [
+            // Anywhere else it is not a setting.
             (
-                "require('iskra').opener('x', { ext = 'csv' })\nreturn {}",
-                "`run` must be the function",
+                "return { open = { rules = { { ext = 'csv', use = function() end } } } }",
+                "`open.rules[1].use`: a function is not a setting",
             ),
+            // What the rule says about placement would be ignored without a word.
             (
-                "require('iskra').opener('x', { ext = 'csv', colour = 1, run = print })\nreturn {}",
-                "unknown field `colour`",
+                "return { open = { rules = { { ext = 'csv', run = print, ['in'] = 'popup' } } } }",
+                "`open.rules[1].in` does not apply when `run` is a function",
             ),
+            // Functions are no longer registered apart from the rules and named there.
             (
-                "require('iskra').opener('x', { kind = 'thing', run = print })\nreturn {}",
-                "kind",
-            ),
-            (
-                "local i = require('iskra')\ni.opener('x', print)\ni.opener('x', print)\nreturn {}",
-                "registered twice",
+                "return { open = { rules = { { ext = 'csv', lua = 'nope' } } } }",
+                "unknown key `open.rules[1].lua`",
             ),
         ] {
-            let err = dir.load(lua).unwrap_err();
-            assert!(err.message.contains(expected), "{lua}: {}", err.message);
+            let loaded = dir.load(lua).unwrap();
+            assert!(loaded.config.open.rules.is_empty(), "{lua}");
+            assert!(
+                loaded.warnings.iter().any(|w| w.contains(expected)),
+                "{lua}: {:?}",
+                loaded.warnings
+            );
         }
-        // A rule naming an opener nobody registered is dropped with a warning.
-        let loaded = dir
-            .load("return { open = { rules = { { ext = 'csv', lua = 'nope' } } } }")
-            .unwrap();
-        assert!(loaded.config.open.rules.is_empty());
-        assert!(
-            loaded
-                .warnings
-                .iter()
-                .any(|w| w.contains("no Lua opener is named `nope`")),
-            "{:?}",
-            loaded.warnings
-        );
-        // Placement keys on a `lua` rule warn instead of being silently ignored.
-        let loaded = dir
-            .load(
-                "local i = require('iskra')\ni.opener('op', function() end)\n\
-                 return { open = { rules = { { ext = 'csv', lua = 'op', ['in'] = 'popup' } } } }",
-            )
-            .unwrap();
-        assert!(loaded.config.open.rules.is_empty());
-        assert!(
-            loaded
-                .warnings
-                .iter()
-                .any(|w| w.contains("does not apply to a `lua` action")),
-            "{:?}",
-            loaded.warnings
-        );
+        let err = dir
+            .load("require('iskra').opener('x', print)\nreturn {}")
+            .unwrap_err();
+        assert!(err.message.contains("opener"), "{}", err.message);
     }
 
     #[test]
-    fn opener_route_table_rejects_unknown_keys() {
+    fn what_a_rules_function_answers_is_checked_as_settings_are() {
         let dir = Dir::new("opener-bad-route");
         let loaded = dir
             .load(
                 r#"
-local iskra = require("iskra")
-iskra.opener("typo", function()
-  return { run = { "vd" }, target = "popup" }
-end)
-iskra.opener("quiet", function() end)
-return {}
+return { open = { rules = {
+  { ext = "a", run = function() return { run = { "vd" }, target = "popup" } end },
+  { ext = "b", run = function() end },
+  { ext = "c", run = function() return { run = function() end } end },
+} } }
 "#,
             )
             .unwrap();
         let mut runtime = loaded.runtime.expect("runtime kept");
         let t = iskra_config::open::ResolvedTarget::path("a.csv", "/w/a.csv", false, 0, 0);
-        let step = decide(&mut runtime, "typo", &t, |r| panic!("{r:?}"));
+        let step = decide(&mut runtime, "open.rules[1]", &t, |r| panic!("{r:?}"));
         assert!(
             matches!(&step, Step::Failed(msg) if msg.contains("unknown key `the opener's answer.target`")),
             "{step:?}"
         );
-        let step = decide(&mut runtime, "quiet", &t, |r| panic!("{r:?}"));
+        let step = decide(&mut runtime, "open.rules[2]", &t, |r| panic!("{r:?}"));
         assert_eq!(step, Step::Opened(OpenerOutcome::Handled(None)));
+        // The answer is carried out, not run again: a function in it is refused.
+        let step = decide(&mut runtime, "open.rules[3]", &t, |r| panic!("{r:?}"));
+        assert!(
+            matches!(&step, Step::Failed(msg) if msg.contains("a function is not a setting")),
+            "{step:?}"
+        );
     }
 
     #[test]

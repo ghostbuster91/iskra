@@ -131,7 +131,8 @@ return {
 
   -- The editor `use = "editor"` starts when no pane of the tab takes the file. `{path}`, `{line}`
   -- and `{col}` in `run` are replaced; without them `+<line>` and the path are added at the end.
-  -- Read by whoever opens the file: the window for a click or a hint, the CLI for `iskra open`.
+  -- Read by the window: for a click, a hint, and `iskra open` in a pane of the session it shows.
+  -- `iskra open` anywhere else is routed by the CLI, with the config of the machine it runs on.
   editor = {
     run = "nvim",
     -- "popup" (floating), "split_horizontal" (to the side), "split_vertical" (below) or "tab".
@@ -139,12 +140,13 @@ return {
   },
 
   -- Where `iskra open`, Shift+click on a path, hint OPEN, Ctrl+click on a link and
-  -- `iskra.open(...)` send a file, directory or address. `rules` are tried in order (rules
-  -- registered with `iskra.opener` first); when none matches, the defaults decide. Built-ins:
+  -- `iskra.open(...)` send a file, directory or address. `rules` are tried in order; when
+  -- none matches, the defaults decide. A rule's `run` may be a function (below). Built-ins:
   -- "editor" (a pane serving `open`, a Neovim of the tab, else `editor`), "editor_spawn",
   -- "cd", "desktop" (xdg-open) and "yank". The full list of keys and placeholders is in
   -- config.default.toml and docs/configuration.md.
-  -- Read by whoever opens the target: the window for a click or a hint, the CLI for `iskra open`.
+  -- Read by the window: for a click, a hint, and `iskra open` in a pane of the session it shows.
+  -- `iskra open` anywhere else is routed by the CLI, with the config of the machine it runs on.
   open = {
     default_file = { use = "editor" },
     default_dir = { use = "cd" },
@@ -278,11 +280,11 @@ return {
 --   end,
 -- })
 --
--- An opener decides in Lua: return false to let the next rule have the target, an action table
--- ({ run = {...}, ["in"] = "tab" }, { use = "yank" }, ...) to have it carried out, or nothing
--- once it opened the target itself.
+-- The `run` of a rule in `open.rules` may be a function that decides in Lua: return false to
+-- let the next rule have the target, an action table ({ run = {...}, ["in"] = "tab" },
+-- { use = "yank" }, ...) to have it carried out, or nothing once it opened the target itself.
 --
--- iskra.opener("logs", {
+-- open = { rules = { {
 --   ext = { "log" },
 --   run = function(target, ctx)
 --     if target.dir:find("/var/log/", 1, true) == 1 then
@@ -290,7 +292,7 @@ return {
 --     end
 --     return false
 --   end,
--- })
+-- } } }
 --
 -- iskra.on("status.changed", function(ev)
 --   if ev.session ~= iskra.window.session_id() then return end

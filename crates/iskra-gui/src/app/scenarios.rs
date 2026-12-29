@@ -11114,20 +11114,10 @@ fn opening_a_file_goes_on_without_an_editor_that_does_not_answer() {
     assert!(silent.wait().expect("the bridge").success());
 }
 
-/// The `[[open.rules]]`, a Lua opener and `iskra.open` of the scenario below. `@DIR@` is the
-/// directory holding the files.
+/// The `open.rules`, one of them a function, and `iskra.open` of the scenario below. `@DIR@` is
+/// the directory holding the files.
 const OPEN_RULES_LUA: &str = r#"
 local iskra = require("iskra")
-
-iskra.opener("logs", {
-  ext = { "log" },
-  run = function(t, ctx)
-    if t.name == "skip.log" then
-      return false
-    end
-    iskra.window.toast("Lua opened", t.name .. " from " .. ctx.pane.id)
-  end,
-})
 
 iskra.action("open-shot", function()
   local r = iskra.open("@DIR@/shot.png")
@@ -11141,6 +11131,16 @@ return {
   },
   open = {
     rules = {
+      {
+        name = "logs",
+        ext = { "log" },
+        run = function(t, ctx)
+          if t.name == "skip.log" then
+            return false
+          end
+          iskra.window.toast("Lua opened", t.name .. " from " .. ctx.pane.id)
+        end,
+      },
       {
         name = "tables",
         ext = { "csv" },
@@ -11273,24 +11273,6 @@ fn gui_open_guards_lua_cycles_reload_missing_pane_links_and_bg_reuse() {
     let dir = dir.canonicalize().expect("canonical dir");
     let config = r#"
 local iskra = require("iskra")
-iskra.opener("loop", {
-  ext = "cyc",
-  run = function()
-    return { lua = "loop" }
-  end,
-})
-iskra.opener("ask", {
-  ext = "ask",
-  run = function()
-    iskra.ui.input({ prompt = "Wait" })
-  end,
-})
-iskra.opener("own", {
-  ext = "own",
-  run = function(t, ctx)
-    return ctx.pane:split("horizontal", { cmd = { "sh", "-c", "echo OWN " .. t.name .. "; exec cat" } })
-  end,
-})
 iskra.action("check-gone-link", function()
   local ok, err = pcall(iskra.open, "iskra://pane/999999")
   iskra.window.toast("Gone link", (ok and "ok" or "err:") .. tostring(err))
@@ -11302,6 +11284,15 @@ end)
 return {
   open = {
     rules = {
+      -- It opens what routes back to it.
+      { ext = "cyc", run = function(t) return iskra.open(t.path).pane end },
+      { ext = "ask", run = function() iskra.ui.input({ prompt = "Wait" }) end },
+      {
+        ext = "own",
+        run = function(t, ctx)
+          return ctx.pane:split("horizontal", { cmd = { "sh", "-c", "echo OWN " .. t.name .. "; exec cat" } })
+        end,
+      },
       { name = "bg-code", ext = "rs", use = "editor", focus = false },
     },
   },
@@ -11355,7 +11346,7 @@ return {
     ));
     h.wait_line("./code.rs");
 
-    // 3. Lua `{ lua = "loop" }` stops cleanly at MAX_OPEN_DEPTH.
+    // 3. A function that opens what routes back to it stops cleanly at MAX_OPEN_DEPTH.
     let (row, col) = h.locate_line("./cyc.cyc");
     h.click(row, col + 3, 1, shift);
     wait_toast_saying(&mut h, "Not opened", "nested more than");
@@ -13668,15 +13659,15 @@ fn an_opener_that_opens_something_else_opens_it_from_the_pane_that_asked() {
     std::fs::write(dir.join("nested/data.idx"), "").expect("write a file");
     let config = r#"
 local iskra = require("iskra")
-iskra.opener("index", {
-  ext = { "idx" },
-  run = function(t)
-    return iskra.open(t.dir .. "/" .. t.stem .. ".csv").pane
-  end,
-})
 return {
   open = {
     rules = {
+      {
+        ext = { "idx" },
+        run = function(t)
+          return iskra.open(t.dir .. "/" .. t.stem .. ".csv").pane
+        end,
+      },
       {
         name = "tables",
         ext = { "csv" },
@@ -13797,24 +13788,24 @@ fn a_page_asked_for_does_not_open_once_the_window_shows_another_session() {
     let _ = serving.wait();
 }
 
-/// A rule can say which hosts it is for (`source.host`), and a Lua opener is told the host: a
-/// program only this machine has is not started on another one.
+/// A rule can say which hosts it is for (`source.host`), and a rule's function is told the host:
+/// a program only this machine has is not started on another one.
 #[test]
 fn a_rule_takes_only_what_is_opened_on_the_hosts_its_source_names() {
     let name = "a_rule_takes_only_what_is_opened_on_the_hosts_its_source_names";
     let config = r#"
-local iskra = require("iskra")
-iskra.opener("notes", {
-  ext = "md",
-  run = function(target, ctx)
-    local says = 'echo "a note opened on ' .. ctx.host .. ': ${0##*/}"; exec cat'
-    return { run = { "sh", "-c", says, target.path }, ["in"] = "split_vertical" }
-  end,
-})
 return {
   remote = { hosts = { "box" } },
   open = {
     rules = {
+      {
+        name = "notes",
+        ext = "md",
+        run = function(target, ctx)
+          local says = 'echo "a note opened on ' .. ctx.host .. ': ${0##*/}"; exec cat'
+          return { run = { "sh", "-c", says, target.path }, ["in"] = "split_vertical" }
+        end,
+      },
       {
         name = "here",
         ext = "csv",
@@ -13887,4 +13878,75 @@ return {
         "a note opened on box: notes.md",
     );
     assert_eq!(rule.as_deref(), Some("notes"));
+}
+
+/// What goes wrong in a rule's function that `iskra open` waits for is told to the command, and
+/// what such a function opens in turn is the program's as well: no page for a session not on
+/// screen.
+#[test]
+fn an_opener_run_for_iskra_open_ends_the_command_and_opens_no_page_for_a_session_left() {
+    let name = "an_opener_run_for_iskra_open_ends_the_command_and_opens_no_page_for_a_session_left";
+    let config = r#"
+local iskra = require("iskra")
+return { open = { rules = {
+  {
+    ext = "job",
+    run = function(target, ctx)
+      iskra.wait({ panes = ctx.pane, states = "done" })
+    end,
+  },
+  {
+    ext = "ask",
+    run = function()
+      local page = iskra.ui.input({ prompt = "Which page", required = true })
+      return iskra.open("https://example.org/" .. page).pane
+    end,
+  },
+} } }
+"#;
+    let mut h = Harness::start_with_lua_config(name, config, &[]);
+    let server = Rc::clone(h.home_server());
+    let shell = h.core().focused_pane.expect("attached");
+    let elsewhere = new_session_on(&server, "elsewhere");
+    let dir = dir_with_nested("open-opener-ends", "x.job");
+    std::fs::write(dir.join("nested/x.ask"), "").expect("write a file");
+    let (nested, machine) = (dir.join("nested"), dir.join("machine.toml"));
+    std::fs::write(&machine, "").expect("the machine's config");
+
+    // The window cannot wait for agents: the opener is stopped, and the command says why.
+    let mut open = open_from_pane(&server, shell, &nested, &machine, &["x.job"]);
+    let out = run_beside_window(&mut h, &mut open);
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "{out:?}");
+    assert!(said.contains("iskra do"), "{said}");
+
+    // The user leaves for another session while the opener waits for an answer.
+    let mut open = open_from_pane(&server, shell, &nested, &machine, &["x.ask"])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("run `iskra open`");
+    let asks = |core: &super::AppCore| {
+        matches!(
+            core.modal.as_ref().map(|m| &m.origin),
+            Some(ModalOrigin::Lua(_))
+        )
+    };
+    h.wait_until("the opener's question", |core, _| asks(core).then_some(()));
+    h.core_mut().focus_pane_in("elsewhere", elsewhere);
+    h.wait_until("the window on the other session", |core, _| {
+        (core.session_name == "elsewhere" && core.focused_pane == Some(elsewhere)).then_some(())
+    });
+    assert!(asks(h.core()), "the question is still asked");
+    h.type_text("report\n");
+    h.wait_until("the command to end", |_, _| {
+        open.try_wait().expect("wait for the command")
+    });
+    let out = open.wait_with_output().expect("what the command printed");
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "{out:?}");
+    assert!(said.contains("another session"), "{said}");
+    let opened = |e: &PlatformEffect| matches!(e, PlatformEffect::OpenUrl(_));
+    assert!(!h.effects().iter().any(opened), "{:?}", h.effects());
 }

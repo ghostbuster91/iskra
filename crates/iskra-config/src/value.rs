@@ -12,6 +12,9 @@ pub enum Value {
     Bool(bool),
     Array(Vec<Value>),
     Table(Table),
+    /// A function of a `config.lua`, by the name its Lua state keeps it under. Only where the
+    /// schema takes one (`run` of an `[open]` rule); a `config.toml` has none.
+    Function(String),
 }
 
 pub type Table = BTreeMap<String, Value>;

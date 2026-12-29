@@ -7788,6 +7788,11 @@ impl AppCore {
         if let Some(lua) = self.lua.as_mut() {
             lua.cancel(task);
         }
+        // An opener's open ends with it: whoever waits for that open is told why.
+        if self.open_lua_tasks.contains_key(&task) {
+            eprintln!("iskra-gui: Lua opener error: {why}");
+            return self.opener_decided(task, Err(why));
+        }
         self.show_toast("Lua error", why, Duration::from_secs(5));
     }
 

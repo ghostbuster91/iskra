@@ -1078,23 +1078,22 @@ impl Config {
         config_dir: Option<&Path>,
     ) -> Result<(Self, Vec<String>), String> {
         let root = toml::parse(input).map_err(|e| format!("TOML syntax error: {e}"))?;
-        Ok(Self::from_table_in(&root, config_dir, Vec::new(), &[]))
+        Ok(Self::from_table_in(&root, config_dir, Vec::new()))
     }
 
     /// Validate a config tree, whatever file format it was read from, into a `Config` alongside
     /// any non-fatal warnings. Settings that are wrong are left at their defaults.
     pub fn from_table(root: &Table) -> (Self, Vec<String>) {
-        Self::from_table_in(root, None, Vec::new(), &[])
+        Self::from_table_in(root, None, Vec::new())
     }
 
     /// [`Self::from_table`] for a config file in `config_dir`, where the relative paths in it
     /// start. A `config.lua` may have registered `lua_actions`, which its key bindings may name
-    /// (`"lua:<name>"`), and `lua_openers`, which `[[open.rules]]` may name (`lua = "<name>"`).
+    /// (`"lua:<name>"`).
     pub fn from_table_in(
         root: &Table,
         config_dir: Option<&Path>,
         lua_actions: Vec<NamedLuaAction>,
-        lua_openers: &[String],
     ) -> (Self, Vec<String>) {
         let mut cfg = Self {
             lua_actions,
@@ -1193,7 +1192,7 @@ impl Config {
                         warnings.push("`open` must be a table".to_string());
                         continue;
                     };
-                    open::parse_open_section(tbl, &mut cfg.open, lua_openers, &mut warnings);
+                    open::parse_open_section(tbl, &mut cfg.open, &mut warnings);
                 }
                 "flash" => {
                     let Some(tbl) = value.as_table() else {
@@ -3309,7 +3308,7 @@ x = "lua:missing"
                 title: Some("Workspace".to_string()),
             },
         ];
-        let (cfg, warnings) = Config::from_table_in(&root, None, actions, &[]);
+        let (cfg, warnings) = Config::from_table_in(&root, None, actions);
         assert_eq!(cfg.keys.direct[0].1, ConfigAction::LuaAction(1));
         assert_eq!(
             cfg.keys.leader_bindings,

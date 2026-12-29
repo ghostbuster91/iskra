@@ -109,7 +109,7 @@ No config file is copied to a host you reach with `iskra remote` or `[remote] ho
 of the machine it runs on:
 
 - **The window** runs on your machine and reads your config, also while it shows a session of
-  another host. A `config.lua`'s actions, event handlers and openers run in it too.
+  another host. A `config.lua`'s actions, event handlers and the functions of its `open` rules run in it too.
 - **The daemon** runs on the host and reads the host's config. The window sends it one thing: the
   theme, the first time it shows that host.
 - **The `iskra` CLI** reads the config of the machine it runs on. Typed in a pane of the host, that
@@ -193,7 +193,8 @@ A `run` rule starts its program on the host of the pane, which may not have it: 
   - `yank`: copies the target.
   The placement keys apply to the pane a built-in starts.
 - `rpc = "open"` calls a method of a pane in the tab that serves it ([ADR-0030](adr/0030-pane-structured-state-and-rpc.md)), with `{ path, line, col, uri, kind }`. As a table: `{ method = "open", scope = "session", fallback = { use = "editor_spawn" } }`.
-- `lua = "name"` runs an opener `config.lua` registered (below).
+
+In `config.lua`, `run` can also be a function that decides when the target is opened ([below](#rules-that-run-a-function)).
 
 `iskra open` in a pane is routed by the window that shows the pane's session, with that window's rules, also when the pane is on another host. When no window shows the session (an agent in a session in the background, a script), or the window does not take the target within two seconds (its machine sleeps, the link to it is down), the rules of the machine `iskra open` runs on decide.
 
@@ -245,28 +246,38 @@ return { keys = { leader_bindings = { W = "lua:agent-workspace" } } }
 
 An action never blocks the window: whenever it waits for the daemon or for you, the window keeps drawing. A step of an action between two waits is limited like the config is, and a failure shows a "Lua error" toast with the file and line ([ADR-0023](adr/0023-lua-actions-as-coroutines-in-the-gui.md); the whole API is in `iskra.meta.lua`).
 
-### Openers
+### Rules that run a function
 
-`iskra.opener` registers Lua that decides how something opens. With match keys it is a rule of its own, tried before `open.rules`; a bare function is one that rules name with `lua = "<name>"`. It gets the target (`path`, `uri`, `name`, `ext`, `dir`, `line`, …) and the context of the pane it was opened from, with `ctx.host`: `"local"`, or the name of the host the pane is on. It returns `false` to let the next rule have the target, an action table to have it carried out, or nothing once it has opened the target itself:
+In `config.lua` the `run` of a rule in `open.rules` can be a function. The rule stands in the list like any other: its match keys say what it takes, and `iskra open --list` shows it. The function gets the target (`path`, `uri`, `name`, `ext`, `dir`, `line`, …) and the context of the pane it was opened from, with `ctx.host`: `"local"`, or the name of the host the pane is on. It returns `false` to let the next rule have the target, an action table to have it carried out, or nothing once it has opened the target itself:
 
 ```lua
-iskra.opener("logs", {
-  ext = { "log" },
-  run = function(target, ctx)
-    if target.dir:find("/var/log/", 1, true) == 1 then
-      return { run = { "lnav", "{path}" }, ["in"] = "tab" }
-    end
-    return false
-  end,
-})
+local function logs(target, ctx)
+  if target.dir:find("/var/log/", 1, true) == 1 then
+    return { run = { "lnav", "{path}" }, ["in"] = "tab" }
+  end
+  return false
+end
 
+return {
+  open = {
+    rules = {
+      { name = "logs", ext = { "log" }, run = logs },
+      { name = "tables", ext = { "csv" }, run = { "vd", "{path}" } },
+    },
+  },
+}
+```
+
+Where the pane goes is the function's to say, in the table it returns: `in`, `ratio` and the other placement keys beside a function are refused when the config loads. `default_file`, `default_dir`, `default_uri` and the `fallback` of an `rpc` take a function as their `run` too. The table a function returns is settings only, with no function in it.
+
+```lua
 iskra.action("open-todo", function(ctx)
   local opened = iskra.open(ctx.cwd .. "/TODO.md", { ["in"] = "split_vertical" })
   iskra.window.toast("Opened", opened.rule or opened.action)
 end)
 ```
 
-`iskra.open(target, opts)` routes from an action, an event handler or an `iskra do` script, and returns `{ rule, action, pane }`. Without `pane` it opens from the focused pane; in an opener, from the pane the opener's own target was opened from. Openers run in the GUI for clicks, hints and an `iskra open` the window routes, and in the CLI for an `iskra open` no window routes (`ctx.has_window` is false there), never in the daemon.
+`iskra.open(target, opts)` routes from an action, an event handler or an `iskra do` script, and returns `{ rule, action, pane }`. Without `pane` it opens from the focused pane; in a rule's function, from the pane the function's own target was opened from. These functions run in the GUI for clicks, hints and an `iskra open` the window routes, and in the CLI for an `iskra open` no window routes (`ctx.has_window` is false there), never in the daemon.
 
 ### Reactive events, per-session themes & `iskra do`
 

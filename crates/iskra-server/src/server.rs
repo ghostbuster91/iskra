@@ -1908,16 +1908,22 @@ impl ServerState {
     /// are not routed again by the asker: the window may have opened the target already.
     fn cancel_open_asks_for_client(&mut self, client_id: ClientId) {
         self.open_asks.retain(|a| a.caller_id != client_id);
-        let orphaned: Vec<(ClientId, RequestId)> = self
+        let orphaned: Vec<PendingOpenAsk> = self
             .open_asks
             .extract_if(.., |a| a.window_id == client_id)
-            .map(|a| (a.caller_id, a.request_id))
             .collect();
-        for (caller_id, id) in orphaned {
-            let reply = WireReply::Error {
-                message: "the window closed before it answered".to_string(),
+        for ask in orphaned {
+            // A window opens nothing before it took the ask, so the asker may still route it
+            // itself. One that took it has maybe opened the target already.
+            let reply = if ask.taken {
+                WireReply::Error {
+                    message: "the window closed before it answered".to_string(),
+                }
+            } else {
+                WireReply::Opened(WireOpenAnswer::NoWindow)
             };
-            self.send_to_client(caller_id, &ServerMsg::Reply { id, reply });
+            let id = ask.request_id;
+            self.send_to_client(ask.caller_id, &ServerMsg::Reply { id, reply });
         }
     }
 
@@ -17358,13 +17364,19 @@ mod tests {
             })
         );
 
-        // A window that goes away has maybe opened it: the asker is not told to do it itself.
-        write_frame_blocking(&mut cli, &request(seen)).unwrap();
-        assert!(matches!(
-            rpc(&mut ctl, &ClientMsg::ListSessions),
-            ServerMsg::Sessions(_)
-        ));
-        assert!(asked(read_to(&mut last)).is_some());
+        // A window that goes away after it took an ask has maybe opened the target: the asker
+        // is not told to do it itself. An ask it had not taken is the asker's to route.
+        let mut asks = Vec::new();
+        for cli in [&mut cli, &mut ignored_cli] {
+            write_frame_blocking(cli, &request(seen)).unwrap();
+            assert!(matches!(
+                rpc(&mut ctl, &ClientMsg::ListSessions),
+                ServerMsg::Sessions(_)
+            ));
+            let (ask_id, _) = asked(read_to(&mut last)).expect("the window is asked");
+            asks.push(ask_id);
+        }
+        assert!(matches!(take(&mut last, asks[0]), WireReply::Overview(_)));
         drop(last);
         match read_frame_blocking::<_, ServerMsg>(&mut cli).unwrap() {
             Some(ServerMsg::Reply {
@@ -17373,6 +17385,11 @@ mod tests {
             }) => assert!(message.contains("closed"), "{message}"),
             other => panic!("expected an error, got {other:?}"),
         }
+        assert_eq!(
+            read_frame_blocking::<_, ServerMsg>(&mut ignored_cli).unwrap(),
+            Some(nobody.clone()),
+            "the ask the window had not taken when it went away"
+        );
 
         assert_eq!(
             rpc(&mut cli, &request(PaneId(4242))),

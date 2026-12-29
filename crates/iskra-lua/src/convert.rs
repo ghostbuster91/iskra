@@ -17,14 +17,35 @@ const MAX_DEPTH: usize = 32;
 /// Most values read from one config tree, so a shared-table DAG cannot expand exponentially.
 const MAX_VALUES: usize = 65_536;
 
-/// Read the table a config returned.
+/// Read a table of settings: one a config returned in part, or an opener's answer.
 pub(crate) fn config_tree(table: &mlua::Table, warnings: &mut Vec<String>) -> Table {
+    read_tree(table, warnings, None)
+}
+
+/// Read the table a config returned, and take the functions it has where a setting may be one:
+/// `run` under `open` (ADR-0031). Each is in the tree as a [`Value::Function`] of the name it
+/// is returned with, which says where it stands (`open.rules[2]`, `open.default_file`).
+pub(crate) fn config_tree_with_functions(
+    table: &mlua::Table,
+    warnings: &mut Vec<String>,
+) -> (Table, Vec<(String, mlua::Function)>) {
+    let mut functions = Vec::new();
+    let tree = read_tree(table, warnings, Some(&mut functions));
+    (tree, functions)
+}
+
+fn read_tree(
+    table: &mlua::Table,
+    warnings: &mut Vec<String>,
+    functions: Option<&mut Vec<(String, mlua::Function)>>,
+) -> Table {
     let mut reader = Reader {
         warnings,
         path: Vec::new(),
         open: Vec::new(),
         visited: 0,
         limit_warned: false,
+        functions,
     };
     match reader.table(table) {
         Some(Value::Table(tree)) => tree,
@@ -54,6 +75,8 @@ struct Reader<'a> {
     visited: usize,
     /// Whether the total value limit has already been reported.
     limit_warned: bool,
+    /// Where the functions that are settings go, when the tree may have any.
+    functions: Option<&'a mut Vec<(String, mlua::Function)>>,
 }
 
 impl Reader<'_> {
@@ -79,10 +102,22 @@ impl Reader<'_> {
         self.warnings.push(warning);
     }
 
+    /// Whether the value being read may be a function: the `run` of an `[open]` rule, default
+    /// or fallback.
+    fn takes_function(&self) -> bool {
+        let under_open = matches!(self.path.first(), Some(Segment::Key(k)) if k == "open");
+        let is_run = matches!(self.path.last(), Some(Segment::Key(k)) if k == "run");
+        self.path.len() > 1 && under_open && is_run
+    }
+
     /// `keys.direct."ctrl+b"`, `theme.palette[3]`.
     fn path_text(&self) -> String {
+        Self::text_of(&self.path)
+    }
+
+    fn text_of(path: &[Segment]) -> String {
         let mut out = String::new();
-        for segment in &self.path {
+        for segment in path {
             match segment {
                 Segment::Key(key) => {
                     if !out.is_empty() {
@@ -122,6 +157,13 @@ impl Reader<'_> {
                 }
             },
             mlua::Value::Table(t) => self.table(t),
+            mlua::Value::Function(f) if self.functions.is_some() && self.takes_function() => {
+                let place = Self::text_of(&self.path[..self.path.len() - 1]);
+                if let Some(functions) = self.functions.as_mut() {
+                    functions.push((place.clone(), f.clone()));
+                }
+                Some(Value::Function(place))
+            }
             other => {
                 self.warn(format!(
                     "a {} is not a setting (settings are strings, numbers, booleans and tables)",

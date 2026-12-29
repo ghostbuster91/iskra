@@ -186,7 +186,7 @@ pub(crate) fn run(socket: &Path, args: &[String]) {
     }
 }
 
-/// The user's config, and its Lua state when it registered openers.
+/// The user's config, and its Lua state when a rule of it runs a function.
 fn load_config() -> Result<(Config, Vec<String>, Option<LuaRuntime>), String> {
     let path = iskra_config::default_config_path();
     let loaded = iskra_lua::load_config_file(&path)
@@ -341,6 +341,9 @@ pub(crate) struct Opener {
     lua: Option<Rc<RefCell<LuaRuntime>>>,
     next_task: u64,
     depth: u32,
+    /// How many Lua openers this command runs itself now: what they open with `iskra.open` is
+    /// routed here too, by the rules that chose them.
+    own_openers: u32,
     /// Set while several targets are opened by one command.
     batch: Option<Batch>,
 }
@@ -372,6 +375,7 @@ impl Opener {
             lua: lua.map(|rt| Rc::new(RefCell::new(rt))),
             next_task: 1,
             depth: 0,
+            own_openers: 0,
             batch: None,
         }
     }
@@ -486,9 +490,9 @@ impl Opener {
             ));
         }
         // A dry run works without a daemon; it just cannot match `source.cwd` on a pane's cwd.
-        let sessions = match self.overview() {
-            Ok(s) => s,
-            Err(_) if args.dry_run => Vec::new(),
+        let (sessions, daemon) = match self.overview() {
+            Ok(s) => (s, true),
+            Err(_) if args.dry_run => (Vec::new(), false),
             Err(e) => return Err(e),
         };
         let pane_dir = args.pane.and_then(|p| pane_cwd(&sessions, p));
@@ -537,7 +541,9 @@ impl Opener {
             col: args.col.unwrap_or(target.col),
             ..target
         };
-        if let Some(pane) = args.pane
+        if daemon
+            && self.own_openers == 0
+            && let Some(pane) = args.pane
             && let Some(done) = self.open_in_window(&target, args, pane)?
         {
             return Ok(done);
@@ -595,8 +601,6 @@ impl Opener {
             let answer = match self.request(WireRequest::OpenInWindow(ask.clone())) {
                 Ok(WireReply::Opened(answer)) => answer,
                 Ok(other) => return Err(format!("unexpected reply: {other:?}")),
-                // A dry run works without a daemon.
-                Err(_) if args.dry_run => return Ok(None),
                 Err(e) => return Err(e),
             };
             match answer {
@@ -766,7 +770,9 @@ impl Opener {
                 };
                 let task = TaskId(self.next_task);
                 self.next_task += 1;
+                self.own_openers += 1;
                 let outcome = run_opener(&lua, task, opener, t, &ctx, self);
+                self.own_openers -= 1;
                 match outcome.map_err(|e| format!("Lua opener `{opener}`: {e}"))? {
                     OpenerOutcome::Pass => match rule {
                         Some(i) => self.route_from(r, i + 1),
@@ -780,17 +786,7 @@ impl Opener {
                         done.pane = pane;
                         Ok(done)
                     }
-                    OpenerOutcome::Route(route) => {
-                        let hop = matches!(route, OpenAction::Lua(_));
-                        if hop {
-                            self.depth += 1;
-                        }
-                        let res = self.carry_out(r, rule, &route);
-                        if hop {
-                            self.depth -= 1;
-                        }
-                        res
-                    }
+                    OpenerOutcome::Route(route) => self.carry_out(r, rule, &route),
                 }
             }
         }
@@ -1575,24 +1571,24 @@ in = "popup"
     }
 
     #[test]
-    fn lua_openers_decline_route_or_open_on_their_own() {
+    fn a_rules_function_declines_routes_or_opens_on_its_own() {
         let w = World::new("lua");
         let mut opener = w.lua_opener(
             r#"
-local iskra = require("iskra")
-iskra.opener("csv-lua", {
-  ext = "csv",
-  run = function(target, ctx)
-    assert(ctx.has_window == false)
-    assert(ctx.host == "local", ctx.host)
-    if target.name == "pass.csv" then return false end
-    if target.name == "route.csv" then
-      return { run = { "sh", "-c", "echo ROUTED $1; exec cat", "sh", target.path }, ["in"] = "split_vertical" }
-    end
-    return ctx.pane:split("horizontal", { cmd = { "sh", "-c", "echo SELF " .. target.name .. "; exec cat" } })
-  end,
-})
 return { open = { rules = {
+  {
+    name = "csv-lua",
+    ext = "csv",
+    run = function(target, ctx)
+      assert(ctx.has_window == false)
+      assert(ctx.host == "local", ctx.host)
+      if target.name == "pass.csv" then return false end
+      if target.name == "route.csv" then
+        return { run = { "sh", "-c", "echo ROUTED $1; exec cat", "sh", target.path }, ["in"] = "split_vertical" }
+      end
+      return ctx.pane:split("horizontal", { cmd = { "sh", "-c", "echo SELF " .. target.name .. "; exec cat" } })
+    end,
+  },
   { name = "csv", ext = "csv", run = { "sh", "-c", "echo DECLARED $1; exec cat", "sh", "{path}" } },
 } } }
 "#,
@@ -1650,39 +1646,24 @@ return { open = { rules = {
     }
 
     #[test]
-    fn lua_opener_cycles_stop_and_nested_open_reaches_full_depth() {
+    fn a_rules_function_opens_through_itself_only_so_deep() {
         let w = World::new("depth");
-        // Returning `{ lua = "loop" }` must hit MAX_OPEN_DEPTH instead of overflowing the stack.
-        let mut cyc = w.lua_opener(
-            r#"
-local iskra = require("iskra")
-iskra.opener("loop", {
-  ext = "csv",
-  run = function()
-    return { lua = "loop" }
-  end,
-})
-return {}
-"#,
-        );
-        let err = cyc.open_target(&w.args("a.csv", w.shell)).unwrap_err();
-        assert!(err.contains("nested more than"), "{err}");
-
         // Three nested `iskra.open` calls succeed (depths 0 -> 1 -> 2 -> 3), fourth fails at 4.
         let mut chain = w.lua_opener(
             r#"
 local iskra = require("iskra")
-iskra.opener("chain", {
-  ext = "step",
-  run = function(t, ctx)
-    local n = tonumber(t.stem)
-    if n <= 0 then
-      return { use = "yank" }
-    end
-    return iskra.open(tostring(n - 1) .. ".step", { pane = ctx.pane })
-  end,
-})
-return {}
+return { open = { rules = {
+  {
+    ext = "step",
+    run = function(t, ctx)
+      local n = tonumber(t.stem)
+      if n <= 0 then
+        return { use = "yank" }
+      end
+      return iskra.open(tostring(n - 1) .. ".step", { pane = ctx.pane })
+    end,
+  },
+} } }
 "#,
         );
         let ok = chain.open_target(&w.args("3.step", w.shell)).unwrap();

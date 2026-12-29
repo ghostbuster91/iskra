@@ -454,8 +454,9 @@ pub enum OpenAction {
         focus: Option<bool>,
         fallback: Option<Box<OpenAction>>,
     },
-    /// The Lua opener registered under this name (`iskra.opener`). It may decline, and the
-    /// rules after its rule are tried.
+    /// A function of `config.lua` (`run = function(target, ctx) ... end`), by the name its Lua
+    /// state keeps it under: where it stands in the config. It may decline, and the rules after
+    /// its rule are tried.
     Lua(String),
 }
 
@@ -605,7 +606,7 @@ impl OpenRule {
 /// `[open]`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct OpenConfig {
-    /// In order: the matched openers a `config.lua` registered, then `[[open.rules]]`.
+    /// `[[open.rules]]`, in order.
     pub rules: Vec<OpenRule>,
     pub default_file: OpenAction,
     pub default_dir: OpenAction,
@@ -1209,17 +1210,15 @@ pub fn pane_cwd(sessions: &[SessionOverview], pane: PaneId) -> Option<String> {
 /// Keys of a rule, and of an action table (`default_*`, a Lua opener's answer).
 const MATCH_KEYS: &[&str] = &["name", "kind", "match", "ext", "scheme", "source"];
 const SOURCE_KEYS: &[&str] = &["cwd", "host"];
-const ACTION_KEYS: &[&str] = &["run", "use", "rpc", "lua"];
+const ACTION_KEYS: &[&str] = &["run", "use", "rpc"];
 const PLACEMENT_KEYS: &[&str] = &[
     "in", "ratio", "width", "height", "focus", "cwd", "tab_name", "env",
 ];
 
-/// Read `[open]` into `out`. `lua_openers` are the names a `config.lua` registered with
-/// `iskra.opener`, which `lua = "<name>"` may name.
+/// Read `[open]` into `out`.
 pub(crate) fn parse_open_section(
     tbl: &BTreeMap<String, Value>,
     out: &mut OpenConfig,
-    lua_openers: &[String],
     warnings: &mut Vec<String>,
 ) {
     for (k, v) in tbl {
@@ -1235,7 +1234,7 @@ pub(crate) fn parse_open_section(
                         warnings.push(format!("`{key}` must be a table"));
                         continue;
                     };
-                    match parse_rule(&key, rule, lua_openers) {
+                    match parse_rule(&key, rule) {
                         Ok(rule) => {
                             if let Some(name) = &rule.name
                                 && out.rules.iter().any(|r| r.name.as_ref() == Some(name))
@@ -1261,7 +1260,7 @@ pub(crate) fn parse_open_section(
                 };
                 let mut problems = Vec::new();
                 validate_action_table_keys(&key, t, &mut problems);
-                match parse_action(&key, t, lua_openers, &mut problems) {
+                match parse_action(&key, t, &mut problems) {
                     Some(action) if problems.is_empty() => match k.as_str() {
                         "default_file" => out.default_file = action,
                         "default_dir" => out.default_dir = action,
@@ -1281,11 +1280,7 @@ pub(crate) fn parse_open_section(
 
 /// One rule. Problems in it drop the whole rule: half a rule would open things somewhere the
 /// user did not ask for.
-pub fn parse_rule(
-    key: &str,
-    t: &BTreeMap<String, Value>,
-    lua_openers: &[String],
-) -> Result<OpenRule, Vec<String>> {
+pub fn parse_rule(key: &str, t: &BTreeMap<String, Value>) -> Result<OpenRule, Vec<String>> {
     let mut problems = Vec::new();
     let name = match t.get("name") {
         None => None,
@@ -1335,7 +1330,7 @@ pub fn parse_rule(
             KindFilter::Any
         }
     };
-    let action = parse_action(&key, t, lua_openers, &mut problems);
+    let action = parse_action(&key, t, &mut problems);
     match action {
         Some(action) if problems.is_empty() => Ok(OpenRule {
             name,
@@ -1386,12 +1381,11 @@ pub fn validate_action_table_keys(
     }
 }
 
-/// The action of a rule or of a table naming one (`run`, `use`, `rpc` or `lua`, with
-/// placement), or `None` with the problems pushed.
+/// The action of a rule or of a table naming one (`run`, `use` or `rpc`, with placement), or
+/// `None` with the problems pushed.
 pub fn parse_action(
     key: &str,
     t: &BTreeMap<String, Value>,
-    lua_openers: &[String],
     problems: &mut Vec<String>,
 ) -> Option<OpenAction> {
     let given: Vec<&str> = ACTION_KEYS
@@ -1402,12 +1396,12 @@ pub fn parse_action(
     let placement = parse_placement(key, t, problems);
     match given.as_slice() {
         [] => {
-            problems.push(format!("`{key}` needs one of `run`, `use`, `rpc` or `lua`"));
+            problems.push(format!("`{key}` needs one of `run`, `use` or `rpc`"));
             None
         }
         [one] => {
             let value = t.get(*one)?;
-            parse_action_value(key, one, value, placement, lua_openers, problems)
+            parse_action_value(key, one, value, placement, problems)
         }
         many => {
             problems.push(format!(
@@ -1422,9 +1416,10 @@ pub fn parse_action(
     }
 }
 
+/// `whose` is what the keys have nothing to place for: "to a `rpc` action".
 fn reject_unused_placement(
     key: &str,
-    kind: &str,
+    whose: &str,
     placement: &Placement,
     allow_focus: bool,
     problems: &mut Vec<String>,
@@ -1440,9 +1435,7 @@ fn reject_unused_placement(
         ("env", !placement.env.is_empty()),
     ] {
         if present {
-            problems.push(format!(
-                "`{key}.{name}` does not apply to a `{kind}` action"
-            ));
+            problems.push(format!("`{key}.{name}` does not apply {whose}"));
         }
     }
 }
@@ -1452,10 +1445,18 @@ fn parse_action_value(
     which: &str,
     value: &Value,
     placement: Placement,
-    lua_openers: &[String],
     problems: &mut Vec<String>,
 ) -> Option<OpenAction> {
     match which {
+        // A function of `config.lua` decides when the target is opened, placement included.
+        "run" if matches!(value, Value::Function(_)) => {
+            let Value::Function(name) = value else {
+                return None;
+            };
+            let whose = "when `run` is a function: the action it returns says where";
+            reject_unused_placement(key, whose, &placement, false, problems);
+            Some(OpenAction::Lua(name.clone()))
+        }
         "run" => {
             let mut warnings = Vec::new();
             let argv = parse_command_line(&format!("{key}.run"), value, &mut warnings);
@@ -1475,27 +1476,8 @@ fn parse_action_value(
                 None
             }
         },
-        "lua" => {
-            reject_unused_placement(key, "lua", &placement, false, problems);
-            match value.as_str() {
-                Some(name) if lua_openers.iter().any(|n| n == name) => {
-                    Some(OpenAction::Lua(name.to_string()))
-                }
-                Some(name) => {
-                    problems.push(format!(
-                        "`{key}.lua`: no Lua opener is named `{name}` (config.lua registers them \
-                         with iskra.opener)"
-                    ));
-                    None
-                }
-                None => {
-                    problems.push(format!("`{key}.lua` must be an opener's name"));
-                    None
-                }
-            }
-        }
         "rpc" => {
-            reject_unused_placement(key, "rpc", &placement, true, problems);
+            reject_unused_placement(key, "to a `rpc` action", &placement, true, problems);
             let rkey = format!("{key}.rpc");
             match value {
                 Value::String(method) if valid_method(method) => Some(OpenAction::Rpc {
@@ -1530,12 +1512,11 @@ fn parse_action_value(
                         Some(Value::Table(f)) => {
                             let fkey = format!("{rkey}.fallback");
                             if f.contains_key("rpc") {
-                                problems
-                                    .push(format!("`{fkey}` is a `run`, `use` or `lua` action"));
+                                problems.push(format!("`{fkey}` is a `run` or `use` action"));
                                 return None;
                             }
                             validate_action_table_keys(&fkey, f, problems);
-                            Some(Box::new(parse_action(&fkey, f, lua_openers, problems)?))
+                            Some(Box::new(parse_action(&fkey, f, problems)?))
                         }
                         Some(_) => {
                             problems.push(format!(
@@ -2135,7 +2116,7 @@ use = "yank"
             "default_dir.use",
             "needs one of",
             "a rule does one thing",
-            "no Lua opener is named `missing`",
+            "unknown key `open.rules.x.lua`",
             "open.rules.y.ratio",
             "ISKRA_PANE",
             "unknown key `open.rules.y.colour`",
@@ -2143,6 +2124,60 @@ use = "yank"
         ] {
             assert!(all.contains(expected), "missing {expected:?} in:\n{all}");
         }
+    }
+
+    #[test]
+    fn a_rule_may_run_a_function_which_then_says_where_it_opens() {
+        let function = |name: &str| Value::Function(name.to_string());
+        let rule = |pairs: Vec<(&str, Value)>| -> BTreeMap<String, Value> {
+            pairs.into_iter().map(|(k, v)| (k.to_string(), v)).collect()
+        };
+        let csv = Value::String("csv".to_string());
+        let parsed = parse_rule(
+            "open.rules[1]",
+            &rule(vec![
+                ("ext", csv.clone()),
+                ("run", function("open.rules[1]")),
+            ]),
+        )
+        .expect("a rule");
+        assert_eq!(parsed.action, OpenAction::Lua("open.rules[1]".into()));
+        assert_eq!(parsed.exts, ["csv"]);
+        // The rule's own placement would be ignored without a word.
+        let placed = parse_rule(
+            "open.rules[2]",
+            &rule(vec![
+                ("ext", csv),
+                ("run", function("open.rules[2]")),
+                ("in", Value::String("popup".to_string())),
+            ]),
+        );
+        assert_eq!(
+            placed,
+            Err(vec![
+                "`open.rules[2].in` does not apply when `run` is a function: the action it \
+                 returns says where"
+                    .to_string()
+            ])
+        );
+        // A pane that takes the call first, and the function when none does.
+        let fallback = rule(vec![("run", function("open.rules[3].rpc.fallback"))]);
+        let rpc = rule(vec![
+            ("method", Value::String("open".to_string())),
+            ("fallback", Value::Table(fallback)),
+        ]);
+        let parsed = parse_rule("open.rules[3]", &rule(vec![("rpc", Value::Table(rpc))]));
+        let Ok(OpenRule {
+            action: OpenAction::Rpc { fallback, .. },
+            ..
+        }) = parsed
+        else {
+            panic!("an rpc rule: {parsed:?}");
+        };
+        assert_eq!(
+            fallback.as_deref(),
+            Some(&OpenAction::Lua("open.rules[3].rpc.fallback".into()))
+        );
     }
 
     #[test]

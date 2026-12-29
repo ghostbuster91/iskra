@@ -184,7 +184,7 @@ replace_popup = true
 #   use = "..."  one of the built-ins above.
 #   rpc = "open" call this method on a pane of the tab that serves it (ADR-0030); as a table,
 #                { method = "open", scope = "session", fallback = { use = "editor_spawn" } }.
-#   lua = "name" an opener `config.lua` registered with iskra.opener.
+#   In a config.lua, `run` can also be a function that decides when the target is opened.
 #
 # [[open.rules]]
 # name = "csv"
