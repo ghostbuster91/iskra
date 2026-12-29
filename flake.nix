@@ -500,8 +500,8 @@
                 touch $out
               '';
 
-          # The installed Pi extension under Pi's events, with a stand-in for `iskra`. Then with
-          # this build's `iskra`, which it calls without being told where it is.
+          # The installed Pi extension under Pi's events, with a stand-in for `iskra`, plus checks
+          # on the installed layout and the pinned `iskra` store path.
           pi-extension =
             pkgs.runCommand "iskra-pi-extension-check"
               {

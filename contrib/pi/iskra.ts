@@ -1,7 +1,7 @@
 /** Running the `iskra` CLI without getting in Pi's way: never on its event loop, never loud. */
 
 import { spawn } from "node:child_process";
-import { accessSync, constants } from "node:fs";
+import { accessSync, constants, statSync } from "node:fs";
 import { delimiter, join } from "node:path";
 
 /** `iskra` binary to call; the Nix-built extension pins this to the matching store path. */
@@ -15,9 +15,13 @@ export function insideIskra(): boolean {
 	if (!process.env.ISKRA_PANE) return false;
 	const candidates = ISKRA_BIN.includes("/")
 		? [ISKRA_BIN]
-		: (process.env.PATH ?? "").split(delimiter).map((dir) => join(dir, ISKRA_BIN));
+		: (process.env.PATH ?? "")
+				.split(delimiter)
+				.filter(Boolean)
+				.map((dir) => join(dir, ISKRA_BIN));
 	return candidates.some((file) => {
 		try {
+			if (!statSync(file).isFile()) return false;
 			accessSync(file, constants.X_OK);
 			return true;
 		} catch {

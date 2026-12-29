@@ -189,15 +189,21 @@ pub fn pi_turns(jsonl: &str) -> Vec<Turn> {
                 .is_some_and(|t| t != "session")
         })
         .collect();
-    let id = |e: &Value| e.get("id").and_then(Value::as_str).map(str::to_string);
-    let branch: Vec<&Value> = if entries.last().is_some_and(|e| id(e).is_some()) {
-        let mut by_id: HashMap<String, &Value> =
-            entries.iter().filter_map(|e| Some((id(e)?, e))).collect();
-        // Taken out as it is walked, so a file with a loop ends too.
-        let mut branch: Vec<&Value> = std::iter::successors(entries.last(), |e| {
-            by_id.remove(e.get("parentId")?.as_str()?)
-        })
-        .collect();
+    fn entry_id(e: &Value) -> Option<&str> {
+        e.get("id").and_then(Value::as_str)
+    }
+    let branch: Vec<&Value> = if let Some(last) = entries.last()
+        && let Some(last_id) = entry_id(last)
+    {
+        let mut by_id: HashMap<&str, &Value> = entries
+            .iter()
+            .filter_map(|e| Some((entry_id(e)?, e)))
+            .collect();
+        // Taken out as it is walked, starting with the leaf, so a file with a loop ends too.
+        by_id.remove(last_id);
+        let mut branch: Vec<&Value> =
+            std::iter::successors(Some(last), |e| by_id.remove(e.get("parentId")?.as_str()?))
+                .collect();
         branch.reverse();
         branch
     } else {
@@ -263,7 +269,12 @@ fn pi_prompt(text: &str) -> String {
     let typed = || {
         let (name, rest) = text.strip_prefix("<skill name=\"")?.split_once('"')?;
         let (_, args) = rest.rsplit_once("\n</skill>")?;
-        Some(format!("/skill:{name} {}", args.trim()).trim().to_string())
+        let prefix = if name == "iskra:merge" {
+            "/"
+        } else {
+            "/skill:"
+        };
+        Some(format!("{prefix}{name} {}", args.trim()).trim().to_string())
     };
     typed().unwrap_or_else(|| text.to_string())
 }
@@ -290,7 +301,7 @@ fn reported_turns(socket: &Path, pane: PaneId, app: Option<&str>) -> Vec<Turn> {
     let kept = kept_turns(socket, pane, true).unwrap_or_default();
     kept.into_iter()
         .rev()
-        .filter(|t| t.app.is_none() || t.app.as_deref().map(canonical_app) == app)
+        .filter(|t| app.is_none() || t.app.is_none() || t.app.as_deref().map(canonical_app) == app)
         .map(|t| Turn {
             prompt: t.prompt.unwrap_or_default(),
             tools: Vec::new(),
@@ -1070,9 +1081,18 @@ mod tests {
         let last = vec![turn("now add a test", &["write"], &["Added."])];
         assert_eq!(pi_turns(end), last);
 
-        // A loop, which Pi never writes, ends.
+        // A loop, which Pi never writes, ends without repeating the leaf entry.
         let looped = PI_FIXTURE.replacen(r#""parentId":null"#, r#""parentId":"a4""#, 1);
         assert_eq!(pi_turns(&looped), pi_turns(PI_FIXTURE));
+        let user_leaf_loop = concat!(
+            r#"{"type":"message","id":"u1","parentId":"u2","message":{"role":"user","content":"one"}}"#,
+            "\n",
+            r#"{"type":"message","id":"u2","parentId":"u1","message":{"role":"user","content":"two"}}"#,
+        );
+        assert_eq!(
+            pi_turns(user_leaf_loop),
+            vec![turn("one", &[], &[]), turn("two", &[], &[])]
+        );
 
         // The first version: no ids, one branch.
         let old = concat!(
@@ -1101,6 +1121,9 @@ mod tests {
             prompt(&format!("{skill}\n\nthe parser")),
             "/skill:review the parser"
         );
+        let merge =
+            "<skill name=\"iskra:merge\" location=\"/s/SKILL.md\">\nBody\n</skill>\n\n--keep";
+        assert_eq!(prompt(merge), "/iskra:merge --keep");
         assert_eq!(prompt("<skill name=\"cut"), "<skill name=\"cut");
     }
 
