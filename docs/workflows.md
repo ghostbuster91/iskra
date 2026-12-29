@@ -1500,7 +1500,10 @@ iskra remote build-box --close                 # end the connection, for everyth
   the daemon outlives your ssh session.
 - **What runs where:** panes, agents, their hooks, git and worktrees all live on the remote. GUI
   actions that run the CLI (fork, review, handoff, `wt finish`, layouts) run it on the remote
-  through the master. Send-to-agent pastes stay inline instead of going to a local context file.
+  through the master, where it reads the remote's config: the palette lists the layouts of your
+  config, and one the remote's config does not have fails with a toast that names the remote.
+  [Whose config applies on a remote host](configuration.md#whose-config-applies-on-a-remote-host)
+  lists every setting. Send-to-agent pastes stay inline instead of going to a local context file.
   The clipboard and desktop notifications are on your machine. A hinted file path or `file://` link
   is a file of the remote and opens in the editor there; `use = "desktop"` refuses it. Web links open
   on your machine.

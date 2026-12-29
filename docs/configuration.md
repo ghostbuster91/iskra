@@ -10,14 +10,16 @@ iskra theme list                          # list built-in, imported and Ghostty 
 iskra theme import ~/Downloads/Foo.itermcolors  # add a Ghostty or iTerm2 theme
 ```
 
-The full default config, with every section commented, is [`crates/iskra-config/config.default.toml`](../crates/iskra-config/config.default.toml); it is exactly what `iskra config init` writes. The most commonly changed settings:
+The full default config, with every section commented, is [`crates/iskra-config/config.default.toml`](../crates/iskra-config/config.default.toml); it is exactly what `iskra config init` writes. Each section there says which program reads it: the window, the daemon or the `iskra` CLI. That matters once a window shows [a session of another host](#whose-config-applies-on-a-remote-host). The most commonly changed settings:
 
 ```toml
 [font]
+# read by the window
 # family = "JetBrains Mono Nerd Font"     # default: auto-select a Nerd Font / monospace
 size = 12.0
 
 [theme]
+# read by the window and the daemon
 # kanagawa, kanagawa-dragon, kanagawa-lotus, tokyo-night, catppuccin-mocha,
 # catppuccin-latte, gruvbox-dark, gruvbox-light, rose-pine, nord,
 # or any theme from `iskra theme list` (e.g. Ghostty's "Catppuccin Frappe")
@@ -25,50 +27,61 @@ name = "kanagawa"
 # file = "~/Downloads/Dracula.itermcolors"  # or load a theme file directly; a relative path starts at the config's directory
 
 [keys]
+# read by the window
 leader = "ctrl+b"                         # "ctrl+a", "ctrl+space", or "none"
 
 [keys.direct]
 # "ctrl+shift+p" = "command_palette"      # "none" unbinds a default
 
 [terminal]
+# read by the daemon; confirm_close by the window
 shell_integration = true                  # load iskra's integration into the zsh of new panes (workflows §1.5)
 restore_sessions = true                   # open your sessions again after a reboot (workflows, "After a reboot")
 renumber_tabs = true                      # closing a tab renumbers the ones left; false keeps their numbers
 confirm_close = "running"                 # ask before closing a pane or tab: "running" (a program runs in it), "always", "never"
 
 [sidebar]
+# read by the window
 enabled = false                           # agent sidebar on startup
 
 [mouse]
+# read by the window
 link_modifier = "ctrl"                    # held while clicking a link to open it; or "alt", "shift", "super"
 path_modifier = "shift"                   # the same for a file path, opened as [open] says; "none" turns it off
 
 [editor]
+# read by whoever opens the file: the window (click, hint) or the CLI (`iskra open`)
 run = "nvim"                              # the editor `use = "editor"` starts (workflows §5)
 in = "popup"                              # or "split_horizontal" (to the side), "split_vertical", "tab"
 
 [[open.rules]]                            # where files and addresses open (see below)
+# read by whoever opens the target: the window (click, hint) or the CLI (`iskra open`)
 ext = ["csv", "tsv"]
 run = ["vd", "{path}"]
 in = "split_horizontal"
 
 [window]
+# read by the window
 time_marks = false                        # a window starts with the times of commands shown (workflows, "Time marks")
 failure_marks = true                      # a red bar beside commands that failed
 
 [flash]
+# read by the window
 scope = "window"                          # flash jump and hints label every visible pane; "pane" = focused only
 
 [notifications]
+# read by the window
 agents = true                             # notify when an agent needs you
 command_finished_after = "10s"            # notify when a command this long finishes out of view; "off" never does
 
 [history]
+# read by the daemon; scope by the window
 enabled = true                            # record the commands typed in zsh (workflows, "History of commands")
 # ignore = ["*--password*"]               # patterns of commands that are not recorded
 scope = "project"                         # where Ctrl+R in zsh searches first: "project", "directory", "session", "host", "all_hosts"
 
 [history.keys]                            # in that search
+# read by the window
 scope = "ctrl+r"                          # next scope
 prev_scope = "ctrl+shift+r"               # previous scope
 failed = "alt+f"                          # only what failed
@@ -79,8 +92,48 @@ copy = "alt+c"
 delete = "alt+d"                          # pressed twice
 
 [remote]
+# read by the window
 # hosts = ["build-box"]                   # other machines whose sessions this window shows too (workflows §6.1)
 ```
+
+## Whose config applies on a remote host
+
+**Keep the same config file on every host.** Each program takes its own keys from it, so with one
+file everywhere you never have to know which of them reads a setting. Paths in it (`shell`,
+`[projects] dirs`, a shader) have to exist on each machine; a `config.lua` can tell them apart
+with `iskra.hostname`. After changing the file on a host, `iskra reload-config` there gives it to
+that host's daemon. The rest of this section is for when the files differ, or a host has none.
+
+No config file is copied to a host you reach with `iskra remote` or `[remote] hosts`
+([workflows §6](workflows.md#6-remote-attach-over-ssh-iskra-remote)). Each program reads the config
+of the machine it runs on:
+
+- **The window** runs on your machine and reads your config, also while it shows a session of
+  another host. A `config.lua`'s actions, event handlers and openers run in it too.
+- **The daemon** runs on the host and reads the host's config. The window sends it one thing: the
+  theme, the first time it shows that host.
+- **The `iskra` CLI** reads the config of the machine it runs on. Typed in a pane of the host, that
+  is the host. The window's own CLI work for a host (fork, review, hand off, merge a worktree, the
+  project picker, layouts) runs on the host as well.
+
+| Setting | On a session of another host |
+|---|---|
+| `[font]`, `[window]`, `[keys]`, `[sidebar]`, `[copy_mode]`, `[mouse]`, `[flash]`, `[shader]`, `[remote]` | yours |
+| `[notifications]`, `[agents.approvals]` | yours |
+| `[history] scope`, `[history.keys]`, `[terminal] confirm_close` | yours |
+| `[theme]` | yours; the host's panes get its colors from the window |
+| `[commands.*]` | yours; the command runs on the host |
+| `[open]`, `[editor]` for a click, a hint or `iskra.open(...)` | yours; the editor starts on the host, and `use = "desktop"` refuses a file of the host |
+| `[terminal]` `scrollback_lines`, `shell`, `shell_integration`, `restore_sessions`, `new_tab_cwd`, `renumber_tabs` | the host's |
+| `[graphics]`, `[agents] stall_after`, `[history] enabled` and `ignore` | the host's |
+| `[worktree]`, `[projects]`, the other `[agents]` keys (adapters, `reviewer`, `review_prompt`, `handoff_*`) | the host's |
+| `[layouts.*]` | the host's. The palette lists the names in your config; one the host's config does not have fails with a toast that names the host |
+| `[open]`, `[editor]` for `iskra open` typed in a pane of the host | the host's |
+| a project's `.iskra.toml` and `iskra trust` | the host's |
+
+A host with no config has the defaults for its rows: no `[projects] dirs`, no layouts, `$SHELL`
+as the shell. Put a config there for those. Text sent to an agent on another host is always pasted
+inline, whatever `[agents] send_inline_max_bytes` says: a context file would be on your machine.
 
 ## Opening files and links (`[open]`)
 

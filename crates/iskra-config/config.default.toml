@@ -1,13 +1,21 @@
 # iskra configuration (`~/.config/iskra/config.toml`)
 # Changes are hot-reloaded live by `iskra-gui` (or via `iskra reload-config` / `Ctrl+Shift+R`).
+#
+# Three programs read this file: the window (`iskra-gui`), the daemon that owns the panes
+# (`iskra-server`) and the `iskra` CLI. Every section says which. It matters when the window shows
+# a session of another host (`iskra remote`, `[remote] hosts`): the window reads the file on your
+# machine, the daemon and the CLI read the one on the host. With the same file on every host
+# there is nothing to keep apart (docs/configuration.md, "Whose config applies on a remote host").
 
 [font]
+# Read by the window.
 # Leave commented to auto-select JetBrains Mono Nerd Font / monospace.
 # family = "JetBrains Mono Nerd Font"
 size = 12.0
 line_height = 1.25
 
 [window]
+# Read by the window.
 # Space between each pane's edge and its text, on every side (logical px). Two split panes
 # end up twice this far apart.
 padding = 6.0
@@ -24,6 +32,7 @@ time_marks = false
 failure_marks = true
 
 [terminal]
+# Read by the daemon; `confirm_close` by the window.
 # Rows of scrollback per pane; 0 keeps none. The daemon only uses memory for rows that were
 # printed: a pane that filled all 100000 takes about 70 MB at 80 columns, 170 MB at 200.
 scrollback_lines = 100000
@@ -50,6 +59,7 @@ renumber_tabs = true
 confirm_close = "running"
 
 [theme]
+# Read by the window and the daemon; the daemon of another host gets the window's.
 # Built-in themes: kanagawa, kanagawa-dragon, kanagawa-lotus, tokyo-night,
 # catppuccin-mocha, catppuccin-latte, gruvbox-dark, gruvbox-light, rose-pine, nord
 # `name` also finds Ghostty / iTerm2 themes (any case) in ~/.config/iskra/themes
@@ -72,6 +82,7 @@ name = "kanagawa"
 # inactive_dim_alpha = 0.22
 
 [keys]
+# Read by the window, as `[keys.direct]` and `[keys.leader_bindings]` are.
 # Prefix key for tmux-style multiplexing ("ctrl+b", "ctrl+a", "ctrl+space", or "none").
 leader = "ctrl+b"
 # Programs that get the direct pane focus/resize keys (Alt+Arrows, Ctrl+Arrows) instead of
@@ -114,16 +125,19 @@ leader = "ctrl+b"
 # "&" = "close_tab"
 
 [sidebar]
+# Read by the window.
 enabled = false
 width_cols = 28
 
 [copy_mode]
+# Read by the window.
 # Exit Copy Mode after releasing a mouse drag selection that copies to the clipboard.
 # When false (default), iskra stays in Copy Mode so you can keep browsing scrollback.
 # Double- and triple-click always copy the word/line and exit Copy Mode.
 exit_on_mouse_copy = false
 
 [mouse]
+# Read by the window.
 # The modifier to hold while clicking a link (OSC 8 or a plain URL) to open it:
 # "ctrl", "alt", "shift" or "super".
 link_modifier = "ctrl"
@@ -132,6 +146,7 @@ link_modifier = "ctrl"
 path_modifier = "shift"
 
 [editor]
+# Read by whoever opens the file: the window for a click or a hint, the CLI for `iskra open`.
 # What a clicked file path opens in. `run` is a command line or an argv array. `{path}`, `{line}`
 # and `{col}` in it are replaced; without them `+<line>` and the path are added at the end.
 run = "nvim"
@@ -139,6 +154,7 @@ run = "nvim"
 in = "popup"
 
 [open]
+# Read by whoever opens the target: the window for a click or a hint, the CLI for `iskra open`.
 # Where `iskra open <target>`, Shift+click on a path, hint OPEN, Ctrl+click on a link and
 # `iskra.open(...)` in Lua send a file, directory or address. `[[open.rules]]` are tried in order;
 # the first that matches decides. When none does, these defaults do:
@@ -187,10 +203,12 @@ replace_popup = true
 # in = "popup"
 
 [flash]
+# Read by the window.
 # Which panes flash jump and hints label: "window" (every visible pane) or "pane" (the focused one).
 scope = "window"
 
 [notifications]
+# Read by the window, as `[notifications.approve_keys]` is.
 # Desktop notification when an agent needs you while the iskra window is unfocused.
 # Clicking it focuses that agent's pane; "Approve" answers a permission prompt.
 agents = true
@@ -208,6 +226,8 @@ claude = "1"
 codex = "y"
 
 [agents]
+# Read by the CLI; `stall_after` by the daemon and `[agents.approvals]` by the window. Text the
+# window sends to an agent follows the window's `send_inline_max_bytes` and `context_dir`.
 # Sending command output or an agent's reply to an agent (Copy Mode `a`, palette "Agent: Send Last
 # Command Output / Agent Reply", hint action SEND, `iskra send --from-last-output|--from-last-turn`).
 # Text above this many bytes is written to a file and pasted as `@<path>`; 0 always uses a file.
@@ -247,6 +267,7 @@ stall_after = "10m"
 # qwen-code = { approve = "1", deny = "3" }
 
 [graphics]
+# Read by the daemon.
 # Kitty graphics protocol (icat, chafa, notcurses, image.nvim, ...).
 enabled = true
 # Per-pane image storage limit in MiB (0 disables image storage).
@@ -257,6 +278,7 @@ allow_temp_file = true
 allow_shared_mem = true
 
 [shader]
+# Read by the window.
 # A Ghostty-compatible custom shader (GLSL `mainImage`), run over the focused pane: cursor
 # trails, glows and the like. `~/` works, and a relative path starts at this file's directory.
 # It is recompiled on every config reload. See contrib/shaders/ for one that ships with iskra.
@@ -275,6 +297,7 @@ animation_secs = 2.0
 # max_fps = 60
 
 [worktree]
+# Read by the CLI.
 # Directory new worktrees go in. `{project}` is the main checkout's directory name, `~` and `$VAR`
 # are expanded, and a relative path starts at the main checkout.
 dir = "../{project}__worktrees"
@@ -289,6 +312,7 @@ merge_strategy = "rebase"
 # post_create = ["npm install"]
 
 [projects]
+# Read by the CLI, which the window's project picker runs.
 # Directories scanned by the project session picker (`Ctrl+b O` / `iskra projects`).
 # dirs = ["~/workspace"]
 # Maximum subdirectory depth to scan under each root (1 to 4).
@@ -299,6 +323,7 @@ git_only = true
 # default_dir = "~/workspace"
 
 [history]
+# Read by the daemon; `scope` by the window.
 # The daemon records the commands you type in zsh with where they ran, how long they took and how
 # they ended, in ~/.local/state/iskra/history.db. It needs `[terminal] shell_integration`. A
 # command typed with a space in front is never recorded.
@@ -310,6 +335,7 @@ enabled = true
 scope = "project"
 
 [history.keys]
+# Read by the window.
 # In that search, for the selected command and the list. `scope` goes to the next scope and
 # `prev_scope` back. `delete` takes two presses.
 scope = "ctrl+r"
@@ -322,6 +348,7 @@ copy = "alt+c"
 delete = "alt+d"
 
 [remote]
+# Read by the window.
 # Other machines whose sessions this window shows too, beside its own (ADR-0029): their agents
 # are in the sidebar, the attention queue and the Inbox. Each is reached in the background through
 # `iskra remote <host> --detach --batch`, as `ssh` takes the host (so `~/.ssh/config` applies).
@@ -335,6 +362,7 @@ delete = "alt+d"
 # a new pane that starts in the focused pane's directory and closes when the command exits.
 # `run` is a command line, or an argv array when it needs a shell. `in` is "popup" (the default),
 # "split_horizontal", "split_vertical" or "tab".
+# Read by the window; a command runs on the host of the session it shows.
 # [commands.lazygit]
 # run = "lazygit"
 #
@@ -342,7 +370,9 @@ delete = "alt+d"
 # run = ["sh", "-c", "git log --oneline | less"]
 # in = "split_vertical"
 
-# Declarative multi-pane layouts for `iskra layout-apply <name>` and `iskra wt add --layout <name>`:
+# Declarative multi-pane layouts for `iskra layout-apply <name>` and `iskra wt add --layout <name>`.
+# Read by the CLI. The window lists their names in the command palette; the one picked there is
+# opened by the CLI on the host of the session, from that host's config.
 # [layouts.dev]
 # panes = [
 #   { command = "nvim", focus = true },

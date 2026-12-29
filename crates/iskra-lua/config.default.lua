@@ -7,6 +7,13 @@
 --
 -- Editor completion: point lua-language-server at share/iskra/lua/iskra.meta.lua from the iskra
 -- package (contrib/lua/ in the source).
+--
+-- Three programs read this file: the window (`iskra-gui`), the `iskra` CLI, and through them the
+-- daemon that owns the panes (`iskra-server`), which never runs Lua. Every section says which. It
+-- matters when the window shows a session of another host (`iskra remote`, `remote.hosts`): the
+-- window reads the file on your machine, the daemon and the CLI use the one on the host. With the
+-- same file on every host there is nothing to keep apart (docs/configuration.md, "Whose config
+-- applies on a remote host").
 
 local iskra = require("iskra")
 
@@ -32,6 +39,7 @@ local iskra = require("iskra")
 -- and `leader_bindings = { R = "lua:review" }`.
 
 return {
+  -- Read by the window.
   font = {
     -- Leave unset to auto-select JetBrains Mono Nerd Font / monospace.
     -- family = "JetBrains Mono Nerd Font",
@@ -39,6 +47,7 @@ return {
     line_height = 1.25,
   },
 
+  -- Read by the window.
   window = {
     -- Space between each pane's edge and its text, on every side (logical px).
     padding = 6.0,
@@ -52,6 +61,7 @@ return {
     failure_marks = true,
   },
 
+  -- Read by the daemon; `confirm_close` by the window.
   terminal = {
     -- Rows of scrollback per pane; 0 keeps none.
     scrollback_lines = 100000,
@@ -66,6 +76,7 @@ return {
     renumber_tabs = true,
   },
 
+  -- Read by the window and the daemon; the daemon of another host gets the window's.
   theme = {
     -- Built-in themes: kanagawa, kanagawa-dragon, kanagawa-lotus, tokyo-night,
     -- catppuccin-mocha, catppuccin-latte, gruvbox-dark, gruvbox-light, rose-pine, nord.
@@ -82,6 +93,7 @@ return {
     },
   },
 
+  -- Read by the window.
   keys = {
     -- Prefix key for tmux-style multiplexing ("ctrl+b", "ctrl+a", "ctrl+space", or "none").
     leader = "ctrl+b",
@@ -98,15 +110,18 @@ return {
     },
   },
 
+  -- Read by the window.
   sidebar = {
     enabled = false,
     width_cols = 28,
   },
 
+  -- Read by the window.
   copy_mode = {
     exit_on_mouse_copy = false,
   },
 
+  -- Read by the window.
   mouse = {
     -- The modifier to hold while clicking a link to open it: "ctrl", "alt", "shift" or "super".
     link_modifier = "ctrl",
@@ -116,6 +131,7 @@ return {
 
   -- The editor `use = "editor"` starts when no pane of the tab takes the file. `{path}`, `{line}`
   -- and `{col}` in `run` are replaced; without them `+<line>` and the path are added at the end.
+  -- Read by whoever opens the file: the window for a click or a hint, the CLI for `iskra open`.
   editor = {
     run = "nvim",
     -- "popup" (floating), "split_horizontal" (to the side), "split_vertical" (below) or "tab".
@@ -128,6 +144,7 @@ return {
   -- "editor" (a pane serving `open`, a Neovim of the tab, else `editor`), "editor_spawn",
   -- "cd", "desktop" (xdg-open) and "yank". The full list of keys and placeholders is in
   -- config.default.toml and docs/configuration.md.
+  -- Read by whoever opens the target: the window for a click or a hint, the CLI for `iskra open`.
   open = {
     default_file = { use = "editor" },
     default_dir = { use = "cd" },
@@ -140,11 +157,13 @@ return {
     -- },
   },
 
+  -- Read by the window.
   flash = {
     -- "window" (every visible pane) or "pane" (the focused one).
     scope = "window",
   },
 
+  -- Read by the window.
   notifications = {
     -- Desktop notification when an agent needs you while the iskra window is unfocused.
     agents = true,
@@ -157,6 +176,8 @@ return {
     },
   },
 
+  -- Read by the CLI; `stall_after` by the daemon. Text the window sends to an agent follows the
+  -- window's `send_inline_max_bytes` and `context_dir`.
   agents = {
     send_inline_max_bytes = 16384,
     -- context_dir = "~/.cache/iskra/context",
@@ -167,6 +188,7 @@ return {
     stall_after = "10m",
   },
 
+  -- Read by the daemon.
   graphics = {
     enabled = true,
     storage_limit_mb = 320,
@@ -175,6 +197,7 @@ return {
     allow_shared_mem = true,
   },
 
+  -- Read by the window.
   shader = {
     -- path = "shaders/lantern-cursor.glsl",
     scope = "pane",
@@ -182,6 +205,7 @@ return {
     animation_secs = 2.0,
   },
 
+  -- Read by the CLI.
   worktree = {
     dir = "../{project}__worktrees",
     default_agent = "claude",
@@ -189,6 +213,7 @@ return {
     -- copy_files = { ".env" },
   },
 
+  -- Read by the CLI, which the window's project picker runs.
   projects = {
     -- dirs = { "~/workspace" },
     depth = 1,
@@ -196,6 +221,7 @@ return {
     -- default_dir = "~/workspace",
   },
 
+  -- Read by the daemon; `scope` and `keys` by the window.
   history = {
     -- Record the commands typed in zsh. One typed with a space in front never is.
     enabled = true,
@@ -214,6 +240,7 @@ return {
     },
   },
 
+  -- Read by the window.
   remote = {
     -- Other machines whose sessions this window shows too, as `ssh` takes them. Each is reached in
     -- the background, where ssh may not ask for a password.
@@ -221,12 +248,15 @@ return {
   },
 
   -- Named commands, run from a key bound to "run:<name>" or from the command palette.
+  -- Read by the window; a command runs on the host of the session it shows.
   commands = {
     -- lazygit = { run = "lazygit" },
     -- log = { run = { "sh", "-c", "git log --oneline | less" }, ["in"] = "split_vertical" },
   },
 
   -- Layouts for `iskra layout-apply <name>` and `iskra wt add --layout <name>`.
+  -- Read by the CLI. The window lists their names in the command palette; the one picked there
+  -- is opened by the CLI on the host of the session, from that host's config.
   layouts = {
     -- dev = {
     --   panes = {
