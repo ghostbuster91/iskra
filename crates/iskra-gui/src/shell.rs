@@ -15,7 +15,8 @@ use iskra_gui::app::{
 };
 use iskra_gui::client::{ServerClient, find_sibling_binary};
 use iskra_gui::links;
-use iskra_gui::platform::{LoopSender, PlatformEffect};
+use iskra_gui::notify::Notification;
+use iskra_gui::platform::{CursorIcon, LoopSender, PasteTarget, PlatformEffect, WindowOp};
 use iskra_gui::projects::{self, ProjectWorkerEvent};
 use iskra_gui::servers::{self, ServerId, TunnelError, TunnelReady};
 use iskra_gui::staging;
@@ -224,6 +225,21 @@ impl WorkerEvent {
     }
 }
 
+/// A [`PlatformEffect`] that [`Workers`] leaves to the shell, which carries it out with its own
+/// window, clipboard, notifier and event loop. Each is as the variant of that name.
+pub enum ShellEffect {
+    SetTitle(String),
+    SetCursor(CursorIcon),
+    SetClipboard(String),
+    RequestPaste(PasteTarget),
+    Notify(Notification),
+    CloseNotification(u32),
+    Window(WindowOp),
+    WatchConfigFiles(Vec<PathBuf>),
+    WatchServer(ServerId),
+    UnwatchServer(ServerId),
+}
+
 /// Runs `iskra` CLI children, each the way the server it is for wants it
 /// ([`AppCore::runner`]). Their outcomes come back as [`WorkerEvent`]s through `events`, which
 /// must wake the shell's event loop.
@@ -247,7 +263,10 @@ impl Workers {
 
     /// Carry out `effect` if it needs no window system, and hand it back if it does. Work for a
     /// server that is gone is dropped (ADR-0029, point 11).
-    pub fn run_effect(&self, core: &AppCore, effect: PlatformEffect) -> Option<PlatformEffect> {
+    ///
+    /// Every variant is named here, and every [`ShellEffect`] in the shell, so that a new one
+    /// does not build until it is carried out by one of the two.
+    pub fn run_effect(&self, core: &AppCore, effect: PlatformEffect) -> Option<ShellEffect> {
         match effect {
             PlatformEffect::OpenUrl(url) => {
                 if !links::is_openable_url(&url) {
@@ -331,7 +350,26 @@ impl Workers {
                 args.push(layout);
                 spawn_and_reap(runner.command(&args, &core.config_path));
             }
-            other => return Some(other),
+            PlatformEffect::SetTitle(title) => return Some(ShellEffect::SetTitle(title)),
+            PlatformEffect::SetCursor(icon) => return Some(ShellEffect::SetCursor(icon)),
+            PlatformEffect::SetClipboard(text) => return Some(ShellEffect::SetClipboard(text)),
+            PlatformEffect::RequestPaste(target) => {
+                return Some(ShellEffect::RequestPaste(target));
+            }
+            PlatformEffect::Notify(notification) => {
+                return Some(ShellEffect::Notify(notification));
+            }
+            PlatformEffect::CloseNotification(id) => {
+                return Some(ShellEffect::CloseNotification(id));
+            }
+            PlatformEffect::Window(op) => return Some(ShellEffect::Window(op)),
+            PlatformEffect::WatchConfigFiles(files) => {
+                return Some(ShellEffect::WatchConfigFiles(files));
+            }
+            PlatformEffect::WatchServer(server) => return Some(ShellEffect::WatchServer(server)),
+            PlatformEffect::UnwatchServer(server) => {
+                return Some(ShellEffect::UnwatchServer(server));
+            }
         }
         None
     }
