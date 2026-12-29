@@ -52,17 +52,20 @@ If it refuses instead:
 
 ## Step 3: Bring the branch up to date
 
-Use the **local** base branch. Do NOT run `git fetch` and do NOT use `origin/...`.
+Use the **local** base branch. Do NOT run `git fetch` and do NOT use `origin/...`. Name it
+`refs/heads/<base-branch>` in every git command, as below: git takes the bare name for a tag when
+there is a tag of that name.
 
-- Strategy `rebase`: `git rebase <base-branch>`.
+- Strategy `rebase`: `git rebase refs/heads/<base-branch>`.
 - Strategy `squash` or `merge`: nothing to do when step 2 printed its line. When it reported
-  conflicts, run `git merge <base-branch>`, resolve them, finish with `git commit --no-edit`, and
-  run step 2 again. Do not rebase: with these strategies the commits of the branch stay as they are.
+  conflicts, run `git merge refs/heads/<base-branch>`, resolve them, finish with
+  `git commit --no-edit`, and run step 2 again. Do not rebase: with these strategies the commits of
+  the branch stay as they are.
 
 If there are conflicts:
 
 - Before resolving a conflicting file, look at what the base branch did to it:
-  `git log -p -n 3 <base-branch> -- <file>`
+  `git log -p -n 3 refs/heads/<base-branch> -- <file>`
 - Keep both the base branch's changes and this branch's changes.
 - Stage each resolved file, then run `git rebase --continue` (or `git commit --no-edit` after a
   `git merge`).
