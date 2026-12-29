@@ -874,7 +874,9 @@ impl KeyboardHandler for App {
         _: u32,
         event: KeyEvent,
     ) {
-        self.handle_wl_key(event, WireKeyAction::Repeat, "(wl)");
+        if let Some(event) = self.key_repeat.repeated(event.raw_code) {
+            self.handle_wl_key(event, WireKeyAction::Repeat, "(wl)");
+        }
     }
 
     fn update_repeat_info(

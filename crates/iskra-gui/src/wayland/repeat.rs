@@ -2,6 +2,9 @@
 //!
 //! SCTK can repeat keys by itself, but then it feeds the held key to the Compose sequence once more
 //! on every change of the modifiers. Letting go of Shift before a dead key ended the accent.
+//!
+//! From version 10 of `wl_seat` the compositor may send the repeats, as GNOME does. It then gives
+//! a rate of 0, and SCTK leaves the text out of the events it makes of them.
 
 use std::time::Duration;
 
@@ -29,17 +32,16 @@ impl KeyRepeat {
         self.info = info;
     }
 
-    /// A key went down. How long until it repeats, if it does. A modifier leaves the key held
-    /// before it alone.
+    /// A key went down. How long until it is to be repeated here, if it is. A modifier leaves the
+    /// key held before it alone.
     pub fn press(&mut self, event: &KeyEvent) -> Option<Duration> {
         if event.keysym.is_modifier_key() || event.keysym == Keysym::NoSymbol {
             return None;
         }
-        self.held = None;
+        self.held = Some(event.clone());
         let RepeatInfo::Repeat { delay, .. } = self.info else {
             return None;
         };
-        self.held = Some(event.clone());
         Some(Duration::from_millis(delay.into()))
     }
 
@@ -55,6 +57,12 @@ impl KeyRepeat {
 
     pub fn stop(&mut self) {
         self.held = None;
+    }
+
+    /// The press that the compositor repeats with `raw_code`, text included. `None` when that key is
+    /// not the held one.
+    pub fn repeated(&self, raw_code: u32) -> Option<KeyEvent> {
+        self.held.clone().filter(|held| held.raw_code == raw_code)
     }
 
     /// The repeated key now, and how long until the next time. `None` when nothing is held.
@@ -115,5 +123,23 @@ mod tests {
         assert_eq!(held(&repeat), Some(30), "the last one pressed");
         repeat.release(30);
         assert_eq!(held(&repeat), None);
+    }
+
+    #[test]
+    fn a_repeat_of_the_compositor_types_what_the_press_did() {
+        let mut repeat = KeyRepeat::default();
+        repeat.set_info(RepeatInfo::Disable);
+        let text = |repeat: &KeyRepeat, raw_code| repeat.repeated(raw_code).and_then(|e| e.utf8);
+
+        assert_eq!(repeat.press(&key(30, Keysym::from_char('a'))), None);
+        assert!(repeat.tick().is_none(), "not repeated here as well");
+        assert_eq!(text(&repeat, 30).as_deref(), Some("a"));
+        assert_eq!(text(&repeat, 48), None, "another key");
+        repeat.modifiers_changed();
+        assert_eq!(text(&repeat, 30), None, "it would type something else");
+
+        repeat.press(&key(30, Keysym::from_char('a')));
+        repeat.release(30);
+        assert_eq!(text(&repeat, 30), None);
     }
 }
