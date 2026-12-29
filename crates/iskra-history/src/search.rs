@@ -173,7 +173,7 @@ impl History {
         }
         if query.failed {
             // As `WireHistoryEntry::failed` has it: not one stopped with Ctrl+C or Ctrl+Z.
-            conditions.push("exit NOT IN (0, 130, 148)");
+            conditions.push("exit NOT IN (0, 130, 146, 148)");
         }
         let conditions = match conditions.as_slice() {
             [] => String::new(),

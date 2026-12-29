@@ -10901,8 +10901,7 @@ mod tests {
         let mut ctl = srv.connect();
         for name in ["lazygit", "editor-with-a-long-name"] {
             for file in [name.to_string(), format!(".{name}-wrapped")] {
-                let program = srv.dir().join(&file);
-                crate::testing::write_script(&program, "#!/bin/sh\necho ready\ncat -v\n");
+                let program = crate::testing::program_named(srv.dir(), &file);
                 let session = file.trim_start_matches('.').to_string();
                 let created = rpc(
                     &mut ctl,
@@ -10911,7 +10910,11 @@ mod tests {
                         cols: 80,
                         rows: 24,
                         cwd: None,
-                        command: vec![program.display().to_string()],
+                        command: vec![
+                            program.display().to_string(),
+                            "-c".into(),
+                            "echo ready; cat -v; :".into(),
+                        ],
                         pinned: false,
                         hidden: true,
                     },
@@ -11360,7 +11363,9 @@ mod tests {
         srv.wait_capture_contains(pane1, "CD_DONE");
 
         let mut c2 = srv.connect();
-        wait_cwd(&mut c2, pane1, "/tmp");
+        // A link to `/private/tmp` on macOS.
+        let tmp = std::fs::canonicalize("/tmp").unwrap();
+        wait_cwd(&mut c2, pane1, tmp.to_str().unwrap());
         write_frame_blocking(
             &mut c2,
             &ClientMsg::SplitPane {
@@ -16812,9 +16817,9 @@ mod tests {
         type_line(&mut ctl, pane, "ready");
         layouts_until("ready");
 
-        // `cat` writes the line back in one go.
+        // `cat` writes the line back in one go. macOS keeps no more than 1024 bytes of a line.
         let report = "\x1b]7501;state=working:app=claude-code\x07";
-        type_line(&mut ctl, pane, &format!("{}FLOODED", report.repeat(90)));
+        type_line(&mut ctl, pane, &format!("{}FLOODED", report.repeat(20)));
         let layouts = layouts_until("FLOODED");
         assert!((1..=5).contains(&layouts), "{layouts} layouts");
         assert_eq!(

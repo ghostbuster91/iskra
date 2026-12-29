@@ -600,6 +600,17 @@ impl Harness {
         self.wait_until(what, |core, _| pred(&pane_text(core, pane)).then_some(()));
     }
 
+    /// Wait until a line of `pane` contains `text`. A line is one as in [`Self::wait_line`], so
+    /// `text` may be wider than the pane.
+    pub fn wait_pane_line(&mut self, pane: PaneId, what: &str, text: &str) {
+        self.wait_until(what, |core, _| {
+            logical_lines(core, pane)
+                .iter()
+                .any(|(_, line)| line.contains(text))
+                .then_some(())
+        });
+    }
+
     /// Rewrite the GUI's config file and reload it, as the Wayland shell's file watcher does.
     pub fn edit_config(&mut self, toml: &str) {
         let _ = writeln!(self.transcript, "config file <<\n{toml}");

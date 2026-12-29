@@ -458,6 +458,10 @@ pub const GHOSTTY_CELL_WIDE_WIDE: c_int = 1;
 pub const GHOSTTY_CELL_WIDE_SPACER_TAIL: c_int = 2;
 pub const GHOSTTY_CELL_WIDE_SPACER_HEAD: c_int = 3;
 
+// Key encoder options
+pub const GHOSTTY_KEY_ENCODER_OPT_MACOS_OPTION_AS_ALT: c_int = 6;
+pub const GHOSTTY_OPTION_AS_ALT_TRUE: c_int = 1;
+
 // Key actions
 pub const GHOSTTY_KEY_ACTION_RELEASE: c_int = 0;
 pub const GHOSTTY_KEY_ACTION_PRESS: c_int = 1;
@@ -797,6 +801,11 @@ unsafe extern "C" {
     pub fn ghostty_key_encoder_setopt_from_terminal(
         encoder: GhosttyKeyEncoder,
         terminal: GhosttyTerminal,
+    );
+    pub fn ghostty_key_encoder_setopt(
+        encoder: GhosttyKeyEncoder,
+        option: c_int,
+        value: *const c_void,
     );
     pub fn ghostty_key_encoder_encode(
         encoder: GhosttyKeyEncoder,

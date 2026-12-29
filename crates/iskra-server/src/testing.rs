@@ -265,14 +265,17 @@ impl TestServer {
         stream
     }
 
-    /// Poll `CapturePane` until the pane's viewport contains `needle`; returns that capture.
+    /// Poll `CapturePane` until the pane's viewport contains `needle`; returns that capture. A
+    /// capture has one line per row, so `needle` (a long temp path) may go on in the next one.
     pub fn wait_capture_contains(&self, pane: PaneId, needle: &str) -> String {
         let mut ctl = self.connect();
         wait_until(&format!("pane {} to show {needle:?}", pane.0), || {
             write_frame_blocking(&mut ctl, &ClientMsg::CapturePane { pane, lines: None })
                 .expect("send CapturePane");
             match read_frame_blocking::<_, ServerMsg>(&mut ctl) {
-                Ok(Some(ServerMsg::CapturedText { text, .. })) if text.contains(needle) => {
+                Ok(Some(ServerMsg::CapturedText { text, .. }))
+                    if text.contains(needle) || text.replace('\n', "").contains(needle) =>
+                {
                     Some(text)
                 }
                 _ => None,

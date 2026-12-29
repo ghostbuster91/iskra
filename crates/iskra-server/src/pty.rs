@@ -877,11 +877,14 @@ mod tests {
 
         signal(&pty, libc::SIGCONT);
         let mut quick_again = false;
-        crate::testing::wait_until("the program to read all of it", || {
+        // As often as the server tries: macOS takes 1 KiB at a time.
+        let deadline = Instant::now() + crate::testing::WAIT_TIMEOUT;
+        while pty.has_pending_writes() {
+            assert!(Instant::now() < deadline, "the program did not read it all");
+            std::thread::sleep(Duration::from_millis(1));
             pty.flush_writes().expect("write");
             quick_again |= later(&pty);
-            (!pty.has_pending_writes()).then_some(())
-        });
+        }
         assert!(quick_again, "a program that reads again is served quickly");
     }
 

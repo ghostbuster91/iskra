@@ -550,10 +550,7 @@ mod tests {
 
     #[test]
     fn a_line_that_cannot_be_written_is_lost() {
-        let mut full = std::fs::OpenOptions::new()
-            .write(true)
-            .open("/dev/full")
-            .unwrap();
+        let mut full: &mut [u8] = &mut [];
         write_line(&mut full, format_args!("no {}", "room"));
         let mut out = Vec::new();
         write_line(&mut out, format_args!("a {}", 1));

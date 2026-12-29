@@ -144,7 +144,7 @@ prompt (`right_format = "$time"` in starship) says nothing new.
 
 A command that failed has a red bar beside it, in the padding left of its prompt and what you typed.
 It stays with the command, in the scrollback too, and is not copied. One that ended with exit code
-130 or 148, as most do when you press Ctrl+C or Ctrl+Z, has none. `[window] failure_marks = false` turns the bars off.
+130 or 148 (146 on macOS), as most do when you press Ctrl+C or Ctrl+Z, has none. `[window] failure_marks = false` turns the bars off.
 They need a `padding` of 3 px, and of 4 px to be clear of the border of a split.
 
 The palette's `Prompt: Jump to Previous / Next Failed Command` scrolls from one to the next, or moves

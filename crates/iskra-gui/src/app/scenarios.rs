@@ -11523,7 +11523,12 @@ fn neovim_follow_shim_exposes_structured_state_and_rpc_capabilities() {
     assert_eq!(code, Some(0), "{out}");
 
     // Neovim started in a shell leaves nothing on the pane when it ends. A file name that is not
-    // UTF-8 does not end its bridge.
+    // UTF-8 does not end its bridge; macOS has no such names.
+    let name = if cfg!(target_os = "macos") {
+        "caf\\303\\251.txt"
+    } else {
+        "caf\\351.txt"
+    };
     h.wait_until("focus on the shell pane", |core, _| {
         (core.focused_pane == Some(shell_pane)).then_some(())
     });
@@ -11537,7 +11542,7 @@ fn neovim_follow_shim_exposes_structured_state_and_rpc_capabilities() {
     write_script(
         &start,
         &format!(
-            "#!/bin/sh\nexec {} \"$(printf '{}/caf\\351.txt')\"\n",
+            "#!/bin/sh\nexec {} \"$(printf '{}/{name}')\"\n",
             argv.join(" "),
             dir.display()
         ),
@@ -11745,9 +11750,7 @@ fn clicks_hints_lua_openers_and_iskra_open_follow_the_open_rules() {
         (core.focused_pane == Some(p.pane)).then_some(p.pane)
     });
     let want = format!("VIEW {} src={}", at("data.csv"), shell.0);
-    h.wait_pane(viewer, "the viewer on the file", |screen| {
-        screen.contains(&want)
-    });
+    h.wait_pane_line(viewer, "the viewer on the file", &want);
 
     // Hint OPEN: a Lua opener takes `.log` files...
     let label = start_hints(&mut h, shell, "./app.log");
@@ -11782,7 +11785,7 @@ fn clicks_hints_lua_openers_and_iskra_open_follow_the_open_rules() {
     });
     assert_eq!(said, format!("images run {}", popup.0));
     let want = format!("IMG {}", at("shot.png"));
-    h.wait_pane(popup, "the image viewer", |screen| screen.contains(&want));
+    h.wait_pane_line(popup, "the image viewer", &want);
 
     // `iskra open` in the popup (a file manager, say) opening another image replaces it.
     let config_path = h.core().config_path.display().to_string();
@@ -11797,7 +11800,7 @@ fn clicks_hints_lua_openers_and_iskra_open_follow_the_open_rules() {
         (p.pane != popup).then_some(p.pane)
     });
     let want = format!("IMG {}", at("other.png"));
-    h.wait_pane(replaced, "the other image", |screen| screen.contains(&want));
+    h.wait_pane_line(replaced, "the other image", &want);
 
     // A split asked for from the popup splits the tab under it.
     h.type_in_program(&format!(
@@ -11811,9 +11814,7 @@ fn clicks_hints_lua_openers_and_iskra_open_follow_the_open_rules() {
         (!p.floating).then_some(p.pane)
     });
     let want = format!("VIEW {} src={}", at("data.csv"), replaced.0);
-    h.wait_pane(below, "the viewer the popup asked for", |screen| {
-        screen.contains(&want)
-    });
+    h.wait_pane_line(below, "the viewer the popup asked for", &want);
 }
 
 #[test]
@@ -13289,8 +13290,7 @@ fn a_button_let_go_under_a_prompt_is_let_go_in_the_program() {
 fn a_held_focus_key_repeats_in_a_passthrough_program_only() {
     let mut h = Harness::start("a_held_focus_key_repeats_in_a_passthrough_program_only");
     let home = TestHome::with(&[("bin", "")]);
-    let fakevim = home.path().join("fakevim");
-    write_script(&fakevim, "#!/bin/sh\necho ready\ncat -v\n");
+    let fakevim = iskra_server::testing::program_named(home.path(), "fakevim");
     h.edit_config("[keys]\npassthrough = [\"fakevim\"]\n");
     let mut panes = vec![h.core().focused_pane.expect("attached")];
     for _ in 0..2 {
@@ -13307,7 +13307,10 @@ fn a_held_focus_key_repeats_in_a_passthrough_program_only() {
         (core.focused_pane == Some(panes[1])).then_some(())
     });
     h.wait_prompt();
-    h.type_text(&format!("{}\n", fakevim.display()));
+    h.type_text(&format!(
+        "{} -c 'echo ready; cat -v; :'\n",
+        fakevim.display()
+    ));
     h.wait_line("ready");
     h.hold_key("alt+left");
     h.wait_screen("Alt+Left pressed and repeated", |screen| {
@@ -13416,8 +13419,13 @@ fn neovim_sends_a_selection_to_the_agent_that_runs_now() {
     let dir = h.server_dir().to_path_buf();
     std::fs::write(dir.join("lib.rs"), "one\ntwo\nthree\n").expect("write lib.rs");
     let agent = dir.join("fake-agent");
-    // Without `exec`: the process keeps the name it is found by.
-    write_script(&agent, "#!/bin/sh\nprintf '\\033[?2004hhello\\n'\ncat\n");
+    let agent_does = "printf '\\033[?2004hhello\\n'; cat; :";
+    write_script(&agent, &format!("#!/bin/sh\n{agent_does}\n"));
+    // The one that runs already is found by its process's name, which a script does not have on
+    // macOS.
+    let bin = dir.join("bin");
+    std::fs::create_dir(&bin).expect("create bin");
+    iskra_server::testing::program_named(&bin, "fake-agent");
     let shim = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../../contrib/nvim/claudecode-iskra.lua");
     let init_lua = dir.join("init-agent.lua");
@@ -13450,7 +13458,10 @@ fn neovim_sends_a_selection_to_the_agent_that_runs_now() {
         })
     };
     let shell = new_split(&mut h);
-    h.type_text(&format!("cd {}; ./fake-agent\n", dir.display()));
+    h.type_text(&format!(
+        "cd {}; bin/fake-agent -c \"{agent_does}\"\n",
+        dir.display()
+    ));
     h.wait_pane(shell, "the agent", |screen| screen.contains("hello"));
     let editor = new_split(&mut h);
     let argv: Vec<String> = clean_nvim(&h)
