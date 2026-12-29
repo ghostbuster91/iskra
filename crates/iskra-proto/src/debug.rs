@@ -133,6 +133,7 @@ impl ClientMsg {
             Self::RespondPaneRpc { .. } => "RespondPaneRpc",
             Self::SendKeys { .. } => "SendKeys",
             Self::Wheel { .. } => "Wheel",
+            Self::AnswerOpenAsk { .. } => "AnswerOpenAsk",
         }
     }
 
@@ -202,6 +203,8 @@ impl WireRequest {
             Self::SearchHistory(_) => "SearchHistory",
             Self::ImportHistory { .. } => "ImportHistory",
             Self::DeleteFromHistory { .. } => "DeleteFromHistory",
+            Self::OpenInWindow(_) => "OpenInWindow",
+            Self::TakeOpenAsk { .. } => "TakeOpenAsk",
         }
     }
 }
@@ -233,6 +236,7 @@ impl WireReply {
             Self::History { .. } => "History",
             Self::HistoryImported(_) => "HistoryImported",
             Self::HistoryDeleted { .. } => "HistoryDeleted",
+            Self::Opened(_) => "Opened",
         }
     }
 
@@ -263,7 +267,8 @@ impl WireReply {
             | Self::AgentSession(_)
             | Self::History { .. }
             | Self::HistoryImported(_)
-            | Self::HistoryDeleted { .. } => None,
+            | Self::HistoryDeleted { .. }
+            | Self::Opened(_) => None,
         }
     }
 }
@@ -317,6 +322,7 @@ impl ServerMsg {
             Self::PaneRpcCancel { .. } => "PaneRpcCancel",
             Self::PaneRpcEnded { .. } => "PaneRpcEnded",
             Self::AgentNotices { .. } => "AgentNotices",
+            Self::OpenAsk { .. } => "OpenAsk",
         }
     }
 

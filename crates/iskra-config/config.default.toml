@@ -146,7 +146,8 @@ link_modifier = "ctrl"
 path_modifier = "shift"
 
 [editor]
-# Read by whoever opens the file: the window for a click or a hint, the CLI for `iskra open`.
+# Read by the window: for a click, a hint, and `iskra open` in a pane of the session it shows.
+# `iskra open` anywhere else is routed by the CLI, with the config of the machine it runs on.
 # What a clicked file path opens in. `run` is a command line or an argv array. `{path}`, `{line}`
 # and `{col}` in it are replaced; without them `+<line>` and the path are added at the end.
 run = "nvim"
@@ -154,7 +155,8 @@ run = "nvim"
 in = "popup"
 
 [open]
-# Read by whoever opens the target: the window for a click or a hint, the CLI for `iskra open`.
+# Read by the window: for a click, a hint, and `iskra open` in a pane of the session it shows.
+# `iskra open` anywhere else is routed by the CLI, with the config of the machine it runs on.
 # Where `iskra open <target>`, Shift+click on a path, hint OPEN, Ctrl+click on a link and
 # `iskra.open(...)` in Lua send a file, directory or address. `[[open.rules]]` are tried in order;
 # the first that matches decides. When none does, these defaults do:
@@ -171,8 +173,9 @@ default_uri = { use = "desktop" }
 replace_popup = true
 
 # A rule matches on `kind` ("file", "dir", "uri", "any"), `ext`, `match` (globs: no `/` matches
-# the name, with one the whole path; `**` crosses directories), `scheme` and `when_cwd` (globs
-# on the directory of the pane it was opened from); all given must match. It does one thing:
+# the name, with one the whole path; `**` crosses directories), `scheme`, and on where it was
+# opened from: `source.cwd` (globs on the pane's directory) and `source.host` ("local", or globs
+# on the name of another host; "*" is every other host). All given must match. It does one thing:
 #   run = argv   start it in a new pane: `in` ("popup", "split_horizontal", "split_vertical",
 #                "tab"), `ratio`, `width`/`height` (popup %), `focus`, `cwd`, `tab_name`, `env`.
 #                Placeholders: {path} {raw} {uri} {dir} {name} {stem} {ext} {line} {col}

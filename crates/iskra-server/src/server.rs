@@ -25,14 +25,15 @@ use iskra_proto::log_line;
 use iskra_proto::logs::{self, StderrLog};
 use iskra_proto::{
     AttentionItem, ClientMsg, HostRequestId, Inventory, InventorySession, LayoutSnapshot,
-    MAX_TERM_COLS, MAX_TERM_ROWS, MailId, PROTOCOL_VERSION, PaneId, PaneOverview, PanePlacement,
-    PaneRpcId, PxRect, RequestId, ServerMsg, SessionId, SessionInfo, SessionOverview, SplitAxis,
-    TabId, TabInfo, TabOverview, UiPromptId, WireAgentReport, WireAgentSession, WireAgentState,
-    WireAgentStatus, WireBlockSource, WireBlockedKind, WireEditorCandidate, WireEvent,
-    WireEventKind, WireHistoryEntry, WireHostOp, WireInboxSnapshot, WireJumpStop, WireMailDelivery,
-    WireMailKind, WireMailMessage, WireNote, WireOpenOutcome, WirePaneRpcResult, WirePassthrough,
-    WireReply, WireRequest, WireRunOutput, WireSessionCwd, WireTurnMeta, WireTurnOp,
-    WireUiPromptKind, WireUiPromptResult, WireViewport, check_pane_env,
+    MAX_TERM_COLS, MAX_TERM_ROWS, MailId, OPEN_ASK_TAKEN_WITHIN_MS, OpenAskId, PROTOCOL_VERSION,
+    PaneId, PaneOverview, PanePlacement, PaneRpcId, PxRect, RequestId, ServerMsg, SessionId,
+    SessionInfo, SessionOverview, SplitAxis, TabId, TabInfo, TabOverview, UiPromptId,
+    WireAgentReport, WireAgentSession, WireAgentState, WireAgentStatus, WireBlockSource,
+    WireBlockedKind, WireEditorCandidate, WireEvent, WireEventKind, WireHistoryEntry, WireHostOp,
+    WireInboxSnapshot, WireJumpStop, WireMailDelivery, WireMailKind, WireMailMessage, WireNote,
+    WireOpenAnswer, WireOpenAsk, WireOpenOutcome, WirePaneRpcResult, WirePassthrough, WireReply,
+    WireRequest, WireRunOutput, WireSessionCwd, WireTurnMeta, WireTurnOp, WireUiPromptKind,
+    WireUiPromptResult, WireViewport, check_pane_env,
 };
 use iskra_vt::{
     DirtyFrame, ExtractMode, Key, KeyAction, KeyInput, KittyGraphicsOptions, MarkId, Mods,
@@ -773,6 +774,17 @@ struct PendingHostRequest {
     window_id: ClientId,
 }
 
+/// `iskra open` waiting for the window that was asked to route its target (ADR-0039).
+struct PendingOpenAsk {
+    id: OpenAskId,
+    caller_id: ClientId,
+    request_id: RequestId,
+    window_id: ClientId,
+    /// The window said it routes the target (`WireRequest::TakeOpenAsk`): it has as long as it
+    /// needs from then on. Until then it may be a window that does not read.
+    taken: bool,
+}
+
 struct ClientConn {
     stream: Rc<UnixStream>,
     reader: FrameReader,
@@ -947,6 +959,8 @@ struct ServerState {
     waiters: Vec<StatusWaiter>,
     ui_prompts: Vec<PendingUiPrompt>,
     host_requests: Vec<PendingHostRequest>,
+    open_asks: Vec<PendingOpenAsk>,
+    next_open_ask_id: u64,
     inbox: InboxStore,
     pane_caps: PaneCapsStore,
     next_ui_prompt_id: u64,
@@ -1099,6 +1113,8 @@ impl ServerState {
             waiters: Vec::new(),
             ui_prompts: Vec::new(),
             host_requests: Vec::new(),
+            open_asks: Vec::new(),
+            next_open_ask_id: 1,
             inbox: InboxStore::default(),
             pane_caps: PaneCapsStore::default(),
             next_ui_prompt_id: 1,
@@ -1317,6 +1333,7 @@ impl ServerState {
         self.waiters.retain(|w| w.client_id != client_id);
         self.cancel_ui_prompts_for_client(client_id, false);
         self.cancel_host_requests_for_client(client_id);
+        self.cancel_open_asks_for_client(client_id);
         self.cleanup_inbox_for_client(client_id);
         self.cleanup_pane_caps_for_client(client_id);
         let detached_session = if let Some(client) = self.clients.remove(&client_id) {
@@ -1802,6 +1819,105 @@ impl ServerState {
                     message: "the window closed before it answered".to_string(),
                 },
             );
+        }
+    }
+
+    /// Pass a target `iskra open` resolved to the window that shows its pane's session, the one
+    /// used last of those, to route by that window's `[open]` rules (ADR-0039). With no such
+    /// window the asker is told at once, and routes it by its own machine's rules. It is told the
+    /// same when the window does not take the ask in time.
+    fn ask_window_to_open(&mut self, caller_id: ClientId, request_id: RequestId, ask: WireOpenAsk) {
+        // A pane that is gone is in no session a window shows.
+        let window = self
+            .panes
+            .get(&ask.pane)
+            .and_then(|p| self.most_recent_client(Some(p.session_id)));
+        let Some(window_id) = window else {
+            let reply = WireReply::Opened(WireOpenAnswer::NoWindow);
+            let id = request_id;
+            self.send_to_client(caller_id, &ServerMsg::Reply { id, reply });
+            return;
+        };
+        let id = OpenAskId(self.next_open_ask_id);
+        self.next_open_ask_id = self.next_open_ask_id.wrapping_add(1).max(1);
+        self.open_asks.push(PendingOpenAsk {
+            id,
+            caller_id,
+            request_id,
+            window_id,
+            taken: false,
+        });
+        self.send_to_client(window_id, &ServerMsg::OpenAsk { id, ask });
+        self.give_up_open_ask_after(id, Duration::from_millis(OPEN_ASK_TAKEN_WITHIN_MS));
+    }
+
+    /// Tell the asker of open `id` that no window is there when `patience` passes and the window
+    /// has not taken the ask: it is attached, but may be on a machine that is suspended or
+    /// behind a link that is down, and the asker would wait until the connection breaks. The
+    /// window finds the ask gone when it takes it late, and opens nothing.
+    fn give_up_open_ask_after(&mut self, id: OpenAskId, patience: Duration) {
+        let timer = Timer::from_duration(patience);
+        let armed = self
+            .loop_handle
+            .insert_source(timer, move |_, _, state: &mut ServerState| {
+                let ignored = |a: &PendingOpenAsk| a.id == id && !a.taken;
+                if let Some(pos) = state.open_asks.iter().position(ignored) {
+                    let ask = state.open_asks.remove(pos);
+                    let reply = WireReply::Opened(WireOpenAnswer::NoWindow);
+                    let id = ask.request_id;
+                    state.send_to_client(ask.caller_id, &ServerMsg::Reply { id, reply });
+                }
+                TimeoutAction::Drop
+            });
+        if let Err(e) = armed {
+            log_line!("[iskra-server] no deadline for an open: {e}");
+        }
+    }
+
+    /// The window asked takes open `id`: whether its asker still waits. Only then does the
+    /// window open anything, so an ask the asker gave up on is never carried out as well.
+    fn take_open_ask(&mut self, window_id: ClientId, id: OpenAskId) -> bool {
+        let asked = |a: &&mut PendingOpenAsk| a.id == id && a.window_id == window_id;
+        match self.open_asks.iter_mut().find(asked) {
+            Some(ask) => {
+                ask.taken = true;
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// The window asked answered: its answer is the asker's reply. An answer from any other
+    /// client, or to an ask whose asker is gone, is dropped.
+    fn answer_open_ask(&mut self, window_id: ClientId, id: OpenAskId, answer: WireOpenAnswer) {
+        let asked = |a: &PendingOpenAsk| a.id == id && a.window_id == window_id;
+        let Some(pos) = self.open_asks.iter().position(asked) else {
+            return;
+        };
+        let ask = self.open_asks.remove(pos);
+        self.send_to_client(
+            ask.caller_id,
+            &ServerMsg::Reply {
+                id: ask.request_id,
+                reply: WireReply::Opened(answer),
+            },
+        );
+    }
+
+    /// Forget the opens a client that is gone asked for, and fail the ones it was to route. They
+    /// are not routed again by the asker: the window may have opened the target already.
+    fn cancel_open_asks_for_client(&mut self, client_id: ClientId) {
+        self.open_asks.retain(|a| a.caller_id != client_id);
+        let orphaned: Vec<(ClientId, RequestId)> = self
+            .open_asks
+            .extract_if(.., |a| a.window_id == client_id)
+            .map(|a| (a.caller_id, a.request_id))
+            .collect();
+        for (caller_id, id) in orphaned {
+            let reply = WireReply::Error {
+                message: "the window closed before it answered".to_string(),
+            };
+            self.send_to_client(caller_id, &ServerMsg::Reply { id, reply });
         }
     }
 
@@ -2485,6 +2601,11 @@ impl ServerState {
                 let timeout = timeout_ms.map(|ms| Duration::from_millis(ms.into()));
                 self.dispatch_call_pane_method(client_id, id, pane, method, params_json, timeout);
             }
+            ClientMsg::Request {
+                id,
+                request: WireRequest::OpenInWindow(ask),
+            } => self.ask_window_to_open(client_id, id, ask),
+            ClientMsg::AnswerOpenAsk { id, answer } => self.answer_open_ask(client_id, id, answer),
             ClientMsg::Request {
                 id,
                 request:
@@ -4242,6 +4363,18 @@ impl ServerState {
                 WireReply::Overview(self.build_overview()),
                 AfterReply::Nothing,
             ),
+            // The overview is what the window routes with: one answer says the ask stands and
+            // gives it what it needs.
+            WireRequest::TakeOpenAsk { id } => {
+                if self.take_open_ask(client_id, id) {
+                    (
+                        WireReply::Overview(self.build_overview()),
+                        AfterReply::Nothing,
+                    )
+                } else {
+                    error("the open is not asked for any more".to_string())
+                }
+            }
             WireRequest::SetTheme { session, theme } => match session {
                 Some(target) => {
                     let Some(sid) = self.resolve_session(client_id, Some(&target)) else {
@@ -4548,7 +4681,8 @@ impl ServerState {
             | WireRequest::CallPaneMethod { .. }
             | WireRequest::SearchHistory(_)
             | WireRequest::ImportHistory { .. }
-            | WireRequest::DeleteFromHistory { .. } => {
+            | WireRequest::DeleteFromHistory { .. }
+            | WireRequest::OpenInWindow(_) => {
                 error("only answered as a request of its own".to_string())
             }
         }
@@ -4636,7 +4770,9 @@ impl ServerState {
             | WireRequest::TakeRestoredAgentSession { .. }
             | WireRequest::SearchHistory(_)
             | WireRequest::ImportHistory { .. }
-            | WireRequest::DeleteFromHistory { .. } => WireReply::Error {
+            | WireRequest::DeleteFromHistory { .. }
+            | WireRequest::OpenInWindow(_)
+            | WireRequest::TakeOpenAsk { .. } => WireReply::Error {
                 message: "not a request about a pane's content".to_string(),
             },
             WireRequest::ExtractRange {
@@ -17039,6 +17175,210 @@ mod tests {
             Some(ServerMsg::Error { message }) => assert!(message.contains("closed"), "{message}"),
             other => panic!("expected an error, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn an_open_goes_to_the_window_that_shows_its_panes_session_or_back_to_the_asker() {
+        use iskra_proto::{WireOpenAction, WireOpenDone, WireOpenFile};
+
+        let srv = TestServer::start();
+        let mut ctl = srv.connect();
+        let mut session = |name: &str| {
+            let new = ClientMsg::NewSession {
+                name: name.to_string(),
+                cols: 80,
+                rows: 24,
+                cwd: None,
+                command: Vec::new(),
+                pinned: false,
+                hidden: false,
+            };
+            match rpc(&mut ctl, &new) {
+                ServerMsg::PaneCreated { pane, .. } => pane,
+                other => panic!("expected PaneCreated, got {other:?}"),
+            }
+        };
+        let seen = session("seen");
+        let unseen = session("unseen");
+        let ask = |pane: PaneId| WireOpenAsk {
+            pane,
+            raw: "data.csv:3".to_string(),
+            file: Some(WireOpenFile {
+                path: "/work/data.csv".to_string(),
+                is_dir: false,
+                line: 3,
+                col: 0,
+            }),
+            place: None,
+            ratio_permille: Some(550),
+            width: None,
+            height: None,
+            focus: Some(false),
+            rule: None,
+            dry_run: false,
+            keep_popup: None,
+            editor: None,
+        };
+        let id = RequestId(7);
+        let request = |pane: PaneId| ClientMsg::Request {
+            id,
+            request: WireRequest::OpenInWindow(ask(pane)),
+        };
+        let nobody = ServerMsg::Reply {
+            id,
+            reply: WireReply::Opened(WireOpenAnswer::NoWindow),
+        };
+        let mut cli = srv.connect();
+        assert_eq!(rpc(&mut cli, &request(seen)), nobody, "no window at all");
+
+        // Both show `seen`, `last` used after `first`.
+        let open = || {
+            let mut window = srv.connect();
+            let attach = ClientMsg::Attach {
+                session: Some("seen".to_string()),
+                viewport: WireViewport::for_grid(80, 24, 10, 20),
+            };
+            write_frame_blocking(&mut window, &attach).unwrap();
+            for focused in [true, false] {
+                write_frame_blocking(&mut window, &ClientMsg::WindowFocus { focused }).unwrap();
+            }
+            window
+        };
+        // What a window reads up to the answer to `probe`, which it sends now.
+        let read_to = |window: &mut UnixStream| {
+            write_frame_blocking(window, &ClientMsg::ListSessions).unwrap();
+            let mut msgs = Vec::new();
+            loop {
+                match read_frame_blocking::<_, ServerMsg>(window).unwrap() {
+                    Some(ServerMsg::Sessions(_)) => return msgs,
+                    Some(msg) => msgs.push(msg),
+                    None => panic!("server closed the connection"),
+                }
+            }
+        };
+        let asked = |msgs: Vec<ServerMsg>| {
+            msgs.into_iter().find_map(|m| match m {
+                ServerMsg::OpenAsk { id, ask } => Some((id, ask)),
+                _ => None,
+            })
+        };
+        let mut first = open();
+        read_to(&mut first);
+        let mut last = open();
+        read_to(&mut last);
+
+        assert_eq!(rpc(&mut cli, &request(unseen)), nobody, "no window on it");
+
+        write_frame_blocking(&mut cli, &request(seen)).unwrap();
+        // The server has read the ask once it answers what is sent after it.
+        assert!(matches!(
+            rpc(&mut ctl, &ClientMsg::ListSessions),
+            ServerMsg::Sessions(_)
+        ));
+        let (ask_id, passed) = asked(read_to(&mut last)).expect("the window used last is asked");
+        assert_eq!(passed, ask(seen));
+        assert_eq!(asked(read_to(&mut first)), None);
+
+        let done = WireOpenAnswer::Done(WireOpenDone {
+            rule: Some("csv".to_string()),
+            action: WireOpenAction::Run,
+            placement: None,
+            pane: Some(PaneId(9)),
+            argv: vec!["vd".to_string(), "/work/data.csv".to_string()],
+            reused: false,
+        });
+        // Only the window that was asked can answer.
+        let forged = ClientMsg::AnswerOpenAsk {
+            id: ask_id,
+            answer: WireOpenAnswer::Failed("forged".to_string()),
+        };
+        write_frame_blocking(&mut first, &forged).unwrap();
+        read_to(&mut first);
+        let answer = ClientMsg::AnswerOpenAsk {
+            id: ask_id,
+            answer: done.clone(),
+        };
+        write_frame_blocking(&mut last, &answer).unwrap();
+        assert_eq!(
+            read_frame_blocking::<_, ServerMsg>(&mut cli).unwrap(),
+            Some(ServerMsg::Reply {
+                id,
+                reply: WireReply::Opened(done)
+            })
+        );
+
+        // A window that takes the ask is waited for. One that does not is no window to the
+        // asker, and finds the ask gone when it takes it late: nothing is opened twice.
+        let take = |window: &mut UnixStream, id: OpenAskId| {
+            let request = WireRequest::TakeOpenAsk { id };
+            let id = RequestId(1);
+            write_frame_blocking(window, &ClientMsg::Request { id, request }).unwrap();
+            loop {
+                match read_frame_blocking::<_, ServerMsg>(window).unwrap() {
+                    Some(ServerMsg::Reply { reply, .. }) => return reply,
+                    Some(_) => {}
+                    None => panic!("server closed the connection"),
+                }
+            }
+        };
+        let mut ignored_cli = srv.connect();
+        let mut asks = Vec::new();
+        for cli in [&mut cli, &mut ignored_cli] {
+            write_frame_blocking(cli, &request(seen)).unwrap();
+            assert!(matches!(
+                rpc(&mut ctl, &ClientMsg::ListSessions),
+                ServerMsg::Sessions(_)
+            ));
+            let (ask_id, _) = asked(read_to(&mut last)).expect("the window is asked");
+            asks.push(ask_id);
+        }
+        let (taken, ignored) = (asks[0], asks[1]);
+        assert!(matches!(take(&mut last, taken), WireReply::Overview(_)));
+        assert_eq!(
+            read_frame_blocking::<_, ServerMsg>(&mut ignored_cli).unwrap(),
+            Some(nobody.clone()),
+            "the ask the window did not take"
+        );
+        assert!(matches!(take(&mut last, ignored), WireReply::Error { .. }));
+        assert!(
+            matches!(take(&mut first, taken), WireReply::Error { .. }),
+            "only the window that was asked takes it"
+        );
+        // The one it took, asked before the other, is still its to answer.
+        let answer = ClientMsg::AnswerOpenAsk {
+            id: taken,
+            answer: WireOpenAnswer::Failed("no viewer".to_string()),
+        };
+        write_frame_blocking(&mut last, &answer).unwrap();
+        assert_eq!(
+            read_frame_blocking::<_, ServerMsg>(&mut cli).unwrap(),
+            Some(ServerMsg::Reply {
+                id,
+                reply: WireReply::Opened(WireOpenAnswer::Failed("no viewer".to_string()))
+            })
+        );
+
+        // A window that goes away has maybe opened it: the asker is not told to do it itself.
+        write_frame_blocking(&mut cli, &request(seen)).unwrap();
+        assert!(matches!(
+            rpc(&mut ctl, &ClientMsg::ListSessions),
+            ServerMsg::Sessions(_)
+        ));
+        assert!(asked(read_to(&mut last)).is_some());
+        drop(last);
+        match read_frame_blocking::<_, ServerMsg>(&mut cli).unwrap() {
+            Some(ServerMsg::Reply {
+                reply: WireReply::Error { message },
+                ..
+            }) => assert!(message.contains("closed"), "{message}"),
+            other => panic!("expected an error, got {other:?}"),
+        }
+
+        assert_eq!(
+            rpc(&mut cli, &request(PaneId(4242))),
+            nobody,
+            "no such pane"
+        );
     }
 
     #[test]

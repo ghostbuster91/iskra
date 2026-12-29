@@ -3596,6 +3596,7 @@ impl AppCore {
                 self.answer_host_requests(from, WireHostOp::Connect, None);
             }
             ServerMsg::HostRequest { id, host, op } => self.host_requested(from, id, &host, op),
+            ServerMsg::OpenAsk { id, ask } => self.open_asked(from, id, ask),
             ServerMsg::Inventory(_)
             | ServerMsg::Ok
             | ServerMsg::ExtractedText { .. }
@@ -5360,7 +5361,8 @@ impl AppCore {
             | WireReply::AgentSession(_)
             | WireReply::History { .. }
             | WireReply::HistoryImported(_)
-            | WireReply::HistoryDeleted { .. } => {}
+            | WireReply::HistoryDeleted { .. }
+            | WireReply::Opened(_) => {}
         }
         self.request_redraw();
     }

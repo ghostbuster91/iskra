@@ -2,8 +2,11 @@
 //! hint `OPEN` and `iskra.open(...)` do, for programs that only know how to run a command (`yazi`,
 //! `fzf`, shell aliases, agents).
 //!
-//! Matching is `iskra_config::open`'s; this module resolves the target on this machine, carries
-//! out the action against the daemon, and runs a `config.lua`'s openers synchronously (the same
+//! This module resolves the target on this machine, then asks the window that shows the pane's
+//! session to route it by that window's rules (ADR-0039): the person looking at the pane gets
+//! their own viewers, also when this runs on another host. With no window on that session the
+//! rules of this machine's config decide: matching is `iskra_config::open`'s, the action is
+//! carried out against the daemon here, and a `config.lua`'s openers run synchronously (the same
 //! Lua state and API the GUI runs them with).
 
 use std::cell::RefCell;
@@ -14,9 +17,10 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use iskra_config::open::{
-    Builtin, OpenAction, OpenRule, ParsedTarget, Placement, RPC_TIMEOUT_MS, ResolvedTarget,
-    RpcScope, SpawnSite, TargetKind, desktop_address, expand_open_argv, find_rpc_pane, pane_cwd,
-    parse_open_target, popup_is_open, rpc_params_json, spawn_request, target_name,
+    Builtin, OpenAction, OpenRule, OpenSource, ParsedTarget, Placement, RPC_TIMEOUT_MS,
+    ResolvedTarget, RpcScope, SpawnSite, TargetKind, desktop_address, expand_open_argv,
+    find_rpc_pane, pane_cwd, parse_open_target, popup_is_open, rpc_params_json, spawn_request,
+    target_name,
 };
 use iskra_config::{CommandTarget, Config};
 use iskra_lua::{
@@ -24,8 +28,9 @@ use iskra_lua::{
     ScriptHost, TaskId, WaitOutcome, WaitRequest, run_opener,
 };
 use iskra_proto::{
-    PaneId, SessionOverview, SplitAxis, WireEvent, WireOpenOutcome, WirePaneRpcResult, WireReply,
-    WireRequest, WireUiPromptKind, WireUiPromptResult,
+    PaneId, SessionOverview, SplitAxis, WireEvent, WireOpenAnswer, WireOpenAsk, WireOpenDone,
+    WireOpenFile, WireOpenOutcome, WirePaneRpcResult, WireReply, WireRequest, WireUiPromptKind,
+    WireUiPromptResult,
 };
 use serde_json::{Value, json};
 
@@ -275,7 +280,7 @@ fn print_rules(config: &Config, json: bool) {
                 "match": r.globs,
                 "ext": r.exts,
                 "scheme": r.schemes,
-                "when_cwd": r.when_cwd,
+                "source": { "cwd": r.source.cwd, "host": r.source.host },
                 "action": r.action.kind_name(),
                 "does": r.action.describe(),
             })
@@ -295,7 +300,8 @@ fn print_rules(config: &Config, json: bool) {
             ("ext", &r.exts),
             ("match", &r.globs),
             ("scheme", &r.schemes),
-            ("when_cwd", &r.when_cwd),
+            ("source.cwd", &r.source.cwd),
+            ("source.host", &r.source.host),
         ] {
             if !values.is_empty() {
                 matchers.push(format!("{name}={}", values.join(",")));
@@ -479,7 +485,7 @@ impl Opener {
                  routes back to it?"
             ));
         }
-        // A dry run works without a daemon; it just cannot match `when_cwd` on a pane's cwd.
+        // A dry run works without a daemon; it just cannot match `source.cwd` on a pane's cwd.
         let sessions = match self.overview() {
             Ok(s) => s,
             Err(_) if args.dry_run => Vec::new(),
@@ -531,6 +537,11 @@ impl Opener {
             col: args.col.unwrap_or(target.col),
             ..target
         };
+        if let Some(pane) = args.pane
+            && let Some(done) = self.open_in_window(&target, args, pane)?
+        {
+            return Ok(done);
+        }
         let route = Routing {
             target: &target,
             args,
@@ -551,9 +562,102 @@ impl Opener {
         }
     }
 
+    /// Have the window that shows `pane`'s session open `t` by its own rules (ADR-0039). `None`
+    /// when no window shows it: the rules of this machine's config decide then. An open that
+    /// failed in the window is not tried here as well.
+    fn open_in_window(
+        &mut self,
+        t: &ResolvedTarget,
+        args: &OpenArgs,
+        pane: PaneId,
+    ) -> Result<Option<Done>, String> {
+        let file = (t.kind != TargetKind::Uri).then(|| WireOpenFile {
+            path: t.path.clone(),
+            is_dir: t.kind == TargetKind::Dir,
+            line: t.line,
+            col: t.col,
+        });
+        let mut ask = WireOpenAsk {
+            pane,
+            raw: t.raw.clone(),
+            file,
+            place: args.over.target.map(Into::into),
+            ratio_permille: args.over.ratio.map(|r| (r * 1000.0).round() as u16),
+            width: args.over.width,
+            height: args.over.height,
+            focus: args.over.focus,
+            rule: args.rule.clone(),
+            dry_run: args.dry_run,
+            keep_popup: self.batch.as_ref().and_then(|b| b.popup),
+            editor: self.batch.as_ref().and_then(|b| b.editor),
+        };
+        loop {
+            let answer = match self.request(WireRequest::OpenInWindow(ask.clone())) {
+                Ok(WireReply::Opened(answer)) => answer,
+                Ok(other) => return Err(format!("unexpected reply: {other:?}")),
+                // A dry run works without a daemon.
+                Err(_) if args.dry_run => return Ok(None),
+                Err(e) => return Err(e),
+            };
+            match answer {
+                WireOpenAnswer::NoWindow => return Ok(None),
+                WireOpenAnswer::Failed(e) => return Err(e),
+                WireOpenAnswer::Done(done) => {
+                    return Ok(Some(self.opened_by_window(t, done, args.dry_run)));
+                }
+                WireOpenAnswer::EditorStarting { rule, focus } if ask.editor.is_some() => {
+                    // The editor this command started for an earlier file: wait until it is up.
+                    if let Some(editor) = self.open_in_running_editor(pane, t) {
+                        if focus {
+                            self.request(WireRequest::FocusPane { pane: editor })?;
+                        }
+                        let mut done = Done::new(t, rule, "editor");
+                        done.pane = Some(editor);
+                        done.reused = true;
+                        return Ok(Some(done));
+                    }
+                    // It takes no more files: the window decides again, without it.
+                    ask.editor = None;
+                }
+                WireOpenAnswer::EditorStarting { .. } => {
+                    return Err("the window waits for an editor that was not named".to_string());
+                }
+            }
+        }
+    }
+
+    /// What the window did, as this command reports it. A pane it started is remembered for the
+    /// targets that follow.
+    fn opened_by_window(&mut self, t: &ResolvedTarget, done: WireOpenDone, dry_run: bool) -> Done {
+        let where_to: Option<CommandTarget> = done.placement.map(Into::into);
+        let action = done.action.as_str();
+        if let (Some(pane), Some(where_to)) = (done.pane, where_to)
+            && !done.reused
+            && !dry_run
+        {
+            self.note_started(pane, where_to, action);
+        }
+        Done {
+            target: t.clone(),
+            rule: done.rule,
+            action,
+            placement: where_to.map(|w| target_name(Some(w))),
+            pane: done.pane,
+            argv: done.argv,
+            reused: done.reused,
+            dry_run,
+            yank_stdout: None,
+        }
+    }
+
     /// Route `r.target` from rule `from` on and carry it out.
     fn route_from(&mut self, r: &Routing<'_>, from: usize) -> Result<Done, String> {
-        let routed = self.config.open.route(r.target, r.cwd.as_deref(), from);
+        // What the CLI routes is opened on the machine it runs on.
+        let source = OpenSource {
+            cwd: r.cwd.as_deref(),
+            host: None,
+        };
+        let routed = self.config.open.route(r.target, source, from);
         let (rule, action) = (routed.rule, routed.action.clone());
         self.carry_out(r, rule, &action)
     }
@@ -657,6 +761,7 @@ impl Opener {
                         .map(|p| ActionContext::of_pane(r.sessions, p))
                         .unwrap_or_default(),
                     focus,
+                    host: None,
                     has_window: false,
                 };
                 let task = TaskId(self.next_task);
@@ -1479,6 +1584,7 @@ iskra.opener("csv-lua", {
   ext = "csv",
   run = function(target, ctx)
     assert(ctx.has_window == false)
+    assert(ctx.host == "local", ctx.host)
     if target.name == "pass.csv" then return false end
     if target.name == "route.csv" then
       return { run = { "sh", "-c", "echo ROUTED $1; exec cat", "sh", target.path }, ["in"] = "split_vertical" }

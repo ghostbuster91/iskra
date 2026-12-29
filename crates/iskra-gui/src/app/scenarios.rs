@@ -10199,6 +10199,22 @@ fn pane_methods_run_commands_until_their_process_ends() {
     });
 }
 
+/// Run `command` to its end while the window goes on working. `iskra open` asks the window to
+/// route its target (ADR-0039): run with `output()` it would wait for a window that waits for it.
+fn run_beside_window(h: &mut Harness, command: &mut std::process::Command) -> std::process::Output {
+    use std::process::Stdio;
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("run the command");
+    h.wait_until("the command to end", |_, _| {
+        child.try_wait().expect("wait for the command")
+    });
+    child.wait_with_output().expect("what the command printed")
+}
+
 /// Several files opened at once (a file manager's selection) end up in one editor: the popup
 /// started for the first is not replaced by the second.
 #[test]
@@ -10207,9 +10223,11 @@ fn several_files_open_in_the_one_neovim_they_start() {
     let server = Rc::clone(h.home_server());
     let shell = h.wait_until("the shell pane", |core, _| core.focused_pane);
     let run: Vec<String> = clean_nvim(&h).iter().map(|a| toml_str(a)).collect();
+    // The window routes what is opened from its pane, the command what is opened from outside.
+    let editor = format!("[editor]\nrun = [{}]\n", run.join(", "));
+    h.edit_config(&editor);
     let config = h.server_dir().join("open.toml");
-    std::fs::write(&config, format!("[editor]\nrun = [{}]\n", run.join(", ")))
-        .expect("write the config");
+    std::fs::write(&config, editor).expect("write the config");
     let files = ["one", "two", "three"].map(|name| {
         let file = h.server_dir().join(format!("{name}.txt"));
         std::fs::write(&file, format!("text of {name}\n")).expect("write a file");
@@ -10223,12 +10241,10 @@ fn several_files_open_in_the_one_neovim_they_start() {
         for var in ["ISKRA_SESSION", "ISKRA_TAB", "ISKRA_PANE"] {
             open.env_remove(var);
         }
-        let out = open
-            .env("ISKRA_SOCKET", server.socket())
+        open.env("ISKRA_SOCKET", server.socket())
             .env("ISKRA_CONFIG", &config)
-            .envs(source.map(|pane| ("ISKRA_PANE", pane.0.to_string())))
-            .output()
-            .expect("run `iskra open`");
+            .envs(source.map(|pane| ("ISKRA_PANE", pane.0.to_string())));
+        let out = run_beside_window(&mut h, &mut open);
         assert!(out.status.success(), "{source:?}: {out:?}");
         let popup = PaneId(
             String::from_utf8_lossy(&out.stdout)
@@ -11064,9 +11080,8 @@ fn opening_a_file_goes_on_without_an_editor_that_does_not_answer() {
     let file = h.server_dir().join("demo.txt");
     std::fs::write(&file, "text of demo\n").expect("write a file");
     let run: Vec<String> = clean_nvim(&h).iter().map(|a| toml_str(a)).collect();
-    let config = h.server_dir().join("open.toml");
-    std::fs::write(&config, format!("[editor]\nrun = [{}]\n", run.join(", ")))
-        .expect("write the config");
+    // The window that shows the pane routes what is opened from it.
+    h.edit_config(&format!("[editor]\nrun = [{}]\n", run.join(", ")));
     let mut silent = std::process::Command::new(workspace_cli())
         .args(["pane", "serve", "--pane", &shell_arg, "--method", "open"])
         .env("ISKRA_SOCKET", server.socket())
@@ -11079,14 +11094,12 @@ fn opening_a_file_goes_on_without_an_editor_that_does_not_answer() {
         out.contains(r#""name":"open""#).then_some(())
     });
 
-    let out = std::process::Command::new(workspace_cli())
-        .arg("open")
+    let mut open = std::process::Command::new(workspace_cli());
+    open.arg("open")
         .arg(&file)
         .env("ISKRA_SOCKET", server.socket())
-        .env("ISKRA_PANE", &shell_arg)
-        .env("ISKRA_CONFIG", &config)
-        .output()
-        .expect("run `iskra open`");
+        .env("ISKRA_PANE", &shell_arg);
+    let out = run_beside_window(&mut h, &mut open);
     assert!(out.status.success(), "{out:?}");
     h.wait_screen("the file in a new editor", |s| s.contains("text of demo"));
 
@@ -13376,4 +13389,502 @@ fn agy_reports_its_conversation_and_turns() {
         std::fs::read_to_string(made["brief"].as_str().expect("brief path")).expect("read brief");
     assert!(brief.contains("- to **second**"), "{brief}");
     assert!(!brief.contains("Last screen"), "{brief}");
+}
+
+/// An `iskra open` on the `PATH` of the focused pane's shell as `o`, run where the machine's own
+/// config is `config`: what `iskra open` falls back to when no window routes for it.
+fn open_command_with_config(h: &mut Harness, dir: &std::path::Path, config: &str) {
+    let path = dir.join("machine.toml");
+    std::fs::write(&path, config).expect("the machine's config");
+    write_script(
+        &dir.join("o"),
+        &format!(
+            "#!/bin/sh\nISKRA_CONFIG='{}' exec '{}' open \"$@\"\n",
+            path.display(),
+            workspace_cli().display()
+        ),
+    );
+    h.type_text(&format!("cd {0}/nested && PATH=$PATH:{0}\n", dir.display()));
+    h.wait_prompt();
+}
+
+/// A rule named `name` for tables: a viewer beside the pane that says `says` and the file's name.
+fn csv_rule(name: &str, says: &str) -> String {
+    format!(
+        "[[open.rules]]\nname = \"{name}\"\next = \"csv\"\nin = \"split_horizontal\"\n\
+         run = [\"sh\", \"-c\", 'echo \"{says} ${{1##*/}}\"; read _', \"sh\", \"{{path}}\"]\n"
+    )
+}
+
+/// `iskra open` with `args`, as a program in `pane` of `server` runs it in `dir`, on a machine
+/// whose own config is `config`.
+fn open_from_pane(
+    server: &iskra_server::testing::TestServer,
+    pane: PaneId,
+    dir: &std::path::Path,
+    config: &std::path::Path,
+    args: &[&str],
+) -> std::process::Command {
+    let mut open = std::process::Command::new(workspace_cli());
+    open.arg("open")
+        .args(args)
+        .current_dir(dir)
+        .env("ISKRA_CONFIG", config)
+        .env("ISKRA_SOCKET", server.socket())
+        .env("ISKRA_PANE", pane.0.to_string())
+        .env_remove("ISKRA_SESSION")
+        .env_remove("ISKRA_TAB");
+    open
+}
+
+/// The panes `server` holds, in every session.
+fn panes_on(server: &iskra_server::testing::TestServer) -> Vec<PaneId> {
+    let mut ctl = server.connect();
+    iskra_proto::framing::write_frame_blocking(&mut ctl, &ClientMsg::GetOverview)
+        .expect("ask for the overview");
+    match Harness::cli_reply(&mut ctl) {
+        ServerMsg::OverviewUpdate(sessions) => sessions
+            .iter()
+            .flat_map(|s| s.tabs.iter().flat_map(|t| &t.panes).chain(&s.floating))
+            .map(|p| p.id)
+            .collect(),
+        other => panic!("expected the overview, got {other:?}"),
+    }
+}
+
+/// What a command in the focused pane wrote to `file` by the time it has written `lines` lines.
+fn wait_lines_in(h: &mut Harness, file: &std::path::Path, lines: usize) -> Vec<String> {
+    h.wait_until(&format!("{lines} lines in {}", file.display()), |_, _| {
+        let text = std::fs::read_to_string(file).ok()?;
+        let found: Vec<String> = text.lines().map(str::to_string).collect();
+        (found.len() == lines && text.ends_with('\n')).then_some(found)
+    })
+}
+
+#[test]
+fn iskra_open_in_a_pane_of_another_host_follows_the_rules_of_the_window() {
+    let mut h = Harness::start_with_hosts(
+        "iskra_open_in_a_pane_of_another_host_follows_the_rules_of_the_window",
+        &["box"],
+    );
+    let box_id = wait_host_up(&mut h, "box");
+    let remote = h.host_server("box");
+    let work = new_session_on(&remote, "work");
+    let dir = dir_with_nested("open-on-host", "data.csv");
+    let rule = csv_rule;
+    // The window and the host each open a table their own way.
+    h.edit_config(&format!(
+        "[remote]\nhosts = [\"box\"]\n\n{}",
+        rule("window-csv", "the window shows")
+    ));
+    show_host_session(&mut h, "box", box_id, "work");
+    h.wait_prompt();
+    open_command_with_config(&mut h, &dir, &rule("host-csv", "the host shows"));
+
+    // A dry run says what the window would do.
+    let report = dir.join("dry.json");
+    h.type_text(&format!(
+        "o data.csv:3 --dry-run --json > {}\n",
+        report.display()
+    ));
+    let dry: serde_json::Value =
+        serde_json::from_str(&wait_lines_in(&mut h, &report, 1)[0]).expect("a JSON report");
+    assert_eq!(
+        (
+            &dry["rule"],
+            &dry["action"],
+            &dry["placement"],
+            &dry["line"]
+        ),
+        (
+            &serde_json::json!("window-csv"),
+            &serde_json::json!("run"),
+            &serde_json::json!("split_horizontal"),
+            &serde_json::json!(3)
+        ),
+        "{dry}"
+    );
+    assert_eq!(h.core().layout.as_ref().map(|l| l.panes.len()), Some(1));
+
+    // The table opens in the window's viewer, on the host, beside the shell that asked.
+    h.type_text("o data.csv\n");
+    let viewer = h.wait_until("a focused split beside the shell", |core, _| {
+        core.focused_pane
+            .filter(|p| *p != work && core.frames.contains_key(p))
+    });
+    h.wait_pane(viewer, "the window's viewer", |screen| {
+        screen.contains("the window shows data.csv")
+    });
+    assert!(capture_on(&remote, viewer).contains("the window shows data.csv"));
+    // The command says how it went: the window adds no toast of its own.
+    let no_toast_about_it = |h: &Harness| {
+        let about = |title: &str| title.contains("pened");
+        !h.core().toast.as_ref().is_some_and(|t| about(&t.title))
+    };
+    assert!(no_toast_about_it(&h));
+    h.key("enter");
+    h.wait_until("the viewer to close", |core, _| {
+        (core.focused_pane == Some(work)).then_some(())
+    });
+
+    // The host has no desktop: a page opens on the window's.
+    h.wait_prompt();
+    h.type_text("o https://example.org/report\n");
+    h.wait_until("the page to open on this desktop", |_, effects| {
+        effects
+            .contains(&PlatformEffect::OpenUrl(
+                "https://example.org/report".to_string(),
+            ))
+            .then_some(())
+    });
+    // What does not open says why where it was asked, not in a toast.
+    h.type_text("o gopher://example.org/1\n");
+    h.wait_screen("the refusal in the pane", |screen| {
+        screen.contains("error:") && screen.contains("gopher")
+    });
+    assert!(no_toast_about_it(&h));
+
+    // With the window on another session nobody looks at the host's: its own rules decide.
+    select_sidebar_row(
+        &mut h,
+        "the home session",
+        |r| matches!(r, SidebarRow::Session { server, host: None, .. } if *server == ServerId::HOME),
+    );
+    h.key("enter");
+    h.wait_until("the window back home", |core, _| {
+        (core.servers.shown == ServerId::HOME && core.focused_pane.is_some()).then_some(())
+    });
+    h.wait_until("box to count no window", |_, _| {
+        (attached_on(&remote, "work") == 0).then_some(())
+    });
+    let (nested, machine) = (dir.join("nested"), dir.join("machine.toml"));
+    let out = open_from_pane(&remote, work, &nested, &machine, &["data.csv", "--json"])
+        .output()
+        .expect("iskra open runs");
+    assert!(out.status.success(), "{out:?}");
+    let done: serde_json::Value =
+        serde_json::from_slice(&out.stdout).expect("a JSON report from the host");
+    assert_eq!(done["rule"], serde_json::json!("host-csv"), "{done}");
+    let pane = PaneId(done["pane"].as_u64().expect("the pane it started"));
+    remote.wait_capture_contains(pane, "the host shows data.csv");
+    assert_eq!(h.core().servers.shown, ServerId::HOME);
+}
+
+#[test]
+fn files_opened_by_one_iskra_open_go_to_the_editor_the_window_starts_for_the_first() {
+    let mut h = Harness::start(
+        "files_opened_by_one_iskra_open_go_to_the_editor_the_window_starts_for_the_first",
+    );
+    let shell = h.core().focused_pane.expect("attached");
+    let dir = dir_with_nested("open-several", "one.txt");
+    std::fs::write(dir.join("nested/two.txt"), "the second file\n").expect("write a file");
+    let run: Vec<String> = clean_nvim(&h).iter().map(|a| toml_str(a)).collect();
+    h.edit_config(&format!(
+        "[editor]\nrun = [{}]\nin = \"split_horizontal\"\n",
+        run.join(", ")
+    ));
+    // The machine's config names an editor that would say so, were it asked.
+    open_command_with_config(
+        &mut h,
+        &dir,
+        "[editor]\nrun = [\"sh\", \"-c\", \"echo the wrong editor; read _\"]\n",
+    );
+
+    let report = dir.join("opened.json");
+    h.type_text(&format!(
+        "o one.txt two.txt:1 --json > {}\n",
+        report.display()
+    ));
+    let opened: Vec<serde_json::Value> = wait_lines_in(&mut h, &report, 2)
+        .iter()
+        .map(|line| serde_json::from_str(line).expect("a JSON report"))
+        .collect();
+    let editor = h.wait_until("Neovim with the focus", |core, _| {
+        core.focused_pane.filter(|p| *p != shell)
+    });
+    h.wait_screen("the second file in Neovim", |screen| {
+        screen.contains("the second file")
+    });
+    for (file, reused) in opened.iter().zip([false, true]) {
+        assert_eq!(
+            (&file["action"], &file["pane"], &file["reused"]),
+            (
+                &serde_json::json!("editor"),
+                &serde_json::json!(editor.0),
+                &serde_json::json!(reused)
+            ),
+            "{file}"
+        );
+    }
+    let panes = h.core().layout.as_ref().map(|l| l.panes.len());
+    assert_eq!(panes, Some(2), "one editor for both files");
+}
+
+/// A window that is attached but does not read, as one on a machine that sleeps or behind a
+/// link that is down, keeps nobody waiting: the command opens the target by its own machine's
+/// rules, and the window opens nothing when it reads the ask at last.
+#[test]
+fn iskra_open_does_not_wait_for_a_window_that_does_not_take_what_it_asks() {
+    let mut h =
+        Harness::start("iskra_open_does_not_wait_for_a_window_that_does_not_take_what_it_asks");
+    let server = Rc::clone(h.home_server());
+    let shell = h.core().focused_pane.expect("attached");
+    let dir = dir_with_nested("open-unheard", "data.csv");
+    h.edit_config(&csv_rule("window-csv", "the window shows"));
+    let machine = dir.join("machine.toml");
+    std::fs::write(&machine, csv_rule("machine-csv", "the machine shows"))
+        .expect("the machine's config");
+
+    // Nothing turns the window while the command runs: it is asked, and does not read.
+    let nested = dir.join("nested");
+    let out = open_from_pane(&server, shell, &nested, &machine, &["data.csv", "--json"])
+        .output()
+        .expect("iskra open runs");
+    assert!(out.status.success(), "{out:?}");
+    let done: serde_json::Value = serde_json::from_slice(&out.stdout).expect("a JSON report");
+    assert_eq!(done["rule"], serde_json::json!("machine-csv"), "{done}");
+    let viewer = PaneId(done["pane"].as_u64().expect("the pane it started"));
+
+    // The ask was sent before the viewer was there: a window that shows the viewer has read it.
+    h.wait_until("the window to be done with what it was asked", |core, _| {
+        let layout = core.layout.as_ref()?;
+        let shown = layout.panes.iter().any(|p| p.pane == viewer);
+        (shown && core.open_flows.is_empty()).then_some(())
+    });
+    h.wait_pane(viewer, "the machine's viewer", |screen| {
+        screen.contains("the machine shows data.csv")
+    });
+    let mut panes = panes_on(&server);
+    panes.sort_by_key(|p| p.0);
+    assert_eq!(panes, [shell, viewer], "the window opened it as well");
+}
+
+/// A Lua opener that passes its target on with `iskra.open` opens it from the pane the first
+/// was opened from, not from the pane that happens to have the focus.
+#[test]
+fn an_opener_that_opens_something_else_opens_it_from_the_pane_that_asked() {
+    let name = "an_opener_that_opens_something_else_opens_it_from_the_pane_that_asked";
+    let dir = dir_with_nested("open-passed-on", "data.csv");
+    std::fs::write(dir.join("nested/data.idx"), "").expect("write a file");
+    let config = r#"
+local iskra = require("iskra")
+iskra.opener("index", {
+  ext = { "idx" },
+  run = function(t)
+    return iskra.open(t.dir .. "/" .. t.stem .. ".csv").pane
+  end,
+})
+return {
+  open = {
+    rules = {
+      {
+        name = "tables",
+        ext = { "csv" },
+        run = { "sh", "-c", 'echo "VIEW ${0##*/} src=$ISKRA_SOURCE_PANE"; exec cat', "{path}" },
+        ["in"] = "split_vertical",
+      },
+    },
+  },
+}
+"#;
+    let mut h = Harness::start_with_lua_config(name, config, &[]);
+    let server = Rc::clone(h.home_server());
+    let asker = h.core().focused_pane.expect("attached");
+    // The user works in another pane while a program in the first opens something.
+    let (code, out) = run_cli(&server, None, &["split", "-h"]);
+    assert_eq!(code, Some(0), "{out}");
+    let users = PaneId(out.trim().parse().expect("the new pane"));
+    h.wait_until("the focus on the new pane", |core, _| {
+        (core.focused_pane == Some(users)).then_some(())
+    });
+
+    let (nested, machine) = (dir.join("nested"), dir.join("machine.toml"));
+    std::fs::write(&machine, "").expect("the machine's config");
+    let mut open = open_from_pane(
+        &server,
+        asker,
+        &nested,
+        &machine,
+        &["data.idx", "-b", "--json"],
+    );
+    let out = run_beside_window(&mut h, &mut open);
+    assert!(out.status.success(), "{out:?}");
+    let done: serde_json::Value = serde_json::from_slice(&out.stdout).expect("a JSON report");
+    assert_eq!(done["action"], serde_json::json!("lua"), "{done}");
+    let viewer = PaneId(done["pane"].as_u64().expect("the pane the opener started"));
+    h.wait_pane(viewer, "the viewer the opener asked for", |screen| {
+        screen.contains("VIEW data.csv")
+    });
+    let said = h.pane_screen(viewer);
+    assert!(said.contains(&format!("src={}", asker.0)), "{said}");
+    // It split the pane that asked: the two share its column, beside the user's pane.
+    let layout = h.core().layout.as_ref().expect("a layout");
+    let column = |pane: PaneId| {
+        let p = layout.panes.iter().find(|p| p.pane == pane);
+        p.map(|p| p.area.x).expect("the pane is shown")
+    };
+    assert_eq!(column(viewer), column(asker));
+    assert_ne!(column(viewer), column(users));
+}
+
+/// What a program asks for reaches the user's desktop only while its session is on screen, also
+/// when the rule got to the desktop late: here after the pane it called first did not want it.
+#[test]
+fn a_page_asked_for_does_not_open_once_the_window_shows_another_session() {
+    let mut h =
+        Harness::start("a_page_asked_for_does_not_open_once_the_window_shows_another_session");
+    let server = Rc::clone(h.home_server());
+    let shell = h.core().focused_pane.expect("attached");
+    let elsewhere = new_session_on(&server, "elsewhere");
+    let dir = dir_with_nested("open-left", "unused");
+    h.edit_config(
+        "[[open.rules]]\nname = \"pages\"\nscheme = [\"https\"]\n\
+         rpc = { method = \"show\", fallback = { use = \"desktop\" } }\n",
+    );
+    // A pane that takes pages, and refuses this one when the scenario says so.
+    let (called, refuse) = (dir.join("called"), dir.join("refuse"));
+    let handler = dir.join("show.sh");
+    write_script(
+        &handler,
+        &format!(
+            "#!/bin/sh\n: > '{}'\nwhile [ ! -e '{}' ]; do sleep 0.05; done\nexit 1\n",
+            called.display(),
+            refuse.display()
+        ),
+    );
+    let shell_arg = shell.0.to_string();
+    let mut serving = std::process::Command::new(workspace_cli())
+        .args(["pane", "serve", "--pane", &shell_arg, "--method", "show"])
+        .arg("--exec")
+        .arg(&handler)
+        .env("ISKRA_SOCKET", server.socket())
+        .stdin(std::process::Stdio::null())
+        .spawn()
+        .expect("serve `show`");
+    h.wait_until("the method", |_, _| {
+        let (_, out) = run_cli(&server, None, &["pane", "caps", &shell_arg, "--json"]);
+        out.contains(r#""name":"show""#).then_some(())
+    });
+
+    let machine = dir.join("machine.toml");
+    std::fs::write(&machine, "").expect("the machine's config");
+    let page = "https://example.org/report";
+    let mut open = open_from_pane(&server, shell, &dir, &machine, &[page])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("run `iskra open`");
+    h.wait_until("the pane to be called", |_, _| {
+        called.exists().then_some(())
+    });
+    // The user leaves for another session while the pane makes up its mind.
+    h.core_mut().focus_pane_in("elsewhere", elsewhere);
+    h.wait_until("the window on the other session", |core, _| {
+        (core.session_name == "elsewhere" && core.focused_pane == Some(elsewhere)).then_some(())
+    });
+    std::fs::write(&refuse, "").expect("have the pane refuse");
+    h.wait_until("the command to end", |_, _| {
+        open.try_wait().expect("wait for the command")
+    });
+    let out = open.wait_with_output().expect("what the command printed");
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "{out:?}");
+    assert!(said.contains("another session"), "{said}");
+    let opened = |e: &PlatformEffect| matches!(e, PlatformEffect::OpenUrl(_));
+    assert!(!h.effects().iter().any(opened), "{:?}", h.effects());
+    let _ = serving.kill();
+    let _ = serving.wait();
+}
+
+/// A rule can say which hosts it is for (`source.host`), and a Lua opener is told the host: a
+/// program only this machine has is not started on another one.
+#[test]
+fn a_rule_takes_only_what_is_opened_on_the_hosts_its_source_names() {
+    let name = "a_rule_takes_only_what_is_opened_on_the_hosts_its_source_names";
+    let config = r#"
+local iskra = require("iskra")
+iskra.opener("notes", {
+  ext = "md",
+  run = function(target, ctx)
+    local says = 'echo "a note opened on ' .. ctx.host .. ': ${0##*/}"; exec cat'
+    return { run = { "sh", "-c", says, target.path }, ["in"] = "split_vertical" }
+  end,
+})
+return {
+  remote = { hosts = { "box" } },
+  open = {
+    rules = {
+      {
+        name = "here",
+        ext = "csv",
+        source = { host = "local" },
+        run = { "sh", "-c", 'echo "this machine shows ${0##*/}"; exec cat', "{path}" },
+        ["in"] = "split_vertical",
+      },
+      {
+        name = "there",
+        ext = "csv",
+        source = { host = { "b*", "other" } },
+        run = { "sh", "-c", 'echo "a host shows ${0##*/}"; exec cat', "{path}" },
+        ["in"] = "split_vertical",
+      },
+    },
+  },
+}
+"#;
+    let mut h = Harness::start_with_lua_config_on_hosts(name, config, &[], &["box"]);
+    let server = Rc::clone(h.home_server());
+    let shell = h.core().focused_pane.expect("attached");
+    let box_id = wait_host_up(&mut h, "box");
+    let remote = h.host_server("box");
+    let work = new_session_on(&remote, "work");
+    let dir = dir_with_nested("open-by-host", "data.csv");
+    std::fs::write(dir.join("nested/notes.md"), "").expect("write a file");
+    let (nested, machine) = (dir.join("nested"), dir.join("machine.toml"));
+    std::fs::write(&machine, "").expect("the machine's config");
+    // Open `file` from `pane` of `on`: the rule that took it, and what its pane shows.
+    let opened = |h: &mut Harness,
+                  on: &iskra_server::testing::TestServer,
+                  pane: PaneId,
+                  file: &str,
+                  shows: &str| {
+        let mut open = open_from_pane(on, pane, &nested, &machine, &[file, "-b", "--json"]);
+        let out = run_beside_window(h, &mut open);
+        assert!(out.status.success(), "{out:?}");
+        let done: serde_json::Value = serde_json::from_slice(&out.stdout).expect("a JSON report");
+        let started = PaneId(done["pane"].as_u64().expect("the pane it started"));
+        h.wait_pane(started, shows, |screen| screen.contains(shows));
+        done["rule"].as_str().map(str::to_string)
+    };
+
+    let rule = opened(
+        &mut h,
+        &server,
+        shell,
+        "data.csv",
+        "this machine shows data.csv",
+    );
+    assert_eq!(rule.as_deref(), Some("here"));
+    let rule = opened(
+        &mut h,
+        &server,
+        shell,
+        "notes.md",
+        "a note opened on local: notes.md",
+    );
+    assert_eq!(rule.as_deref(), Some("notes"));
+
+    // The same files, opened from a pane of the other host.
+    show_host_session(&mut h, "box", box_id, "work");
+    let rule = opened(&mut h, &remote, work, "data.csv", "a host shows data.csv");
+    assert_eq!(rule.as_deref(), Some("there"));
+    let rule = opened(
+        &mut h,
+        &remote,
+        work,
+        "notes.md",
+        "a note opened on box: notes.md",
+    );
+    assert_eq!(rule.as_deref(), Some("notes"));
 }

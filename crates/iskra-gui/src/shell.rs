@@ -25,9 +25,6 @@ use iskra_proto::logs::{self, StderrLog};
 use iskra_proto::remote::RemoteTarget;
 use iskra_proto::{PaneId, daemons, default_socket_dir, own_socket_path};
 
-/// The program that opens a URL with the desktop's handler.
-const URL_OPENER: &str = "xdg-open";
-
 /// Everything decided before there is a window.
 pub struct Startup {
     /// Our own log when nobody watches `stderr` (ADR-0021).
@@ -277,7 +274,7 @@ impl Workers {
                 }
                 let tx = self.events.clone();
                 let failed = url.clone();
-                links::open(URL_OPENER, &url, move |reason| {
+                links::open(links::URL_OPENER, &url, move |reason| {
                     tx.send(WorkerEvent::LinkFailed(failed, reason));
                 });
             }

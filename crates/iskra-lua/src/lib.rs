@@ -1941,7 +1941,7 @@ return {}
   default_uri = { use = "yank" },
   rules = {
     { name = "csv", ext = { "csv", "tsv" }, run = { "vd", "{path}" }, ["in"] = "split_vertical", ratio = 0.6 },
-    { name = "dirs", kind = "dir", run = "yazi", ["in"] = "popup" },
+    { name = "dirs", kind = "dir", source = { cwd = "/work/**", host = { "local", "prod-*" } }, run = "yazi", ["in"] = "popup" },
   },
 } }"#,
             )
@@ -1962,6 +1962,8 @@ ratio = 0.6
 [[open.rules]]
 name = "dirs"
 kind = "dir"
+source.cwd = "/work/**"
+source.host = ["local", "prod-*"]
 run = "yazi"
 in = "popup"
 "#,
@@ -1969,6 +1971,7 @@ in = "popup"
         .unwrap();
         assert!(warnings.is_empty(), "{warnings:?}");
         assert_eq!(lua.config.open, toml.open);
+        assert_eq!(toml.open.rules[1].source.host, ["local", "prod-*"]);
         assert!(lua.runtime.is_none(), "plain rules keep no Lua state");
         assert_eq!(
             toml.open.rules[1].action,
@@ -2000,6 +2003,7 @@ in = "popup"
                 ..ActionContext::default()
             },
             focus: true,
+            host: None,
             has_window: false,
         };
         let task = TaskId(9);

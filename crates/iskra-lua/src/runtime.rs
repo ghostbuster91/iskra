@@ -15,7 +15,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::rc::Rc;
 use std::time::Duration;
 
-use iskra_config::open::{OpenAction, ResolvedTarget};
+use iskra_config::open::{LOCAL_HOST, OpenAction, ResolvedTarget};
 use iskra_config::theme_file::resolve_theme;
 use iskra_config::{
     ChromeOverrides, CommandTarget, Config, ConfigAction, NamedLuaAction, ThemePalette,
@@ -284,8 +284,11 @@ pub struct OpenerContext {
     pub action: ActionContext,
     /// Whether what it opens should take the focus.
     pub focus: bool,
-    /// Whether a window runs it: `false` under `iskra open`, where `iskra.window.*` has no
-    /// window to change.
+    /// The host of the pane it was opened from, as the window names it; `None` on the machine
+    /// that runs the opener.
+    pub host: Option<String>,
+    /// Whether a window runs it: `false` under an `iskra open` that no window routes
+    /// (ADR-0039), where `iskra.window.*` has no window to change.
     pub has_window: bool,
 }
 
@@ -474,6 +477,7 @@ impl LuaRuntime {
             let target = target_table(&self.lua, target)?;
             let ctx_table = context_table(&self.lua, &ctx.action)?;
             ctx_table.set("focus", ctx.focus)?;
+            ctx_table.set("host", ctx.host.as_deref().unwrap_or(LOCAL_HOST))?;
             ctx_table.set("has_window", ctx.has_window)?;
             Ok::<_, mlua::Error>(Some((
                 thread,
@@ -899,7 +903,7 @@ fn register_opener(lua: &Lua, shared: &Shared, name: Value, spec: Value) -> Resu
                 };
                 match (key.as_str(), value) {
                     ("run", Value::Function(f)) => run = Some(f),
-                    ("kind" | "match" | "ext" | "scheme" | "when_cwd", value) => {
+                    ("kind" | "match" | "ext" | "scheme" | "source", value) => {
                         matchers
                             .set(key.as_str(), value)
                             .map_err(|e| describe(&e))?;
@@ -907,7 +911,7 @@ fn register_opener(lua: &Lua, shared: &Shared, name: Value, spec: Value) -> Resu
                     (other, _) => {
                         return Err(format!(
                             "iskra.opener(\"{name}\"): unknown field `{other}` (known: kind, \
-                             match, ext, scheme, when_cwd, run)"
+                             match, ext, scheme, source, run)"
                         ));
                     }
                 }

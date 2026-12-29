@@ -132,7 +132,11 @@
 ---@field match? string|string[] Globs: without `/` on the name, with one on the whole path; `**` crosses directories.
 ---@field ext? string|string[]
 ---@field scheme? string|string[]
----@field when_cwd? string|string[] Globs on the directory of the pane it was opened from.
+---@field source? iskra.OpenSource Where it must be opened from.
+
+---@class iskra.OpenSource Every one given must match.
+---@field cwd? string|string[] Globs on the directory of the pane it was opened from.
+---@field host? string|string[] The host of that pane: "local" for the machine that routes, else globs on the name of another host as `remote.hosts` has it ("*": every other host).
 
 ---@class iskra.OpenRule: iskra.OpenMatch, iskra.OpenAction
 ---@field name? string
@@ -441,7 +445,8 @@ function iskra.new_session(opts) end
 
 ---@class iskra.OpenerContext: iskra.ActionContext
 ---@field focus boolean Whether the opened pane should take the focus.
----@field has_window boolean False under `iskra open` and `iskra do`.
+---@field host string "local" when the pane it was opened from is on the machine that runs the opener, else the name of its host as `remote.hosts` has it.
+---@field has_window boolean False under `iskra do`, and under an `iskra open` that no window routes.
 
 ---@alias iskra.OpenerFn fun(target: iskra.OpenTarget, ctx: iskra.OpenerContext): (false|{ pass: true }|iskra.OpenAction|iskra.Pane|nil)
 
@@ -457,7 +462,7 @@ function iskra.new_session(opts) end
 function iskra.opener(name, spec) end
 
 ---@class iskra.OpenOptions
----@field pane? iskra.Pane|integer Opened from this pane (default: the focused one).
+---@field pane? iskra.Pane|integer Opened from this pane (default: in an opener the pane its target was opened from, else the focused one).
 ---@field line? integer
 ---@field col? integer
 ---@field ["in"]? iskra.Placement Over the rule's placement.

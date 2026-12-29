@@ -10,7 +10,9 @@
 
 use std::collections::BTreeMap;
 
-use iskra_proto::{PaneId, SessionOverview, SplitAxis, WireRequest, check_pane_env};
+use iskra_proto::{
+    PaneId, SessionOverview, SplitAxis, WireOpenAsk, WireOpenPlace, WireRequest, check_pane_env,
+};
 
 use crate::value::Value;
 use crate::{CommandTarget, parse_command_line, parse_command_target};
@@ -517,30 +519,59 @@ pub struct OpenRule {
     pub exts: Vec<String>,
     /// Lowercase.
     pub schemes: Vec<String>,
-    /// Globs against the source pane's directory.
-    pub when_cwd: Vec<String>,
+    /// Where it must be opened from.
+    pub source: SourceFilter,
     pub action: OpenAction,
 }
 
-impl OpenRule {
-    /// Whether this rule takes `t`, opened from a pane in `cwd`.
-    pub fn matches(&self, t: &ResolvedTarget, cwd: Option<&str>) -> bool {
-        if !self.takes(t) {
-            return false;
-        }
-        if !self.when_cwd.is_empty() {
-            let Some(cwd) = cwd else {
+/// The `source.host` of a rule, and the `host` a Lua opener is told, for the machine that routes.
+pub const LOCAL_HOST: &str = "local";
+
+/// Where a target is opened from: what a rule's `source` is matched against.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct OpenSource<'a> {
+    /// The directory of the pane it is opened from, when known.
+    pub cwd: Option<&'a str>,
+    /// The host that pane is on, as whoever routes names it (`[remote] hosts`, `iskra remote
+    /// <host>`). `None` on the machine that routes.
+    pub host: Option<&'a str>,
+}
+
+/// A rule's `source`. A list left empty takes every source.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct SourceFilter {
+    /// Globs against the source pane's directory.
+    pub cwd: Vec<String>,
+    /// [`LOCAL_HOST`] for the machine that routes, or globs against the name of another host.
+    pub host: Vec<String>,
+}
+
+impl SourceFilter {
+    fn takes(&self, from: OpenSource<'_>) -> bool {
+        if !self.cwd.is_empty() {
+            let Some(cwd) = from.cwd else {
                 return false;
             };
             let cwd = cwd.trim_end_matches('/');
-            if !self.when_cwd.iter().any(|g| glob_match(g, cwd)) {
+            if !self.cwd.iter().any(|g| glob_match(g, cwd)) {
                 return false;
             }
         }
-        true
+        self.host.is_empty()
+            || self.host.iter().any(|g| match from.host {
+                None => g == LOCAL_HOST,
+                Some(host) => g != LOCAL_HOST && glob_match(g, host),
+            })
+    }
+}
+
+impl OpenRule {
+    /// Whether this rule takes `t`, opened from `from`.
+    pub fn matches(&self, t: &ResolvedTarget, from: OpenSource<'_>) -> bool {
+        self.takes(t) && self.source.takes(from)
     }
 
-    /// Whether this rule takes `t` from a pane in some directory.
+    /// Whether this rule takes `t` from some source.
     fn takes(&self, t: &ResolvedTarget) -> bool {
         if !self.kind.takes(t.kind) {
             return false;
@@ -606,9 +637,9 @@ pub struct Route<'a> {
 impl OpenConfig {
     /// The first rule from index `from` on that takes `t`, or the default for its kind. A Lua
     /// opener that declines is passed over by routing again from the index after its rule.
-    pub fn route(&self, t: &ResolvedTarget, cwd: Option<&str>, from: usize) -> Route<'_> {
+    pub fn route(&self, t: &ResolvedTarget, source: OpenSource<'_>, from: usize) -> Route<'_> {
         for (i, rule) in self.rules.iter().enumerate().skip(from) {
-            if rule.matches(t, cwd) {
+            if rule.matches(t, source) {
                 return Route {
                     rule: Some(i),
                     action: &rule.action,
@@ -929,6 +960,45 @@ impl Placement {
     }
 }
 
+impl From<CommandTarget> for WireOpenPlace {
+    fn from(target: CommandTarget) -> Self {
+        match target {
+            CommandTarget::Split(axis) => Self::Split(axis),
+            CommandTarget::Tab => Self::Tab,
+            CommandTarget::Popup => Self::Popup,
+        }
+    }
+}
+
+impl From<WireOpenPlace> for CommandTarget {
+    fn from(place: WireOpenPlace) -> Self {
+        match place {
+            WireOpenPlace::Split(axis) => Self::Split(axis),
+            WireOpenPlace::Tab => Self::Tab,
+            WireOpenPlace::Popup => Self::Popup,
+        }
+    }
+}
+
+impl Placement {
+    /// What `ask` says over a rule's placement (ADR-0039). A size out of range is left to the
+    /// rule: the ask comes from a program in a pane.
+    pub fn of_ask(ask: &WireOpenAsk) -> Self {
+        let size = |pct: Option<u8>| pct.filter(|p| (10..=100).contains(p));
+        Self {
+            target: ask.place.map(CommandTarget::from),
+            ratio: ask
+                .ratio_permille
+                .filter(|r| (100..=900).contains(r))
+                .map(|r| f32::from(r) / 1000.0),
+            width: size(ask.width),
+            height: size(ask.height),
+            focus: ask.focus,
+            ..Self::default()
+        }
+    }
+}
+
 /// Where a route's new pane goes, and the pane it was opened from.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SpawnSite {
@@ -1137,7 +1207,8 @@ pub fn pane_cwd(sessions: &[SessionOverview], pane: PaneId) -> Option<String> {
 }
 
 /// Keys of a rule, and of an action table (`default_*`, a Lua opener's answer).
-const MATCH_KEYS: &[&str] = &["name", "kind", "match", "ext", "scheme", "when_cwd"];
+const MATCH_KEYS: &[&str] = &["name", "kind", "match", "ext", "scheme", "source"];
+const SOURCE_KEYS: &[&str] = &["cwd", "host"];
 const ACTION_KEYS: &[&str] = &["run", "use", "rpc", "lua"];
 const PLACEMENT_KEYS: &[&str] = &[
     "in", "ratio", "width", "height", "focus", "cwd", "tab_name", "env",
@@ -1248,7 +1319,7 @@ pub fn parse_rule(
             .into_iter()
             .map(|s| s.trim_end_matches(':').to_ascii_lowercase())
             .collect();
-    let when_cwd = string_list(&format!("{key}.when_cwd"), t.get("when_cwd"), &mut problems);
+    let source = parse_source(&format!("{key}.source"), t.get("source"), &mut problems);
     let kind = match t.get("kind").map(|v| v.as_str()) {
         None if !schemes.is_empty() && schemes.iter().all(|s| s != "file") => KindFilter::Uri,
         None if !exts.is_empty() => KindFilter::File,
@@ -1272,10 +1343,32 @@ pub fn parse_rule(
             globs,
             exts,
             schemes,
-            when_cwd,
+            source,
             action,
         }),
         _ => Err(problems),
+    }
+}
+
+/// A rule's `source = { cwd = ..., host = ... }`.
+fn parse_source(key: &str, v: Option<&Value>, problems: &mut Vec<String>) -> SourceFilter {
+    let Some(v) = v else {
+        return SourceFilter::default();
+    };
+    let Some(t) = v.as_table() else {
+        problems.push(format!(
+            "`{key}` must be a table like {{ cwd = \"/work/**\", host = \"local\" }}"
+        ));
+        return SourceFilter::default();
+    };
+    for k in t.keys() {
+        if !SOURCE_KEYS.contains(&k.as_str()) {
+            problems.push(format!("unknown key `{key}.{k}`"));
+        }
+    }
+    SourceFilter {
+        cwd: string_list(&format!("{key}.cwd"), t.get("cwd"), problems),
+        host: string_list(&format!("{key}.host"), t.get("host"), problems),
     }
 }
 
@@ -1573,6 +1666,46 @@ mod tests {
     use super::*;
 
     #[test]
+    fn an_ask_says_where_and_how_large_only_within_what_the_flags_allow() {
+        let ask = |ratio, width, height| WireOpenAsk {
+            pane: PaneId(1),
+            raw: "a.csv".to_string(),
+            file: None,
+            place: Some(WireOpenPlace::Split(SplitAxis::Vertical)),
+            ratio_permille: ratio,
+            width,
+            height,
+            focus: Some(false),
+            rule: None,
+            dry_run: false,
+            keep_popup: None,
+            editor: None,
+        };
+        let said = Placement::of_ask(&ask(Some(550), Some(90), Some(10)));
+        assert_eq!(
+            said,
+            Placement {
+                target: Some(CommandTarget::Split(SplitAxis::Vertical)),
+                ratio: Some(0.55),
+                width: Some(90),
+                height: Some(10),
+                focus: Some(false),
+                ..Placement::default()
+            }
+        );
+        // What `iskra open` itself refuses is left to the rule.
+        let odd = Placement::of_ask(&ask(Some(999), Some(101), Some(9)));
+        assert_eq!((odd.ratio, odd.width, odd.height), (None, None, None));
+        for place in [
+            CommandTarget::Popup,
+            CommandTarget::Tab,
+            CommandTarget::Split(SplitAxis::Horizontal),
+        ] {
+            assert_eq!(CommandTarget::from(WireOpenPlace::from(place)), place);
+        }
+    }
+
+    #[test]
     fn the_desktop_gets_trusted_schemes_only_spelled_as_its_allowlist_does() {
         let open = |raw: &str| match parse_open_target(raw).unwrap() {
             ParsedTarget::Uri { uri, scheme } => {
@@ -1712,13 +1845,104 @@ mod tests {
     }
 
     #[test]
+    fn a_rule_takes_only_what_is_opened_from_the_hosts_its_source_names() {
+        let (open, warnings) = rules(
+            r#"
+[[open.rules]]
+name = "here"
+ext = "csv"
+source.host = "local"
+run = "vd"
+
+[[open.rules]]
+name = "prod"
+ext = "csv"
+source = { host = ["prod-*", "me@db"], cwd = "/srv/**" }
+run = "less"
+
+[[open.rules]]
+name = "elsewhere"
+ext = "csv"
+source.host = "*"
+use = "editor"
+
+[[open.rules]]
+name = "anywhere"
+ext = "csv"
+use = "yank"
+"#,
+        );
+        assert!(warnings.is_empty(), "{warnings:?}");
+        let csv = file("/srv/x/a.csv");
+        let from = |host: Option<&str>, cwd: Option<&str>| {
+            let r = open.route(&csv, OpenSource { cwd, host }, 0);
+            r.rule.map(|i| open.rules[i].label(i))
+        };
+        assert_eq!(from(None, Some("/srv/x")).as_deref(), Some("here"));
+        assert_eq!(from(None, None).as_deref(), Some("here"));
+        // Every condition of a source must hold, and one of the values of each.
+        assert_eq!(
+            from(Some("prod-2"), Some("/srv/x")).as_deref(),
+            Some("prod")
+        );
+        assert_eq!(from(Some("me@db"), Some("/srv/x")).as_deref(), Some("prod"));
+        assert_eq!(
+            from(Some("prod-2"), Some("/home/me")).as_deref(),
+            Some("elsewhere")
+        );
+        assert_eq!(
+            from(Some("box"), Some("/srv/x")).as_deref(),
+            Some("elsewhere")
+        );
+        // The machine that routes has no name: only `local` takes it, and `local` no other host,
+        // not even one of that name.
+        assert_eq!(from(Some("local"), None).as_deref(), Some("elsewhere"));
+        let rest = open.route(&csv, OpenSource::default(), 1);
+        assert_eq!(
+            rest.rule.map(|i| open.rules[i].label(i)).as_deref(),
+            Some("anywhere")
+        );
+
+        let (open, warnings) = rules(
+            r#"
+[[open.rules]]
+name = "old"
+ext = "csv"
+when_cwd = "/srv/**"
+run = "vd"
+
+[[open.rules]]
+name = "typo"
+ext = "csv"
+source = { hosts = "local" }
+run = "vd"
+
+[[open.rules]]
+name = "flat"
+ext = "csv"
+source = "local"
+run = "vd"
+"#,
+        );
+        assert!(open.rules.is_empty(), "{:?}", open.rules);
+        assert_eq!(
+            warnings,
+            [
+                "unknown key `open.rules.old.when_cwd`",
+                "unknown key `open.rules.typo.source.hosts`",
+                "`open.rules.flat.source` must be a table like { cwd = \"/work/**\", host = \"local\" }",
+            ]
+        );
+    }
+
+    #[test]
     fn rules_match_kind_extension_glob_scheme_and_cwd_together() {
         let (open, warnings) = rules(
             r#"
 [[open.rules]]
 name = "prod-csv"
 ext = ["csv"]
-when_cwd = "/srv/prod/**"
+source.cwd = "/srv/prod/**"
 run = ["vd", "--readonly"]
 
 [[open.rules]]
@@ -1748,7 +1972,7 @@ width = 90
         );
         assert!(warnings.is_empty(), "{warnings:?}");
         let route = |t: &ResolvedTarget, cwd: Option<&str>| {
-            let r = open.route(t, cwd, 0);
+            let r = open.route(t, OpenSource { cwd, host: None }, 0);
             r.rule.map(|i| open.rules[i].label(i))
         };
         let csv = file("/srv/prod/x/a.csv");
@@ -1769,16 +1993,25 @@ width = 90
         assert_eq!(route(&dir, None).as_deref(), Some("dirs"));
         // Unmatched targets fall to the defaults.
         assert_eq!(
-            open.route(&file("/w/a.txt"), None, 0).action,
+            open.route(&file("/w/a.txt"), OpenSource::default(), 0)
+                .action,
             &OpenAction::builtin(Builtin::Editor)
         );
         assert_eq!(
-            open.route(&ResolvedTarget::uri("https://x.org", "https"), None, 0)
-                .action,
+            open.route(
+                &ResolvedTarget::uri("https://x.org", "https"),
+                OpenSource::default(),
+                0
+            )
+            .action,
             &OpenAction::builtin(Builtin::Desktop)
         );
         // Routing again after a rule skips it (a Lua opener that declined).
-        assert_eq!(open.route(&csv, Some("/srv/prod/x"), 1).rule, Some(1));
+        let prod = OpenSource {
+            cwd: Some("/srv/prod/x"),
+            host: None,
+        };
+        assert_eq!(open.route(&csv, prod, 1).rule, Some(1));
         let Some(OpenRule {
             action: OpenAction::Run { argv, placement },
             ..
@@ -1817,7 +2050,9 @@ use = "desktop"
         assert!(warnings.is_empty(), "{warnings:?}");
         let route = |uri: &str| {
             let scheme = uri.split(':').next().unwrap();
-            let rule = open.route(&ResolvedTarget::uri(uri, scheme), None, 0).rule;
+            let rule = open
+                .route(&ResolvedTarget::uri(uri, scheme), OpenSource::default(), 0)
+                .rule;
             rule.map(|i| open.rules[i].label(i))
         };
         assert_eq!(

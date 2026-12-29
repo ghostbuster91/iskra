@@ -114,7 +114,9 @@ of the machine it runs on:
   theme, the first time it shows that host.
 - **The `iskra` CLI** reads the config of the machine it runs on. Typed in a pane of the host, that
   is the host. The window's own CLI work for a host (fork, review, hand off, merge a worktree, the
-  project picker, layouts) runs on the host as well.
+  project picker, layouts) runs on the host as well. `iskra open` is the exception: it has the
+  window that shows its pane route the target, by your rules
+  ([ADR-0039](adr/0039-iskra-open-is-routed-by-the-window.md)).
 
 | Setting | On a session of another host |
 |---|---|
@@ -123,12 +125,12 @@ of the machine it runs on:
 | `[history] scope`, `[history.keys]`, `[terminal] confirm_close` | yours |
 | `[theme]` | yours; the host's panes get its colors from the window |
 | `[commands.*]` | yours; the command runs on the host |
-| `[open]`, `[editor]` for a click, a hint or `iskra.open(...)` | yours; the editor starts on the host, and `use = "desktop"` refuses a file of the host |
+| `[open]`, `[editor]` for a click, a hint, `iskra.open(...)`, or `iskra open` in a pane of the session on screen | yours; the editor and what a rule runs start on the host (`source.host` keeps a rule to some hosts), and `use = "desktop"` refuses a file of the host |
 | `[terminal]` `scrollback_lines`, `shell`, `shell_integration`, `restore_sessions`, `new_tab_cwd`, `renumber_tabs` | the host's |
 | `[graphics]`, `[agents] stall_after`, `[history] enabled` and `ignore` | the host's |
 | `[worktree]`, `[projects]`, the other `[agents]` keys (adapters, `reviewer`, `review_prompt`, `handoff_*`) | the host's |
 | `[layouts.*]` | the host's. The palette lists the names in your config; one the host's config does not have fails with a toast that names the host |
-| `[open]`, `[editor]` for `iskra open` typed in a pane of the host | the host's |
+| `[open]`, `[editor]` for `iskra open` in a session of the host that no window shows | the host's |
 | a project's `.iskra.toml` and `iskra trust` | the host's |
 
 A host with no config has the defaults for its rows: no `[projects] dirs`, no layouts, `$SHELL`
@@ -160,7 +162,8 @@ use = "yank"                        # copy addresses the desktop is not trusted 
 [[open.rules]]
 name = "logs-here"
 match = "**/logs/*.log"
-when_cwd = "/home/me/work/api/**"   # absolute; `~` is not expanded
+source.cwd = "/home/me/work/api/**" # absolute; `~` is not expanded
+source.host = "local"               # only on this machine: other hosts may have no lnav
 run = ["lnav", "{path}"]
 in = "tab"
 tab_name = "{name}"
@@ -174,7 +177,10 @@ tab_name = "{name}"
 | `ext` | The lowercase extension, without the dot. |
 | `match` | Globs. Without a `/` they match the name (the last one in the path of an address: `*.pdf` takes `https://x.org/a.pdf?dl=1`), with one the whole path or address; for an address without one, like `mailto:*@x.org`, also all of it; `**/` crosses directories, `[a-z]` is a class. |
 | `scheme` | The address's scheme (`https`, `mailto`, …; a path is `file`). |
-| `when_cwd` | Globs on the absolute directory of the pane it was opened from. |
+| `source.cwd` | Globs on the absolute directory of the pane it was opened from. |
+| `source.host` | The host of that pane. `"local"` is the machine that routes: yours for a click or an `iskra open` your window routes. Anything else is a glob on the name of another host, as `[remote] hosts` or `iskra remote <host>` has it; `"*"` is every other host. |
+
+A `run` rule starts its program on the host of the pane, which may not have it: the new pane then says `cannot run` and leaves you in a shell. `source.host` keeps such a rule to the machines that have the program. In `config.lua` the two are one table: `source = { cwd = "/work/**", host = "local" }`.
 
 **Doing.** Each rule has exactly one of these:
 
@@ -189,7 +195,9 @@ tab_name = "{name}"
 - `rpc = "open"` calls a method of a pane in the tab that serves it ([ADR-0030](adr/0030-pane-structured-state-and-rpc.md)), with `{ path, line, col, uri, kind }`. As a table: `{ method = "open", scope = "session", fallback = { use = "editor_spawn" } }`.
 - `lua = "name"` runs an opener `config.lua` registered (below).
 
-`iskra open --list` prints the rules in order, and `iskra open <target>... --dry-run --json` says which rule matches and what it would run. For `editor` and `cd` that is the new pane: a dry run does not look for a Neovim in the tab or for a free prompt, which are used first.
+`iskra open` in a pane is routed by the window that shows the pane's session, with that window's rules, also when the pane is on another host. When no window shows the session (an agent in a session in the background, a script), or the window does not take the target within two seconds (its machine sleeps, the link to it is down), the rules of the machine `iskra open` runs on decide.
+
+`iskra open --list` prints the rules of the machine it runs on, in order, and `iskra open <target>... --dry-run --json` says which rule matches and what it would run, asking the window as an open does. For `editor` and `cd` that is the new pane: a dry run does not look for a Neovim in the tab or for a free prompt, which are used first.
 
 ## Lua
 
@@ -239,7 +247,7 @@ An action never blocks the window: whenever it waits for the daemon or for you, 
 
 ### Openers
 
-`iskra.opener` registers Lua that decides how something opens. With match keys it is a rule of its own, tried before `open.rules`; a bare function is one that rules name with `lua = "<name>"`. It gets the target (`path`, `uri`, `name`, `ext`, `dir`, `line`, …) and the context of the pane it was opened from. It returns `false` to let the next rule have the target, an action table to have it carried out, or nothing once it has opened the target itself:
+`iskra.opener` registers Lua that decides how something opens. With match keys it is a rule of its own, tried before `open.rules`; a bare function is one that rules name with `lua = "<name>"`. It gets the target (`path`, `uri`, `name`, `ext`, `dir`, `line`, …) and the context of the pane it was opened from, with `ctx.host`: `"local"`, or the name of the host the pane is on. It returns `false` to let the next rule have the target, an action table to have it carried out, or nothing once it has opened the target itself:
 
 ```lua
 iskra.opener("logs", {
@@ -258,7 +266,7 @@ iskra.action("open-todo", function(ctx)
 end)
 ```
 
-`iskra.open(target, opts)` routes from an action, an event handler or an `iskra do` script, and returns `{ rule, action, pane }`. Openers run in the GUI for clicks and hints, and in the CLI for `iskra open`, never in the daemon.
+`iskra.open(target, opts)` routes from an action, an event handler or an `iskra do` script, and returns `{ rule, action, pane }`. Without `pane` it opens from the focused pane; in an opener, from the pane the opener's own target was opened from. Openers run in the GUI for clicks, hints and an `iskra open` the window routes, and in the CLI for an `iskra open` no window routes (`ctx.has_window` is false there), never in the daemon.
 
 ### Reactive events, per-session themes & `iskra do`
 

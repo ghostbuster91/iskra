@@ -882,9 +882,18 @@ With several targets, files for a new `[editor]` all go to the one Neovim that t
 a target whose rule wants the popup that an earlier one is in fails instead of closing it. The rest
 still open, and the exit code is 1. `--json` prints one object per line.
 
+The rules are those of the window that shows the pane's session: `iskra open` finds what the
+target names and hands it to that window, which opens it as it opens a clicked path
+([ADR-0039](adr/0039-iskra-open-is-routed-by-the-window.md)). In a pane of another host
+(§6) that is still your config, so `yazi` there opens a table in your viewer and a page in your
+browser. When no window shows the session, or the window does not take the target within two
+seconds, the config of the machine `iskra open` runs on decides; `--dry-run` says which rule
+that is. `desktop` and `yank` fail when the window has gone to another session by the time a
+rule gets to them.
+
 A relative path resolves against the directory `iskra open` runs in (`--cwd`, or `--pane ID` for
-that pane's directory). The source pane is `$ISKRA_PANE`: a split splits it, `when_cwd` matches its
-directory, and a pane a rule starts gets it as `ISKRA_SOURCE_PANE`. From a popup, a split splits
+that pane's directory). The source pane is `$ISKRA_PANE`: a split splits it, `source.cwd` and
+`source.host` match its directory and host, and a pane a rule starts gets it as `ISKRA_SOURCE_PANE`. From a popup, a split splits
 the tab under it.
 
 **yazi.** Let yazi hand every file it opens to iskra, so images, tables and code open where your
@@ -1603,7 +1612,8 @@ iskra remote build-box --close                 # end the connection, for everyth
   lists every setting. Send-to-agent pastes stay inline instead of going to a local context file.
   The clipboard and desktop notifications are on your machine. A hinted file path or `file://` link
   is a file of the remote and opens in the editor there; `use = "desktop"` refuses it. Web links open
-  on your machine.
+  on your machine. `iskra open` run by a program in a pane of the session on screen follows the
+  same rules, yours; in a session no window shows it follows the host's.
   A new worktree (`iskra wt`, `fork --wt`, `handoff --wt`) is made on the machine the command runs
   on, so a shell whose `iskra` talks to another host refuses these: run them on the host.
 - **Window title:** `iskra [build-box:main]`.

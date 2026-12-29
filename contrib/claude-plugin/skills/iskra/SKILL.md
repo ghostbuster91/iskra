@@ -88,7 +88,8 @@ answer a permission prompt meant for them. Only pass `--force` if the user asked
 would run the text as a command, and with the flag the send is refused (exit code 3) instead.
 
 Show the user a file, a directory or an address the way their `[open]` rules say (their editor for
-code, a viewer for a CSV or an image, the browser for a URL), without picking a program yourself:
+code, a viewer for a CSV or an image, the browser for a URL), without picking a program yourself.
+The window that shows your session routes it, also when you run on another host:
 
 ```bash
 iskra open src/server.rs --line 120 -b       # a file at a line; -b keeps the focus where it is

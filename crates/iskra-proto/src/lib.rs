@@ -32,7 +32,7 @@ use serde::{Deserialize, Serialize};
 
 /// Wire protocol version. Bump on any change to the encoding of `ClientMsg`/`ServerMsg` (outside
 /// the frozen prefix described on [`ClientMsg`]); the socket filename embeds it.
-pub const PROTOCOL_VERSION: u32 = 78;
+pub const PROTOCOL_VERSION: u32 = 79;
 
 /// Reason a program is in the `Waiting`/`blocked` state (OSC 7501 `kind=` parameter).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -1644,6 +1644,135 @@ pub struct UiPromptId(pub u64);
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct HostRequestId(pub u64);
 
+/// A `ServerMsg::OpenAsk` its window has yet to answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct OpenAskId(pub u64);
+
+/// A path or address `iskra open` asks a window to route by the window's own `[open]` rules
+/// (ADR-0039). The asker has found what a path names on the server's machine; the window matches
+/// the rule and carries it out.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WireOpenAsk {
+    /// The pane it is opened from. The window asked is one that shows this pane's session.
+    pub pane: PaneId,
+    /// The text that was asked to be opened: an address, or what named the file.
+    pub raw: String,
+    /// The file or directory `raw` names; `None` for an address.
+    pub file: Option<WireOpenFile>,
+    /// Said over the rule's placement (`--right`, `--down`, `--tab`, `--popup`).
+    pub place: Option<WireOpenPlace>,
+    /// The share the split pane keeps, in thousandths (`--ratio`).
+    pub ratio_permille: Option<u16>,
+    /// A popup's size, in percent of the window (`--width`, `--height`).
+    pub width: Option<u8>,
+    pub height: Option<u8>,
+    /// Whether the pane opened or reused gets the focus (`-b`); the rule decides when `None`.
+    pub focus: Option<bool>,
+    /// Use the rule of this name.
+    pub rule: Option<String>,
+    /// Say what would be done and do nothing.
+    pub dry_run: bool,
+    /// The popup an earlier target of the same command opened: a rule that would open another
+    /// in its place fails.
+    pub keep_popup: Option<PaneId>,
+    /// The editor an earlier target of the same command started. A file for the editor goes to
+    /// it; while it is not up, the answer is [`WireOpenAnswer::EditorStarting`].
+    pub editor: Option<PaneId>,
+}
+
+/// A file or directory of the server's machine, for [`WireOpenAsk`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WireOpenFile {
+    /// Absolute.
+    pub path: String,
+    pub is_dir: bool,
+    /// 1-based, 0 for none.
+    pub line: u32,
+    pub col: u32,
+}
+
+/// Where a new pane goes, for [`WireOpenAsk`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum WireOpenPlace {
+    Split(SplitAxis),
+    Tab,
+    Popup,
+}
+
+/// What opening a target came to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum WireOpenAction {
+    /// A rule's command in a new pane.
+    Run,
+    /// The editor: a pane serving `open`, a Neovim of the tab, or `[editor]` in a new pane.
+    Editor,
+    /// A method of a pane was called.
+    Rpc,
+    /// Handed to the desktop.
+    Desktop,
+    /// `cd` at a prompt, or a new shell in the directory.
+    Cd,
+    /// Copied.
+    Yank,
+    /// A Lua opener opened it itself.
+    Lua,
+    /// A pane link: its pane got the focus.
+    Focus,
+}
+
+impl WireOpenAction {
+    /// The name `iskra open --json` and `iskra.open` report.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Run => "run",
+            Self::Editor => "editor",
+            Self::Rpc => "rpc",
+            Self::Desktop => "desktop",
+            Self::Cd => "cd",
+            Self::Yank => "yank",
+            Self::Lua => "lua",
+            Self::Focus => "focus",
+        }
+    }
+}
+
+/// What a window did with a [`WireOpenAsk`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WireOpenDone {
+    /// The rule that took it; `None` for a default.
+    pub rule: Option<String>,
+    pub action: WireOpenAction,
+    /// Where the new pane went.
+    pub placement: Option<WireOpenPlace>,
+    /// The pane started or reused.
+    pub pane: Option<PaneId>,
+    /// What was started.
+    pub argv: Vec<String>,
+    /// An existing pane took it.
+    pub reused: bool,
+}
+
+/// How a [`WireOpenAsk`] ended.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum WireOpenAnswer {
+    /// Opened, or for a dry run what would be.
+    Done(WireOpenDone),
+    /// Not opened, and why.
+    Failed(String),
+    /// No window shows the pane's session, or the one asked moved on first or did not take the
+    /// ask in time. Nothing was opened: the asker routes the target itself, by the rules of its
+    /// own machine.
+    NoWindow,
+    /// It goes to the editor [`WireOpenAsk::editor`] names, which does not take files yet.
+    /// Nothing was opened: the asker waits for that editor, and asks again without it if it
+    /// never comes up.
+    EditorStarting {
+        /// The rule that sent it to the editor.
+        rule: Option<String>,
+        focus: bool,
+    },
+}
+
 /// Single selectable option inside `WireUiPromptKind::Pick`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WirePickOption {
@@ -2186,6 +2315,11 @@ pub enum ClientMsg {
         pane: PaneId,
         lines: isize,
     },
+    /// A window's answer to `ServerMsg::OpenAsk` (ADR-0039). No reply.
+    AnswerOpenAsk {
+        id: OpenAskId,
+        answer: WireOpenAnswer,
+    },
 }
 
 /// What `iskra connect-host` / `disconnect-host` ask a window to do with a host.
@@ -2434,7 +2568,24 @@ pub enum WireRequest {
     /// Delete every run of exactly this command. Answered with [`WireReply::HistoryDeleted`] or
     /// `Error`.
     DeleteFromHistory { text: String },
+    /// Have the window that shows the session of [`WireOpenAsk::pane`] route a target by its own
+    /// `[open]` rules (ADR-0039): the one used last of those that show it. The daemon only
+    /// passes it on, as `ServerMsg::OpenAsk`. Answered with [`WireReply::Opened`], which is
+    /// [`WireOpenAnswer::NoWindow`] at once when no window shows that session, and when the
+    /// window asked does not take the ask ([`WireRequest::TakeOpenAsk`]) within
+    /// [`OPEN_ASK_TAKEN_WITHIN_MS`], or `Error`.
+    OpenInWindow(WireOpenAsk),
+    /// A window takes the `ServerMsg::OpenAsk` it was sent, before it does anything about it.
+    /// Answered with [`WireReply::Overview`] while the asker still waits: the window routes the
+    /// target then, and the asker waits for its answer however long it takes. Answered with
+    /// `Error` once the asker is gone or was told there is no window: the window does nothing.
+    TakeOpenAsk { id: OpenAskId },
 }
+
+/// How long a window has to take a `ServerMsg::OpenAsk` ([`WireRequest::TakeOpenAsk`]) before
+/// its asker is told that no window is there: a window that is attached but does not read, as
+/// one on a suspended machine, would keep `iskra open` waiting until its connection breaks.
+pub const OPEN_ASK_TAKEN_WITHIN_MS: u64 = 2000;
 
 /// Which commands of the history to look at.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -2666,6 +2817,8 @@ pub enum WireReply {
         /// False while another daemon keeps the deleted text on the disk. It is tried again.
         erased: bool,
     },
+    /// Answer to [`WireRequest::OpenInWindow`].
+    Opened(WireOpenAnswer),
 }
 
 impl WireReply {
@@ -2696,7 +2849,8 @@ impl WireReply {
             | Self::AgentSession(_)
             | Self::History { .. }
             | Self::HistoryImported(_)
-            | Self::HistoryDeleted { .. } => ServerMsg::Error {
+            | Self::HistoryDeleted { .. }
+            | Self::Opened(_) => ServerMsg::Error {
                 message: "this answer is only sent in a reply".to_string(),
             },
         }
@@ -2928,6 +3082,12 @@ pub enum ServerMsg {
     /// raises them until it is told otherwise.
     AgentNotices {
         here: bool,
+    },
+    /// A `WireRequest::OpenInWindow` for this window to route by its `[open]` rules and answer
+    /// with `ClientMsg::AnswerOpenAsk` (ADR-0039).
+    OpenAsk {
+        id: OpenAskId,
+        ask: WireOpenAsk,
     },
 }
 

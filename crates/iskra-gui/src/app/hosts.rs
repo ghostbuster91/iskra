@@ -52,6 +52,8 @@ pub fn delivery(msg: &ServerMsg) -> Delivery {
         | ServerMsg::CommandFinished { .. }
         | ServerMsg::HostRequest { .. }
         | ServerMsg::AgentNotices { .. }
+        // Answered whichever server asks: the asker waits for it.
+        | ServerMsg::OpenAsk { .. }
         | ServerMsg::Attached { .. } => Any,
         ServerMsg::LayoutUpdate(_)
         | ServerMsg::FrameUpdate(_)
