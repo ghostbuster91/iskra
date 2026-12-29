@@ -1,0 +1,43 @@
+#!/bin/sh
+# Stands in for `agy` in iskra's end-to-end scenarios: runs the hooks of `contrib/agy` as agy 1.5
+# does, with a transcript in $FAKE_AGY_DIR. Each line it reads is a prompt, which it answers.
+#   fail     the run ends with no reply
+#   /quit    ends it
+plugin=$(cd "$(dirname "$0")/.." && pwd)
+id=conv-1
+[ "$1" = --conversation ] && id=$2
+transcript=$FAKE_AGY_DIR/$id.jsonl
+
+# hook EVENT PROMPT [INVOCATION] [CONVERSATION]
+hook() {
+  command=$(jq -r --arg event "$1" '.iskra[$event][0].command' "$plugin/hooks.json")
+  answer=$(jq -nc --arg event "$1" --arg prompt "$2" --argjson n "${3:-0}" --arg id "${4:-$id}" \
+    --arg transcript "$transcript" --arg cwd "$PWD" '{conversationId: $id, cwd: $cwd,
+      hookEventName: $event, invocationNum: $n, lastUserInput: $prompt,
+      transcriptPath: $transcript}' | (cd "$plugin" && sh -c "$command"))
+  [ "$answer" = '{}' ] || echo "bad answer of the $1 hook: $answer"
+}
+
+step() {
+  jq -nc --arg type "$1" --arg content "$2" '{type: $type, content: $content}' >> "$transcript"
+}
+
+echo "agy $id in ${PWD##*/}"
+while read -r prompt; do
+  [ "$prompt" = /quit ] && break
+  step USER_INPUT "<USER_REQUEST>$prompt</USER_REQUEST>"
+  hook PreInvocation "$prompt"
+  # A subagent works meanwhile, for a conversation of its own.
+  hook PreInvocation "" 0 subagent
+  hook Stop "" 0 subagent
+  if [ "$prompt" != fail ]; then
+    step PLANNER_RESPONSE "Let me look."
+    step GENERIC "output of a tool"
+    hook PreInvocation "$prompt" 1
+    step PLANNER_RESPONSE "## Reply
+
+- to **$prompt**"
+  fi
+  hook Stop "$prompt"
+  echo "answered $prompt"
+done

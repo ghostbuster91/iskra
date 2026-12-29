@@ -1,0 +1,9 @@
+{
+  "name": "iskra",
+  "description": "iskra terminal integration: tells iskra which conversation runs in a pane, and its prompts and replies, for handoff, resume and clean copies",
+  "version": "0.3.0",
+  "author": {
+    "name": "iskra"
+  },
+  "license": "Apache-2.0"
+}

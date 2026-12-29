@@ -1107,6 +1107,12 @@ the same `.envrc` at its root and you have allowed it there. If the two differ, 
 original, direnv asks as usual. This covers everything that makes a worktree: `wt add`, `fork --wt`,
 `handoff --wt`.
 
+Antigravity CLI (`agy`) trusts a directory by its exact path, so it would ask "Do you trust the contents of
+this project?" in every new worktree. When you have trusted the checkout a worktree is made from, iskra adds
+the worktree to `trustedWorkspaces` in `~/.gemini/antigravity-cli/settings.json`. As in that checkout, the
+trust holds for whatever branch is there, so think twice before `wt add` of a branch from somebody else: agy
+runs the hooks of a project it trusts.
+
 Then manage isolated git worktrees paired with `iskra` tabs:
 
 ```bash
@@ -1406,6 +1412,42 @@ need Node.js 24: `pi --skill /path/to/iskra/contrib/tui/skills/tui`, or
 After a change, run its tests with `node --test contrib/pi/test/extension.test.ts`. They send it Pi's
 events, with a stand-in for `iskra`. The GUI scenarios with `pi` in their name run it against the real
 server and CLI, with a stand-in for Pi (`contrib/pi/test/pi`).
+
+### 4.9. Antigravity CLI plugin
+
+[`contrib/agy/`](../contrib/agy/hooks/report.sh) is a plugin for Antigravity CLI (`agy`), written against
+1.5.16. Its hook tells iskra, through the same CLI as the other integrations:
+
+- **Conversation** (§4.5): which one the pane runs, from the first prompt on. agy says nothing when you open an
+  old conversation, so that one is known from the next prompt. A few seconds after agy exits it ends.
+- **Turns** (§3.8): your prompt and the model's last message, as Markdown. agy says nothing about a run that you
+  cancel, which leaves no reply. While a subagent works agy may reply more than once to one prompt; each is a turn.
+
+What subagents do is left out, and so is an `agy -p` that another agent runs. The status is not the plugin's
+work: agy reports it itself (§1). The hook needs `jq`; outside iskra, or without `jq` or the `iskra` CLI, it does
+nothing.
+
+Install it in one of these ways:
+
+- **Home Manager / Nix:** agy loads no plugin through a link, but it does load a `hooks.json`, and the one in the
+  package names its script by its full path and brings `jq`:
+  `home.file.".gemini/config/hooks.json".source = "${inputs.iskra.packages.<system>.agy-plugin}/hooks.json";`
+- **Without Nix:** `agy plugin install /path/to/iskra/contrib/agy`, which copies it. Run it again after an update.
+
+`agy` is not a built-in agent (§4.5), so tell iskra how to start it:
+
+```toml
+[agents.adapters.antigravity]
+bin = "agy"
+prompt = ["agy", "-i", "{prompt}"]
+review = ["agy", "--mode", "plan", "-i", "{prompt}"]
+resume = ["agy", "--conversation", "{id}"]
+```
+
+There is no `fork`: agy only forks from inside, with `/fork`.
+
+The GUI scenario `agy_reports_its_conversation_and_turns` runs the hook against the real server and CLI, with a
+stand-in for agy (`contrib/agy/test/agy`).
 
 ---
 

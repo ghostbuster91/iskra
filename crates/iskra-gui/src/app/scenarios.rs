@@ -13299,3 +13299,81 @@ fn pi_is_back_in_its_conversation_after_a_restart() {
         (saved.contains("work") && !saved.contains(&id)).then_some(())
     });
 }
+
+/// The hooks of `contrib/agy`, run by a stand-in for `agy` as the real one runs them. They need
+/// `jq`, which the dev shell and the Nix build have.
+#[test]
+fn agy_reports_its_conversation_and_turns() {
+    let mut h = Harness::start("agy_reports_its_conversation_and_turns");
+    let server = Rc::clone(h.home_server());
+    let pane = h.core().focused_pane.expect("attached");
+    let target = pane.0.to_string();
+    let dir = server.dir().canonicalize().expect("a real path");
+    let stand_in = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../contrib/agy/test")
+        .canonicalize()
+        .expect("contrib/agy/test");
+    std::fs::create_dir(dir.join("work")).expect("create work");
+    h.run_line(&format!(
+        "export PATH='{}':\"$PATH\" ISKRA_BIN='{}' FAKE_AGY_DIR='{}'; cd '{}'; clear",
+        stand_in.display(),
+        workspace_cli().display(),
+        dir.display(),
+        dir.join("work").display()
+    ));
+    let last_turn = || run_cli(&server, None, &["capture", &target, "--last-turn"]).1;
+
+    // The reply is the last text of the model, as it wrote it. What a subagent does is not the
+    // pane's, neither its conversation nor its turns.
+    h.type_text("agy\n");
+    h.wait_line("agy conv-1 in work");
+    h.type_in_program("first\n");
+    h.wait_line("answered first");
+    assert_eq!(last_turn().trim_end(), "## Reply\n\n- to **first**");
+    let reported = conversation(&server, pane).expect("a conversation");
+    assert_eq!((&*reported.app, &*reported.id), ("antigravity", "conv-1"));
+
+    // A run without a reply leaves none, and not the one before it either.
+    h.type_in_program("fail\n");
+    h.wait_line("answered fail");
+    let (code, turns) = run_cli(&server, None, &["turns", &target]);
+    assert_eq!(code, Some(0), "{turns}");
+    assert_eq!(turns.lines().count(), 1, "{turns}");
+
+    // An agy that another agent runs has no terminal, and is not what the pane runs.
+    h.type_in_program("/quit\n");
+    iskra_server::testing::wait_until("the conversation to end", || {
+        conversation(&server, pane).is_none().then_some(())
+    });
+    h.run_line("echo nested | setsid -w agy --conversation conv-2 2>&1 | cat; echo over");
+    h.wait_line("over");
+    assert_eq!(conversation(&server, pane), None);
+    assert_eq!(last_turn().trim_end(), "## Reply\n\n- to **first**");
+
+    // Opened again, it is reported with the next prompt.
+    h.type_text("clear; agy --conversation conv-1\n");
+    h.wait_line("agy conv-1 in work");
+    h.type_in_program("second\n");
+    h.wait_line("answered second");
+    assert_eq!(
+        conversation(&server, pane).map(|s| s.id).as_deref(),
+        Some("conv-1")
+    );
+    assert_eq!(last_turn().trim_end(), "## Reply\n\n- to **second**");
+
+    // A handoff has the turns, not the screen.
+    let env = vec![("XDG_RUNTIME_DIR", dir.display().to_string())];
+    std::fs::write(
+        server.config_path(),
+        "[agents.adapters.antigravity]\nbin = \"true\"\nprompt = [\"true\", \"{prompt}\"]\n",
+    )
+    .expect("write config");
+    let handoff = ["handoff", &target, "--to-agent", "antigravity", "--json"];
+    let (code, out) = run_cli_in(&server, &dir, &env, &handoff);
+    assert_eq!(code, Some(0), "{out}");
+    let made: serde_json::Value = serde_json::from_str(&out).expect("JSON");
+    let brief =
+        std::fs::read_to_string(made["brief"].as_str().expect("brief path")).expect("read brief");
+    assert!(brief.contains("- to **second**"), "{brief}");
+    assert!(!brief.contains("Last screen"), "{brief}");
+}

@@ -106,8 +106,10 @@
             # direnv permissions between them. A GUI scenario runs `contrib/nvim` scripts in Neovim.
             # The shell integration is tested in a real zsh. The status hook looks for its terminal
             # with `ps`, and its test takes that away with `setsid`. The Pi scenarios run the
-            # extension in Node.js, which only the tests see: nothing installed refers to it.
+            # extension in Node.js, which only the tests see: nothing installed refers to it. The
+            # hook of `contrib/agy` reads JSON with `jq`.
             nativeCheckInputs = [
+              pkgs.jq
               pkgs.nodejs-slim_24
               pkgs.procps
               pkgs.util-linux
@@ -166,6 +168,15 @@
               cp -rL contrib/pi/{package.json,index.ts,iskra.ts,pane.ts,skills} "$pi/"
               substituteInPlace "$pi/iskra.ts" \
                 --replace-fail 'process.env.ISKRA_BIN || "iskra"' "process.env.ISKRA_BIN || \"$out/bin/iskra\""
+
+              # Antigravity CLI plugin. The hook is named by its full path: agy loads no plugin through
+              # a link, only a `hooks.json`, and then runs it from where the link is.
+              agy="$out/share/iskra/agy-plugin"
+              mkdir -p "$agy"
+              cp -r contrib/agy/{plugin.json,hooks.json,hooks} "$agy/"
+              substituteInPlace "$agy/hooks/report.sh" \
+                --replace-fail 'ISKRA_BIN="''${ISKRA_BIN:-iskra}"' "ISKRA_BIN=\"\''${ISKRA_BIN:-$out/bin/iskra}\""
+              substituteInPlace "$agy/hooks.json" --replace-fail './hooks/' "$agy/hooks/"
             '';
 
             # iskra itself never depends on Node.js; an agent that needs it brings its own.
@@ -201,6 +212,17 @@
           # `inputs.iskra.packages.<system>.pi-extension`.
           pi-extension = pkgs.runCommand "iskra-pi-extension" { } ''
             cp -r ${self.packages.${pkgs.stdenv.hostPlatform.system}.iskra}/share/iskra/pi-extension $out
+          '';
+
+          # The Antigravity CLI plugin on its own, with the `jq` its hook needs. Link its `hooks.json`
+          # to `~/.gemini/config/hooks.json`: `inputs.iskra.packages.<system>.agy-plugin`.
+          agy-plugin = pkgs.runCommand "iskra-agy-plugin" { } ''
+            from=${self.packages.${pkgs.stdenv.hostPlatform.system}.iskra}/share/iskra/agy-plugin
+            cp -r $from $out
+            chmod -R u+w $out
+            substituteInPlace $out/hooks/report.sh \
+              --replace-fail 'JQ_BIN="''${JQ_BIN:-jq}"' 'JQ_BIN="''${JQ_BIN:-${pkgs.lib.getExe pkgs.jq}}"'
+            substituteInPlace $out/hooks.json --replace-fail "$from/" "$out/"
           '';
 
           # Agent-made TUIs (`contrib/tui`): `iskra-tui` and its Claude Code plugin at
@@ -521,6 +543,37 @@
                 touch $out
               '';
 
+          # The installed hook of the Antigravity CLI plugin, run by the path its `hooks.json` names,
+          # brings its `jq` and reads the reply; `iskra` is pinned, and a stand-in here.
+          agy-plugin =
+            pkgs.runCommand "iskra-agy-plugin-check"
+              {
+                nativeBuildInputs = [ pkgs.jq ];
+                plugin = self.packages.${pkgs.stdenv.hostPlatform.system}.agy-plugin;
+              }
+              ''
+                set -eu
+                hook=$(jq -r '.iskra.Stop[0].command' "$plugin/hooks.json")
+                test "$hook" = "$plugin/hooks/report.sh"
+                test ! -e "$plugin/test"
+                grep -qF 'ISKRA_BIN="''${ISKRA_BIN:-${pkg}/bin/iskra}"' "$hook"
+
+                cat > iskra <<'EOF'
+                #!${pkgs.runtimeShell}
+                echo "$@" >> calls
+                case "$*" in *--stdin) cat >> calls ;; esac
+                EOF
+                chmod +x iskra
+                echo '{"type":"USER_INPUT","content":"q"}
+                {"type":"PLANNER_RESPONSE","content":"the reply"}' > transcript
+                jq -nc '{hookEventName: "Stop", conversationId: "c", lastUserInput: "q", cwd: "/w",
+                  transcriptPath: "transcript"}' > input
+                test "$(PATH=${pkgs.coreutils}/bin ISKRA_PANE=1 ISKRA_BIN=$PWD/iskra "$hook" < input)" = '{}'
+                grep -qE '^set-agent-session --app antigravity --id c .* --owner [0-9]+$' calls
+                grep -qx 'the reply' calls
+                touch $out
+              '';
+
           # The packaged helper checks and draws a spec off-screen, and the prompt it gives agents
           # asks for real data, not json-render's made-up samples. `show`, which `open` runs in the
           # pane, starts with no terminal and no iskra: it takes a patch from the feed, and Enter
@@ -760,6 +813,8 @@
               pkgs.notcurses
               # `contrib/tui`: Node.js to work on it, and `iskra-tui` for an agent in this shell.
               pkgs.nodejs_24
+              # `contrib/agy`: its hook reads JSON.
+              pkgs.jq
               (pkgs.callPackage ./nix/tui.nix { })
             ]
             ++ libs.buildInputs;

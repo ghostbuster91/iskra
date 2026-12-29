@@ -2,6 +2,7 @@
 //! agent statuses, declarative layouts, and git worktrees (`iskra wt`).
 
 mod agent;
+mod agy;
 mod args;
 mod daemons;
 mod direnv;

@@ -14,7 +14,7 @@ nix run github:ghostbuster91/iskra
 
 > **Status:** a young project, used daily by its author. Linux + Wayland only, installed through Nix. The wire protocol still changes between versions; the client and daemon check it, so a new client never talks to an old daemon.
 >
-> **Agents:** built for and tested with [Claude Code](#agents), with a full plugin (status, turns, fork / review / handoff). [Pi](docs/workflows.md#48-pi-extension) has an extension that does the same; it is new, and has been tried but not used daily. Any other agent can report its status through `OSC 7501` or `iskra set-status`, and Codex, opencode, kilo and qwen-code have built-in defaults, but none of them has been tested. Reports and fixes are welcome.
+> **Agents:** built for and tested with [Claude Code](#agents), with a full plugin (status, turns, fork / review / handoff). [Pi](docs/workflows.md#48-pi-extension) has an extension that does the same; it is new, and has been tried but not used daily. [Antigravity CLI](docs/workflows.md#49-antigravity-cli-plugin) has a smaller plugin (conversation and turns). Any other agent can report its status through `OSC 7501` or `iskra set-status`, and Codex, opencode, kilo and qwen-code have built-in defaults, but none of them has been tested. Reports and fixes are welcome.
 
 ## Why
 
