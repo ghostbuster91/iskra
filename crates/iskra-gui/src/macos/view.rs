@@ -17,8 +17,8 @@ use objc2::runtime::{AnyObject, Sel};
 use objc2::{AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send};
 use objc2_app_kit::{
     NSApplication, NSApplicationDelegate, NSApplicationTerminateReply, NSCursor, NSEvent,
-    NSEventType, NSTextInputClient, NSTrackingArea, NSTrackingAreaOptions, NSView, NSWindow,
-    NSWindowDelegate,
+    NSEventPhase, NSEventType, NSTextInputClient, NSTrackingArea, NSTrackingAreaOptions, NSView,
+    NSWindow, NSWindowDelegate,
 };
 use objc2_foundation::{
     NSArray, NSAttributedString, NSAttributedStringKey, NSNotFound, NSNotification, NSObject,
@@ -219,7 +219,13 @@ define_class!(
             let precise = event.hasPreciseScrollingDeltas();
             // AppKit's deltas say which way the content moves; ours say which way the view
             // does, as a Wayland axis event has it.
-            let axis = |delta: f64| scroll_axis(-delta, precise);
+            // The fingers left the trackpad and nothing glides on, or the glide is over.
+            let over = |phase: NSEventPhase| {
+                phase.contains(NSEventPhase::Ended) || phase.contains(NSEventPhase::Cancelled)
+            };
+            let stop = over(event.momentumPhase())
+                || (over(event.phase()) && event.momentumPhase().is_empty());
+            let axis = |delta: f64| scroll_axis(-delta, precise, stop);
             let kind = PointerKind::Axis {
                 horizontal: axis(event.scrollingDeltaX()),
                 vertical: axis(event.scrollingDeltaY()),
@@ -393,17 +399,19 @@ fn other_button(event: &NSEvent) -> PointerButton {
 }
 
 /// A trackpad scrolls smoothly, in logical pixels; a wheel in clicks.
-fn scroll_axis(delta: f64, precise: bool) -> AxisInput {
+fn scroll_axis(delta: f64, precise: bool, stop: bool) -> AxisInput {
     if precise || delta == 0.0 {
         return AxisInput {
             absolute: delta,
-            discrete: 0,
+            stop,
+            ..AxisInput::default()
         };
     }
     let clicks = delta.abs().round().max(1.0).copysign(delta);
     AxisInput {
         absolute: clicks * WHEEL_CLICK_PX,
         discrete: clicks as i32,
+        ..AxisInput::default()
     }
 }
 
