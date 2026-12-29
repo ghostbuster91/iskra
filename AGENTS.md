@@ -24,7 +24,7 @@ cargo run -p iskra-cli -- <verb>             # `iskra` CLI binary
 
 Tests are inline `#[cfg(test)]` modules inside source files; there are no separate `tests/` dirs.
 
-CI (`.github/workflows/ci.yml`) runs `nix flake check` on x86_64- and aarch64-linux, and pushes what `main` and `v*` tags build to the `iskra` Cachix cache. It does not run `e2e-wayland` or the bench gate.
+CI (`.github/workflows/ci.yml`) runs `nix flake check` on x86_64- and aarch64-linux, and pushes what `main` and `v*` tags build to the `iskra` Cachix cache. It does not run `e2e-wayland`, `e2e-mutter` or the bench gate.
 
 ## Testing
 
@@ -35,6 +35,7 @@ CI (`.github/workflows/ci.yml`) runs `nix flake check` on x86_64- and aarch64-li
 - A scenario that runs the `iskra` CLI (`workspace_cli()`, e.g. a `contrib/nvim` script in Neovim) uses the one in `target/<profile>/`: run `cargo build -p iskra-cli -p iskra-server` first. It refuses a CLI older than its sources.
 - Finish a feature by running its scenario (`cargo test -p iskra-gui scenarios::<name>`) and pointing at the artifact, `target/e2e/<scenario>/transcript.txt`.
 - Changes to the Wayland shell (`src/wayland/`: keyboard, clipboard, pointer, window, config watcher) or to `src/shell.rs`, which it is started from, get `nix run .#e2e-wayland`: the real `iskra-gui` under headless sway, driven by `iskra-wlinput`, with screenshots and logs in `target/e2e-wayland/`. Don't drive iskra with `wtype`/`wlrctl`; their synthetic keymaps break shortcuts.
+- Changes to the keyboard there (`src/wayland/keys.rs`, `repeat.rs`, the `KeyboardHandler` in `app.rs`) also get `nix run .#e2e-mutter`: GNOME's compositor repeats held keys itself, which sway does not. Logs in `target/e2e-mutter/`.
 
 Benchmarks / perf regression gate (headless, no GPU):
 

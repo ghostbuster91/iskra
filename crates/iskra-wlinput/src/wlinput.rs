@@ -6,10 +6,10 @@
 //! client sees what a physical keyboard would send.
 //!
 //! ```text
-//! iskra-wlinput [--extent WxH] [--layout us:intl] <step>...
+//! iskra-wlinput [--extent WxH] [--layout us:intl] [--mutter] <step>...
 //!   type:<text>          type text ("\n" is Enter)
 //!   key:<chord>          ctrl+shift+h, enter, tab, escape, ctrl+b, ...
-//!   press:<key>          hold a key down (a repeat is the client's), shift included
+//!   press:<key>          hold a key down, shift included; the client repeats it, or mutter does
 //!   release:<key>
 //!   mods:<mods>|none     hold modifiers for the pointer steps that follow
 //!   ptr:move:<x>,<y>     absolute position in output pixels (see --extent)
@@ -17,6 +17,9 @@
 //!   ptr:scroll:<steps>   wheel; negative scrolls up
 //!   sleep:<ms>
 //! ```
+//!
+//! `--mutter` is for GNOME's compositor (see `mutter`). It takes keys and sleeps only, and the
+//! layout is the compositor's.
 //!
 //! Run one process per step sequence: a seat switches to a new keyboard on its first key and may
 //! drop it, and a client needs time to bind a pointer that just appeared. The tool pays both costs
@@ -41,21 +44,21 @@ use wayland_protocols_wlr::virtual_pointer::v1::client::{
 use xkbcommon::xkb;
 
 // Modifier masks of the US keymap's real modifiers (Shift, Control, Mod1, Mod4).
-const SHIFT: u32 = 1 << 0;
-const CTRL: u32 = 1 << 2;
-const ALT: u32 = 1 << 3;
-const LOGO: u32 = 1 << 6;
+pub const SHIFT: u32 = 1 << 0;
+pub const CTRL: u32 = 1 << 2;
+pub const ALT: u32 = 1 << 3;
+pub const LOGO: u32 = 1 << 6;
 
-const KEY_LEFTSHIFT: u32 = 42;
+pub const KEY_LEFTSHIFT: u32 = 42;
 const BTN_LEFT: u32 = 0x110;
 /// Pause after each key or pointer event so the client sees them as separate input.
-const KEY_GAP: Duration = Duration::from_millis(12);
+pub const KEY_GAP: Duration = Duration::from_millis(12);
 const POINTER_GAP: Duration = Duration::from_millis(40);
 /// Time for clients to bind the virtual pointer before its first event.
 const POINTER_WARMUP: Duration = Duration::from_millis(250);
 
 #[derive(Debug)]
-enum Step {
+pub enum Step {
     Tap { code: u32, mods: u32 },
     Key { code: u32, down: bool },
     Mods(u32),
@@ -70,12 +73,14 @@ struct Args {
     extent: (u32, u32),
     /// XKB layout and variant. Key names stay those of a US keyboard.
     layout: (String, String),
+    mutter: bool,
     steps: Vec<Step>,
 }
 
 fn parse_args(args: impl Iterator<Item = String>) -> Result<Args, String> {
     let mut extent = (1200, 800);
     let mut layout = ("us".to_string(), String::new());
+    let mut mutter = false;
     let mut steps = Vec::new();
     let mut args = args;
     while let Some(arg) = args.next() {
@@ -86,6 +91,8 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Args, String> {
             let value = args.next().ok_or("--layout needs LAYOUT[:VARIANT]")?;
             let (name, variant) = value.split_once(':').unwrap_or((&value, ""));
             layout = (name.to_string(), variant.to_string());
+        } else if arg == "--mutter" {
+            mutter = true;
         } else {
             parse_step(&arg, &mut steps)?;
         }
@@ -96,6 +103,7 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Args, String> {
     Ok(Args {
         extent,
         layout,
+        mutter,
         steps,
     })
 }
@@ -464,7 +472,13 @@ fn run(args: &Args) -> Result<(), String> {
 }
 
 pub fn main() -> ExitCode {
-    let result = parse_args(std::env::args().skip(1)).and_then(|args| run(&args));
+    let result = parse_args(std::env::args().skip(1)).and_then(|args| {
+        if args.mutter {
+            super::mutter::run(&args.steps)
+        } else {
+            run(&args)
+        }
+    });
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {

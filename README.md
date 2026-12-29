@@ -203,6 +203,7 @@ cargo test --workspace
 cargo clippy --workspace --all-targets -- -D warnings
 nix flake check                           # build, tests, fmt, clippy
 nix run .#e2e-wayland                     # Wayland smoke test under headless sway
+nix run .#e2e-mutter                      # keyboard smoke test under GNOME's compositor
 nix run .#bench -- --check baseline.json  # perf regression gate
 ```
 

@@ -73,7 +73,7 @@ One window can talk to several servers: its own, and the daemons of other hosts 
 | **`iskra-version`** | The `--version` line of `iskra`, `iskra-gui` and `iskra-server`: the workspace version and the commit, which its build script takes from `ISKRA_COMMIT` (set by the flake) or from git. No dependencies. |
 | **`iskra-cli`** | The `iskra` binary: multiplexer verbs, `status` / `wait` / `send` / `capture`, `events --json`, `input` / `pick`, `set-status`, `open`, `upload` / `download`, config and theme management, agent `fork` / `review` / `handoff`, and `iskra wt` worktree automation. Git logic lives only here, never in the daemon. |
 | **`iskra-bench`** | Headless benchmarks over the real server, VT, IPC and shaping code, with a JSON regression gate (`nix run .#bench -- --check BASELINE`). |
-| **`iskra-wlinput`** | Test tool: a virtual keyboard (real US keymap, real evdev codes) and pointer for the Wayland smoke, `nix run .#e2e-wayland`. Installed to `libexec/iskra`, not `bin`. |
+| **`iskra-wlinput`** | Test tool: a virtual keyboard (real US keymap, real evdev codes) and pointer for the Wayland smoke, `nix run .#e2e-wayland`, and keys for the one under GNOME's compositor, `nix run .#e2e-mutter`. Installed to `libexec/iskra`, not `bin`. |
 
 ## Layout model
 

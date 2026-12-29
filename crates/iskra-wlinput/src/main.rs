@@ -1,6 +1,8 @@
-//! Virtual keyboard and pointer for the Wayland smoke (Slice 9G). See `wlinput` for what it
+//! Virtual keyboard and pointer for the Wayland smokes (Slice 9G). See `wlinput` for what it
 //! does; it drives a Wayland compositor, so it does something on Linux only.
 
+#[cfg(target_os = "linux")]
+mod mutter;
 #[cfg(target_os = "linux")]
 mod wlinput;
 

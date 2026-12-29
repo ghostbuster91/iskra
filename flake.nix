@@ -183,7 +183,7 @@
             disallowedRequisites = [ pkgs.nodejs-slim_24 ];
 
             postFixup = ''
-              # Test tool for the Wayland smoke (`nix run .#e2e-wayland`), not for users' PATH.
+              # Test tool for the Wayland smokes (`nix run .#e2e-wayland`, `.#e2e-mutter`), not for users' PATH.
               if [ -x "$out/bin/iskra-wlinput" ]; then
                 mkdir -p "$out/libexec/iskra"
                 mv "$out/bin/iskra-wlinput" "$out/libexec/iskra/"
@@ -328,36 +328,51 @@
             ' "$dat"
           '';
 
-          # Headless sway, lavapipe and a pinned font, so it runs the same with or without a GPU
-          # or a desktop session. Artifacts go to $ISKRA_E2E_OUT/e2e-wayland (default target/e2e-wayland).
-          e2eWaylandRunner = pkgs.writeShellScript "iskra-e2e-wayland" ''
-            export PATH=${
-              pkgs.lib.makeBinPath [
-                pkgs.bash
-                pkgs.sway
-                pkgs.grim
-                pkgs.wl-clipboard
-                pkgs.coreutils
-                pkgs.diffutils
-                pkgs.gnugrep
-                pkgs.gnused
-                pkgs.openssh
-                pkgs.zsh
-              ]
-            }:$PATH
-            export ISKRA_BIN_DIR=${pkg}/bin
-            export ISKRA_WLINPUT=${pkg}/libexec/iskra/iskra-wlinput
-            export FONTCONFIG_FILE=${pkgs.makeFontsConf { fontDirectories = [ pkgs.dejavu_fonts ]; }}
-            if [ -z "''${VK_ICD_FILENAMES:-}" ]; then
-              for icd in ${pkgs.mesa}/share/vulkan/icd.d/lvp_icd.*.json; do
-                if [ -f "$icd" ]; then
-                  export VK_ICD_FILENAMES="$icd"
-                  break
-                fi
-              done
-            fi
-            exec ${pkgs.bash}/bin/bash ${./crates/iskra-wlinput/e2e-wayland.sh} "$@"
-          '';
+          # A headless compositor, lavapipe and a pinned font, so it runs the same with or without a
+          # GPU or a desktop session. Artifacts go to $ISKRA_E2E_OUT/<name> (default target/<name>).
+          e2eRunner =
+            name: script: tools:
+            pkgs.writeShellScript "iskra-${name}" ''
+              export PATH=${
+                pkgs.lib.makeBinPath (
+                  [
+                    pkgs.bash
+                    pkgs.coreutils
+                    pkgs.diffutils
+                    pkgs.gnugrep
+                    pkgs.gnused
+                  ]
+                  ++ tools
+                )
+              }:$PATH
+              export ISKRA_BIN_DIR=${pkg}/bin
+              export ISKRA_WLINPUT=${pkg}/libexec/iskra/iskra-wlinput
+              export FONTCONFIG_FILE=${pkgs.makeFontsConf { fontDirectories = [ pkgs.dejavu_fonts ]; }}
+              if [ -z "''${VK_ICD_FILENAMES:-}" ]; then
+                for icd in ${pkgs.mesa}/share/vulkan/icd.d/lvp_icd.*.json; do
+                  if [ -f "$icd" ]; then
+                    export VK_ICD_FILENAMES="$icd"
+                    break
+                  fi
+                done
+              fi
+              # mutter draws with GL. The host's driver, built against other libraries, can crash it.
+              export LIBGL_ALWAYS_SOFTWARE=1
+              export __EGL_VENDOR_LIBRARY_FILENAMES=${pkgs.mesa}/share/glvnd/egl_vendor.d/50_mesa.json
+              export GBM_BACKENDS_PATH=${pkgs.mesa}/lib/gbm LIBGL_DRIVERS_PATH=${pkgs.mesa}/lib/dri
+              exec ${pkgs.bash}/bin/bash ${script} "$@"
+            '';
+          e2eWaylandRunner = e2eRunner "e2e-wayland" ./crates/iskra-wlinput/e2e-wayland.sh [
+            pkgs.sway
+            pkgs.grim
+            pkgs.wl-clipboard
+            pkgs.openssh
+            pkgs.zsh
+          ];
+          e2eMutterRunner = e2eRunner "e2e-mutter" ./crates/iskra-wlinput/e2e-mutter.sh [
+            pkgs.mutter
+            pkgs.dbus
+          ];
 
           notcursesRunner = pkgs.writeShellScript "iskra-notcurses-bench" ''
             set -euo pipefail
@@ -393,6 +408,11 @@
             type = "app";
             program = "${e2eWaylandRunner}";
             meta.description = "Smoke of iskra-gui under headless sway with lavapipe (Slice 9G)";
+          };
+          e2e-mutter = {
+            type = "app";
+            program = "${e2eMutterRunner}";
+            meta.description = "Keyboard smoke of iskra-gui under headless mutter, GNOME's compositor";
           };
           bench = {
             type = "app";

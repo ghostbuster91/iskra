@@ -102,7 +102,13 @@ iskra-cli = [
     "serde_json",
 ]
 iskra-bench = ["cosmic-text", "iskra-gui", "iskra-proto", "iskra-server", "iskra-vt", "serde_json"]
-iskra-wlinput = ["wayland-client", "wayland-protocols-misc", "wayland-protocols-wlr", "xkbcommon"]
+iskra-wlinput = [
+    "wayland-client",
+    "wayland-protocols-misc",
+    "wayland-protocols-wlr",
+    "xkbcommon",
+    "zbus",
+]
 
 # Test-only dependencies beyond the ones above.
 [workspace.metadata.architecture.allowed-dev-dependencies]

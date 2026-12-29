@@ -5,12 +5,14 @@ edition.workspace = true
 publish.workspace = true
 license.workspace = true
 
-# Virtual keyboard and pointer for the Wayland smoke (`nix run .#e2e-wayland`, Slice 9G).
+# Virtual keyboard and pointer for the Wayland smokes (`nix run .#e2e-wayland`, `.#e2e-mutter`).
 [dependencies]
 wayland-client = "0.31"
 wayland-protocols-misc = { version = "0.3", features = ["client"] }
 wayland-protocols-wlr = { version = "0.3", features = ["client"] }
 xkbcommon = { version = "0.8", default-features = false }
+# mutter takes keys over D-Bus only.
+zbus = "5.19"
 
 [lints]
 workspace = true
