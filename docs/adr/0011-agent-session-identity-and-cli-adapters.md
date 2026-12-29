@@ -34,7 +34,7 @@ id and the right argv.
    the session from screen contents.
 3. **All agent-specific behavior lives in CLI adapters** (`iskra-config/src/agent_adapters.rs`):
    per-app `fork` / `prompt` / `review` argv templates with `{id}`, `{prompt}` and `{prompt?}`
-   substituted per element, never through a shell. Built-ins cover Claude Code and Codex;
+   substituted per element, never through a shell. Built-ins cover Claude Code, Codex and Pi;
    `[agents.adapters.<app>]` overrides a field or adds an agent. Unknown agents need config, not code.
 4. **Git, worktrees, transcripts and briefs are handled in `iskra-cli`** (`fork`, `review`, `handoff`),
    reusing the `iskra wt` worktree code. The GUI only runs the CLI and shows its outcome.
@@ -53,3 +53,28 @@ id and the right argv.
   agent's files can be added in the CLI later without touching the server.
 - The record is not persisted across server restarts (added in [ADR-0037](0037-conversations-resumed-after-a-restore.md)).
 - `PROTOCOL_VERSION` 21.
+
+## Pi (added 2026-12-29)
+
+Pi has no hooks to run a command; it loads TypeScript extensions. `contrib/pi` is one, and calls the same
+CLI verbs as the Claude Code hooks. Nothing in the server or the protocol knows about Pi. Facts read
+from the source and the docs of Pi 1.12.0. Fork, review, handoff, `wt finish`, turns, stopping a run and
+resuming after a restart of the daemon were then tried in Pi 1.6.0, with a scripted model:
+
+- `pi --session <id>` and `--fork <id>` take a bare id, a UUID unless the user chose one from
+  `[A-Za-z0-9._-]`, which fits decision 1. `--fork` looks in every project and writes the copy into the
+  current one, so a fork into a worktree works. `--session` asks before it takes a session of another
+  project, so it has to be started in the session's directory, as `iskra resume` does.
+- Pi has neither a sandbox nor a plan mode. A review runs with `--tools read,bash,grep,find,ls`: without
+  `bash` the reviewer could not read the diff, and with it "read-only" is an instruction, not a guarantee.
+- A session file is a tree of entries with `id` and `parentId`. The last entry in the file is the active
+  one, and the way from it to the root is the conversation.
+- Since 0.65 there are no events for a switch: Pi loads its extensions again and sends `session_start`
+  with a `reason`. `session_shutdown` says `quit` for a signal and a lost terminal too, so the extension
+  watches for those itself ([ADR-0037](0037-conversations-resumed-after-a-restore.md), decision 6).
+- Pi reports `OSC 7501` itself since 1.1, once the terminal answers the probe, so the extension reports no
+  status: two reporters would overwrite each other. Pi sends `working` once for a whole run. The extension
+  therefore clears a record that does not exist now and then, a report that changes nothing but the time
+  of the last one, or a long run would count as stalled.
+- Pi asks for no permission of its own, and the dialogs of its extensions have no common key, so it has no
+  built-in approval keys.

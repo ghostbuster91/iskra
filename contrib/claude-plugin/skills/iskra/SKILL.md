@@ -15,9 +15,10 @@ You are if `$ISKRA_PANE` is set. iskra also sets `$ISKRA_SESSION`, `$ISKRA_TAB` 
 and the CLI uses them as defaults, so most verbs act on your own session without extra flags. If
 `$ISKRA_PANE` is not set, none of this applies.
 
-If an `iskra` call fails with a socket or permission error, Claude Code's Bash sandbox is probably
-blocking Unix sockets. Ask the user to add `"iskra"` to `sandbox.excludedCommands` in their
-settings (or to allow Unix sockets), or to run the command themselves.
+If an `iskra` call fails with a socket or permission error, a sandbox around your shell is probably
+blocking Unix sockets. Ask the user to allow it (in Claude Code: add `"iskra"` to
+`sandbox.excludedCommands` in their settings, or allow Unix sockets), or to run the command
+themselves.
 
 ## Targets
 
@@ -206,9 +207,9 @@ user asks.
 
 ## Report status
 
-The iskra Claude Code plugin already reports your `working` / `waiting` / `done` state. To show
-progress on a long task in the sidebar, report a sub-record under your pane instead of
-overwriting that state, and clear it when you finish:
+Your `working` / `waiting` / `done` state is already reported: by iskra's plugin in Claude Code, and
+by Pi itself. To show progress on a long task in the sidebar, report a sub-record under your pane
+instead of overwriting that state, and clear it when you finish:
 
 ```bash
 iskra set-status working --id migrate --progress 40 --message "migrating 4/10 crates"

@@ -177,7 +177,7 @@ fn claude_hook_action(input: &str, app: &str) -> Result<HookAction, String> {
 }
 
 pub fn set_agent_session_usage() -> &'static str {
-    "usage: iskra set-agent-session [--pane ID] (--app A --id ID [--transcript PATH] [--cwd DIR] | --from-claude-hook [--app A] | --clear) [--owner PID]"
+    "usage: iskra set-agent-session [--pane ID] (--app A --id ID [--transcript PATH] [--cwd DIR] | --from-claude-hook [--app A] | --clear [--id ID]) [--owner PID]"
 }
 
 /// The agent that started this process as a hook. Agents give a hook a session of its own, so it
@@ -262,7 +262,8 @@ pub fn run_set_agent_session(socket: &Path, args: &[String]) -> Result<(), CliEr
             .to_string()
     })?;
     let report = if clear {
-        WireAgentReport::Ended { id: None }
+        // With an id, a conversation that has started in the meantime stays (ADR-0037).
+        WireAgentReport::Ended { id }
     } else {
         let (Some(app), Some(id)) = (app, id) else {
             return Err(set_agent_session_usage().to_string().into());
@@ -446,8 +447,8 @@ impl SourcePane {
     fn into_agent(self) -> Result<SourceAgent, CliError> {
         let Some(session) = self.session else {
             return Err(no_session(format!(
-                "pane %{} has no agent session; install the `iskra set-agent-session \
-                 --from-claude-hook` SessionStart/SessionEnd hook (docs/workflows.md)",
+                "pane %{} has no agent session; install iskra's plugin for Claude Code or its \
+                 extension for Pi, or report it with `iskra set-agent-session` (docs/workflows.md)",
                 self.pane.0
             )));
         };

@@ -33,13 +33,13 @@ pub fn turns_usage() -> &'static str {
 }
 
 /// One kept agent reply, as `iskra turns` lists it.
-struct KeptTurn {
-    app: Option<String>,
-    prompt: Option<String>,
+pub(crate) struct KeptTurn {
+    pub(crate) app: Option<String>,
+    pub(crate) prompt: Option<String>,
     first_line: String,
     lines: u32,
-    /// The whole reply, read only for `--json`.
-    text: Option<String>,
+    /// The whole reply, when it was asked for.
+    pub(crate) text: Option<String>,
 }
 
 /// `iskra turns <target> [--json]`: the agent replies the pane still keeps, newest first and
@@ -93,7 +93,11 @@ fn turns_output(socket: &Path, target: &str, as_json: bool) -> Result<String, Cl
 
 /// The pane's kept replies, newest first, each with its whole text when `with_text`. One
 /// connection lists them and reads each, so the listing they come from stays the same.
-fn kept_turns(socket: &Path, pane: PaneId, with_text: bool) -> Result<Vec<KeptTurn>, CliError> {
+pub(crate) fn kept_turns(
+    socket: &Path,
+    pane: PaneId,
+    with_text: bool,
+) -> Result<Vec<KeptTurn>, CliError> {
     let mut stream = connect_handshake(socket)?;
     let (list, outputs) = match request(&mut stream, 1, WireRequest::ListCommandOutputs { pane })? {
         WireReply::CommandOutputs { list, outputs, .. } => (list, outputs),

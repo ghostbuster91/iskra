@@ -14,7 +14,7 @@ nix run github:ghostbuster91/iskra
 
 > **Status:** a young project, used daily by its author. Linux + Wayland only, installed through Nix. The wire protocol still changes between versions; the client and daemon check it, so a new client never talks to an old daemon.
 >
-> **Agents:** built for and tested with [Claude Code](#agents), the only harness with a full plugin (status, turns, fork / review / handoff). Any other agent can report its status through `OSC 7501` or `iskra set-status`, and Codex, opencode, kilo, qwen-code and pi have built-in defaults, but none of them has been tested. Reports and fixes are welcome.
+> **Agents:** built for and tested with [Claude Code](#agents), with a full plugin (status, turns, fork / review / handoff). [Pi](docs/workflows.md#48-pi-extension) has an extension that does the same; it is new, and has been tried but not used daily. Any other agent can report its status through `OSC 7501` or `iskra set-status`, and Codex, opencode, kilo and qwen-code have built-in defaults, but none of them has been tested. Reports and fixes are welcome.
 
 ## Why
 
@@ -99,7 +99,7 @@ programs.iskra = {
 };
 ```
 
-[docs/install.md](docs/install.md) covers the binary cache, the module's options, building from source, and the zsh, Claude Code, Neovim and shader integrations.
+[docs/install.md](docs/install.md) covers the binary cache, the module's options, building from source, and the zsh, Claude Code, Pi, Neovim and shader integrations.
 
 ## First steps
 
@@ -143,7 +143,7 @@ With Claude Code, install the plugin and status, turns and session IDs are repor
 claude plugin marketplace add /path/to/iskra && claude plugin install iskra@iskra
 ```
 
-(On NixOS, `programs.iskra.claudeCode.enable = true` does the same from the store.) Any other program can report itself with the [`OSC 7501` Program Status Protocol](https://www.superlogical.com/rex/docs/build/program-status) or `iskra set-status`.
+(On NixOS, `programs.iskra.claudeCode.enable = true` does the same from the store.) Pi reports its status itself, and `pi install /path/to/iskra/contrib/pi` adds the rest. Any other program can report itself with the [`OSC 7501` Program Status Protocol](https://www.superlogical.com/rex/docs/build/program-status) or `iskra set-status`.
 
 Agents, and you, can drive everything from the shell:
 

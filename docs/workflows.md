@@ -67,12 +67,18 @@ session hook from §4.5 and the `/iskra:merge` skill. Without the plugin, the wr
 - `AGENT_APP` sets `app=`, which picks the **Approve** key (`[notifications.approve_keys]`). The
   `permission` kind is what shows the **Approve** button.
 
+**Pi** (1.1 or later) reports its status by itself, to any terminal that answers the capability probe
+above. `PI_PROGRAM_STATUS=0` turns that off. Pi asks for no permission of its own; the dialogs come from
+its extensions and have no common key, so there is no built-in **Approve** key for it. If yours always
+takes the same one, set `[agents.approvals] pi`. For the rest, see [the Pi extension](#48-pi-extension).
+
 ### 1.1. Stalled agents
 
 A `working` agent that sends no status report for `[agents] stall_after` (default `10m`) is marked
 **stalled**. The signal is time since the last report, not output silence: Claude Code redraws its
 spinner all the time, but its hooks re-report `working` on every tool call, so no tool call for ten
-minutes is the real stall.
+minutes is the real stall. Pi reports `working` once for a whole run, so its
+[extension](#48-pi-extension) says on tool calls that the run is still going.
 
 ```toml
 [agents]
@@ -458,6 +464,11 @@ the old one left once that one has ended.
   something before zsh was ready.
 - It is tried once. A conversation you had ended, or that had no message yet, does not come back.
 
+**So does Pi**, with its [extension](#48-pi-extension): `pi --session <id>`. The same notes apply. If you
+keep Pi's sessions in another directory with `--session-dir` or `--agent-dir`, set the matching
+environment variable instead (`PI_CODING_AGENT_SESSION_DIR`, `PI_CODING_AGENT_DIR`), or add the flag to
+`[agents.adapters.pi] resume` and `fork`: an id alone is looked up in the usual place.
+
 Other programs are not started again.
 
 `[terminal] restore_sessions = false` turns it off and forgets what was saved. The files are in
@@ -637,8 +648,8 @@ iskra events --json --filter agent.turn_finished   # an orchestrator's trigger: 
 
 **Where turns come from.** The Claude Code plugin (§4.6) reports them from its hooks:
 `UserPromptSubmit` marks the turn start and `Stop` sends the reply (`last_assistant_message`, or the
-transcript's last turn), both through `iskra set-turn --from-claude-hook`. Any other agent or script
-can do the same:
+transcript's last turn), both through `iskra set-turn --from-claude-hook`. The Pi extension (§4.8) does
+it from Pi's events. Any other agent or script can do the same:
 
 ```bash
 iskra set-turn --begin --app my-agent --prompt "fix the test"   # marks the pane's cursor row
@@ -1139,8 +1150,9 @@ on both events.
 
 The hook reads Claude Code's hook JSON from stdin, prints nothing and always exits 0, also outside
 iskra. `iskra status --json` then shows `agent_session: {app, id, transcript, cwd}` on that pane; `/clear`
-replaces it and quitting clears it. Other agents can report themselves with
-`iskra set-agent-session --app A --id ID [--transcript P] [--cwd D] [--owner PID]`. With the pid of the
+replaces it and quitting clears it. The [Pi extension](#48-pi-extension) reports Pi's. Other agents can
+report themselves with `iskra set-agent-session --app A --id ID [--transcript P] [--cwd D] [--owner PID]`,
+and end the conversation with `--clear --id ID`, which leaves a newer one alone. With the pid of the
 agent the conversation also comes back [after a reboot](#after-a-reboot), and only that agent can
 change the record while it runs. It has to run in the pane's terminal, so an agent started by another
 agent doesn't count.
@@ -1158,7 +1170,8 @@ iskra fork --wt --or-new         # on a pane with no agent: a fresh worktree on 
 iskra fork --wt --new            # the same fresh worktree from any pane, even one with an agent
 iskra wt list                    # forks show ⑂ <branch>@<sha>
 
-# A different installed agent reviews the changes, read-only (Claude plan mode / Codex read-only)
+# A different installed agent reviews the changes, read-only (Claude plan mode / Codex read-only /
+# Pi without its tools that write files; it still has bash, and Pi has no sandbox)
 iskra review                     # --agent codex, --scope worktree|staged|branch
 
 # Merge a fork back (see "Merging a fork" below)
@@ -1192,7 +1205,7 @@ branch is recorded like a fork's, so `Ctrl+b M` / `iskra wt merge` merge it back
 ### Merging a fork
 
 As in workmux, the agent does the part that needs judgement and the CLI does the mechanics.
-`iskra wt finish` (or `Ctrl+b M`) types `/iskra:merge` into the worktree's Claude Code pane. The skill
+`iskra wt finish` (or `Ctrl+b M`) types `/iskra:merge` into the worktree's Claude Code or Pi pane. The skill
 commits everything with a real message and asks `iskra wt merge --dry-run` how the branch is merged:
 by `[worktree] merge_strategy` (`rebase`, `squash` or `merge`), as when you run `iskra wt merge`
 without a flag. With `rebase` it rebases onto the base branch. With `squash` or `merge` it leaves the
@@ -1225,10 +1238,14 @@ handoff_max_bytes = 8192
 [agents.adapters.claude-code]
 review = ["claude", "--permission-mode", "plan", "--model", "opus", "{prompt}"]
 
-[agents.adapters.pi]
-fork = ["pi", "--fork", "{id}", "{prompt?}"]
-prompt = ["pi", "{prompt}"]
+[agents.adapters.my-agent]
+fork = ["my-agent", "--fork", "{id}", "{prompt?}"]
+prompt = ["my-agent", "{prompt}"]
 ```
+
+Claude Code, Codex and Pi are built in. A brief takes its turns from the transcript of Claude Code or Pi
+(of Pi's session tree, the branch you are on), else from the turns the agent reported (§3.8), else it
+has the last screen.
 
 `{id}` is the session id and `{prompt}` the first prompt. An element that is exactly `{prompt?}` is
 dropped when there is no prompt. Placeholders are substituted per argument, never through a shell.
@@ -1351,6 +1368,44 @@ How it runs ([skill](../contrib/claude-plugin/skills/supervise/SKILL.md)):
 
 The supervisor can run anywhere the CLI reaches the worker's server: in a split next to it, or on
 your laptop through `iskra remote <host> --detach` (§6).
+
+### 4.8. Pi extension
+
+[`contrib/pi/`](../contrib/pi/index.ts) is an extension for [Pi](https://pi.dev) 1.1 or later. Written
+against Pi 1.12 and tried in 1.6. In an iskra pane it does what the Claude Code plugin does there, through the same CLI:
+
+- **Conversation** (§4.5): which session the pane runs, also after `/new`, `/resume` and `/fork`. When you
+  quit Pi it ends; when Pi is killed, or the machine goes down, it is there to
+  [come back to](#after-a-reboot). A run with `--no-session` has none.
+- **Turns** (§3.8): your prompt and Pi's last message, as Markdown. A message you send while Pi works
+  belongs to the same turn. A run that you stop, or that fails, leaves no reply.
+- **Neovim follow mode** (§5): `iskra editor reveal` for each file Pi edits or writes.
+- **Skills:** the `iskra` skill, `supervise` (§4.7, as `/skill:supervise`), and the command
+  `/iskra:merge`, which `iskra wt finish` types.
+- **The pane's state and methods:** `iskra pane state <pane>` shows `model`, `thinking`, `busy` and
+  `session_id`. `iskra pane call <pane> prompt '{"text":"run the tests"}'` sends a prompt, which waits for
+  the current run to end, and `iskra pane call <pane> abort` stops the run.
+
+Pi's status is not the extension's work: Pi reports it itself (§1). Outside iskra, or without the `iskra`
+CLI, the extension registers nothing, and in `pi -p`, JSON and RPC runs it reports nothing. Set `ISKRA_BIN`
+to use another `iskra` than the one on `PATH`.
+
+Install it in one of these ways, and only one, or each turn is reported twice:
+
+- **NixOS:** `programs.iskra.pi.enable = true` ([docs/install.md](install.md#pi-extension)).
+- **Nix:** the directory `inputs.iskra.packages.<system>.pi-extension` (also at
+  `$out/share/iskra/pi-extension` in the `iskra` package) calls the `iskra` of its own build. List it in
+  Pi's `~/.pi/agent/settings.json`: `{ "extensions": ["<the directory>"] }`.
+- **Without Nix:** `pi install /path/to/iskra/contrib/pi`.
+- **For one run:** `pi --extension /path/to/iskra/contrib/pi`.
+
+[Agent-made TUIs](#3d-agent-made-tuis-and-live-dashboards-iskra-tui) are a skill of their own, because they
+need Node.js 24: `pi --skill /path/to/iskra/contrib/tui/skills/tui`, or
+`programs.iskra.pi.tui.enable = true`.
+
+After a change, run its tests with `node --test contrib/pi/test/extension.test.ts`. They send it Pi's
+events, with a stand-in for `iskra`. The GUI scenarios with `pi` in their name run it against the real
+server and CLI, with a stand-in for Pi (`contrib/pi/test/pi`).
 
 ---
 

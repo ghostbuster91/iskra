@@ -6,8 +6,9 @@ description: Open a terminal UI in an iskra pane beside yours — a live progres
 # iskra TUIs
 
 `T="${CLAUDE_SKILL_DIR}/../../bin/iskra-tui"` is the helper and `E="${CLAUDE_SKILL_DIR}/../../examples"`
-holds its examples. A shell variable does not last from one Bash call to the next, so write the
-two paths out in each command. It needs Node.js 24 or later.
+holds its examples (`${CLAUDE_SKILL_DIR}` is the directory of this file). A shell variable does not
+last from one Bash call to the next, so write the two paths out in each command. It needs Node.js 24
+or later.
 
 ## Open first, fill afterwards
 

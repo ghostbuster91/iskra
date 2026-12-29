@@ -636,7 +636,7 @@ pub(crate) const USAGE: &str = "Usage:\n  \
            iskra layout [session] [--json]          Show tabs and pane rects for a session\n  \
            iskra status [target...] [--json]        Show cross-session tabs, panes, and agent statuses\n  \
            iskra set-status <state> [--pane ID] [--id PATH] [--kind K] [--progress 0..100] [--app A] [--title T] [--message M]  Report or clear OSC 7501 status (working|blocked|waiting|done|error|idle|clear)\n  \
-           iskra set-agent-session [--pane ID] (--app A --id ID [--transcript P] [--cwd D] | --from-claude-hook | --clear) [--owner PID]  Report the agent conversation a pane runs; PID is the agent, which makes it come back after a reboot\n  \
+           iskra set-agent-session [--pane ID] (--app A --id ID [--transcript P] [--cwd D] | --from-claude-hook | --clear [--id ID]) [--owner PID]  Report the agent conversation a pane runs; PID is the agent, which makes it come back after a reboot\n  \
            iskra resume                            Go on with the agent conversation this pane had before a reboot (zsh runs it by itself)\n  \
            iskra set-turn [--pane ID] (--begin [--app A] [--prompt T] | --end [--app A] (--text T | --stdin) | --abort | --from-claude-hook)  Report an agent turn (OSC 7502 side channel)\n  \
            iskra open <target>... [--pane ID] [--cwd D] [--line N] [--col N] [--right|--down|--tab|--popup] [--ratio R] [--width W] [--height H] [-b] [--rule NAME] [--dry-run] [--json]  Open a file, directory or address as [open] rules say

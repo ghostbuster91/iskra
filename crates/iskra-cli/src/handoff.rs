@@ -1,10 +1,12 @@
 //! Handoff briefs (Slice 8E): a compact markdown summary of where an agent's task stands, built
-//! from its transcript (Claude Code JSONL), git state and, as a fallback, its screen.
+//! from its transcript (Claude Code or Pi JSONL), or else the turns the server kept, git state and,
+//! as a last resort, its screen.
 //!
 //! The brief builder below the `iskra handoff` command is pure (transcript → turns → markdown);
 //! the command itself does the IO: reading the transcript, running git, capturing the pane and
 //! delivering the brief.
 
+use std::collections::HashMap;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
@@ -39,7 +41,9 @@ pub(crate) fn read_regular_file_capped(path: &Path, max_bytes: u64) -> Option<St
 use iskra_config::Config;
 use iskra_config::agent_adapters::{canonical_app, expand_argv, known_apps, resolve_adapter};
 use iskra_config::agents::write_context_file_for;
-use iskra_proto::{ClientMsg, PaneId, ServerMsg, WirePickOption, WireUiPromptKind};
+use iskra_proto::{
+    ClientMsg, PaneId, ServerMsg, WireAgentSession, WirePickOption, WireUiPromptKind,
+};
 
 use crate::agent::{
     CliError, Placement, SourcePane, ask_text, ask_ui, branch_worktree, find_pane, get_overview,
@@ -47,6 +51,7 @@ use crate::agent::{
     resolve_source_pane, source_root, take_value,
 };
 use crate::git::{current_branch, git_output, toplevel};
+use crate::turn::kept_turns;
 use crate::{AgentLaunch, resolve_single_pane, rpc, wt};
 use serde_json::{Value, json};
 
@@ -166,6 +171,134 @@ pub fn claude_turns(jsonl: &str) -> Vec<Turn> {
     turns
 }
 
+/// Parse a Pi session file into the turns of its active branch (checked against Pi 1.12).
+///
+/// After a `session` header, each line is an entry with an `id` and the `parentId` it goes on from.
+/// `/tree` goes back and starts another branch in the same file, so the file is a tree. Pi takes
+/// the last entry for the active one when it opens the file, and so does this: the branch is that
+/// entry and its parents. Files of the first version have no ids and one branch. A half-written
+/// last line is skipped, and a parent that is missing (only the end of a big file is read) ends the
+/// walk.
+pub fn pi_turns(jsonl: &str) -> Vec<Turn> {
+    let entries: Vec<Value> = jsonl
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .filter(|e| {
+            e.get("type")
+                .and_then(Value::as_str)
+                .is_some_and(|t| t != "session")
+        })
+        .collect();
+    let id = |e: &Value| e.get("id").and_then(Value::as_str).map(str::to_string);
+    let branch: Vec<&Value> = if entries.last().is_some_and(|e| id(e).is_some()) {
+        let mut by_id: HashMap<String, &Value> =
+            entries.iter().filter_map(|e| Some((id(e)?, e))).collect();
+        // Taken out as it is walked, so a file with a loop ends too.
+        let mut branch: Vec<&Value> = std::iter::successors(entries.last(), |e| {
+            by_id.remove(e.get("parentId")?.as_str()?)
+        })
+        .collect();
+        branch.reverse();
+        branch
+    } else {
+        entries.iter().collect()
+    };
+
+    let mut turns: Vec<Turn> = Vec::new();
+    for message in branch
+        .into_iter()
+        .filter(|e| e.get("type").and_then(Value::as_str) == Some("message"))
+        .filter_map(|e| e.get("message"))
+    {
+        let content = message.get("content");
+        let blocks = content
+            .and_then(Value::as_array)
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        let text_of = |b: &Value| {
+            let is_text = b.get("type").and_then(Value::as_str) == Some("text");
+            let text = b.get("text").and_then(Value::as_str)?.trim();
+            (is_text && !text.is_empty()).then(|| text.to_string())
+        };
+        match message.get("role").and_then(Value::as_str) {
+            Some("user") => {
+                let prompt = match content.and_then(Value::as_str) {
+                    Some(text) => text.to_string(),
+                    None => blocks
+                        .iter()
+                        .filter_map(text_of)
+                        .collect::<Vec<_>>()
+                        .join("\n"),
+                };
+                if !prompt.trim().is_empty() {
+                    turns.push(Turn {
+                        prompt: pi_prompt(&prompt),
+                        ..Turn::default()
+                    });
+                }
+            }
+            Some("assistant") => {
+                let Some(turn) = turns.last_mut() else {
+                    continue;
+                };
+                for block in blocks {
+                    if let Some(text) = text_of(block) {
+                        turn.texts.push(text);
+                    } else if block.get("type").and_then(Value::as_str) == Some("toolCall")
+                        && let Some(name) = block.get("name").and_then(Value::as_str)
+                        && turn.tools.last().map(String::as_str) != Some(name)
+                    {
+                        turn.tools.push(name.to_string());
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    turns
+}
+
+/// A prompt as the user typed it: Pi keeps `/skill:name args` with the whole skill in its place.
+fn pi_prompt(text: &str) -> String {
+    let typed = || {
+        let (name, rest) = text.strip_prefix("<skill name=\"")?.split_once('"')?;
+        let (_, args) = rest.rsplit_once("\n</skill>")?;
+        Some(format!("/skill:{name} {}", args.trim()).trim().to_string())
+    };
+    typed().unwrap_or_else(|| text.to_string())
+}
+
+/// The turns in the transcript of `session`, for the agents whose format is known.
+fn transcript_turns(session: &WireAgentSession) -> Vec<Turn> {
+    let parse: fn(&str) -> Vec<Turn> = match canonical_app(&session.app) {
+        "claude-code" => claude_turns,
+        "pi" => pi_turns,
+        _ => return Vec::new(),
+    };
+    session
+        .transcript
+        .as_deref()
+        .and_then(|p| read_regular_file_capped(Path::new(p), MAX_TRANSCRIPT_BYTES))
+        .map(|text| parse(&text))
+        .unwrap_or_default()
+}
+
+/// The turns `app` reported in `pane` (`OSC 7502`, `iskra set-turn`) that the server still keeps,
+/// oldest first. They have no tools, but any agent can report them.
+fn reported_turns(socket: &Path, pane: PaneId, app: Option<&str>) -> Vec<Turn> {
+    let app = app.map(canonical_app);
+    let kept = kept_turns(socket, pane, true).unwrap_or_default();
+    kept.into_iter()
+        .rev()
+        .filter(|t| t.app.is_none() || t.app.as_deref().map(canonical_app) == app)
+        .map(|t| Turn {
+            prompt: t.prompt.unwrap_or_default(),
+            tools: Vec::new(),
+            texts: t.text.into_iter().collect(),
+        })
+        .collect()
+}
+
 fn clip(s: &str, max_chars: usize) -> String {
     let s = s.trim();
     match s.char_indices().nth(max_chars) {
@@ -257,10 +390,13 @@ fn recent_turns(turns: &[Turn], max_turns: usize, room: usize) -> String {
 }
 
 fn turn_text(number: usize, t: &Turn) -> String {
-    let mut b = format!(
-        "\n### Turn {number}\n\n**Prompt**: {}\n",
-        clip(&t.prompt, MAX_PROMPT_CHARS)
-    );
+    let mut b = format!("\n### Turn {number}\n");
+    if !t.prompt.is_empty() {
+        b.push_str(&format!(
+            "\n**Prompt**: {}\n",
+            clip(&t.prompt, MAX_PROMPT_CHARS)
+        ));
+    }
     if !t.tools.is_empty() {
         let mut tools: Vec<&str> = t
             .tools
@@ -593,15 +729,15 @@ pub fn run_handoff(socket: &Path, args: &[String]) -> Result<(), CliError> {
     let src_cwd = src.cwd().map(str::to_string);
 
     // Brief inputs (all reads; nothing is created yet).
-    let transcript_turns = src
+    let mut known_turns = src
         .session
         .as_ref()
-        .filter(|s| canonical_app(&s.app) == "claude-code")
-        .and_then(|s| s.transcript.as_deref())
-        .and_then(|p| read_regular_file_capped(Path::new(p), MAX_TRANSCRIPT_BYTES))
-        .map(|t| claude_turns(&t))
+        .map(transcript_turns)
         .unwrap_or_default();
-    let screen_tail = if transcript_turns.is_empty() {
+    if known_turns.is_empty() {
+        known_turns = reported_turns(socket, src.pane, src.app.as_deref());
+    }
+    let screen_tail = if known_turns.is_empty() {
         capture_tail(socket, src.pane, 60)
     } else {
         None
@@ -617,7 +753,7 @@ pub fn run_handoff(socket: &Path, args: &[String]) -> Result<(), CliError> {
         cwd: src_cwd.as_deref(),
         task: task.as_deref(),
         git: git.as_deref(),
-        turns: &transcript_turns,
+        turns: &known_turns,
         max_turns: turns.unwrap_or(cfg.agents.handoff_turns),
         screen_tail: screen_tail.as_deref(),
         max_bytes: cfg.agents.handoff_max_bytes,
@@ -867,6 +1003,128 @@ mod tests {
                 },
             ]
         );
+    }
+
+    /// A Pi session: a first prompt, a branch the user left, and the one they went on with.
+    const PI_FIXTURE: &str = concat!(
+        r#"{"type":"session","version":3,"id":"0199","timestamp":"t","cwd":"/w"}"#,
+        "\n",
+        r#"{"type":"model_change","id":"m1","parentId":null,"provider":"p","modelId":"x"}"#,
+        "\n",
+        r#"{"type":"message","id":"u1","parentId":"m1","message":{"role":"user","content":"fix the test"}}"#,
+        "\n",
+        r#"{"type":"message","id":"a1","parentId":"u1","message":{"role":"assistant","content":[{"type":"thinking","thinking":"hm"},{"type":"text","text":"Looking."},{"type":"toolCall","id":"c1","name":"bash","arguments":{}},{"type":"toolCall","id":"c2","name":"bash","arguments":{}}],"stopReason":"toolUse"}}"#,
+        "\n",
+        r#"{"type":"message","id":"r1","parentId":"a1","message":{"role":"toolResult","toolCallId":"c1","toolName":"bash","content":[{"type":"text","text":"output"}],"isError":false}}"#,
+        "\n",
+        r#"{"type":"message","id":"a2","parentId":"r1","message":{"role":"assistant","content":[{"type":"toolCall","id":"c3","name":"edit","arguments":{}},{"type":"text","text":"Fixed."}],"stopReason":"stop"}}"#,
+        "\n",
+        r#"{"type":"message","id":"u2","parentId":"a2","message":{"role":"user","content":"rewrite it all"}}"#,
+        "\n",
+        r#"{"type":"message","id":"a3","parentId":"u2","message":{"role":"assistant","content":[{"type":"text","text":"Rewritten."}],"stopReason":"stop"}}"#,
+        "\n",
+        r#"{"type":"compaction","id":"k1","parentId":"a2","summary":"so far","firstKeptEntryId":"u1","tokensBefore":9}"#,
+        "\n",
+        r#"{"type":"custom_message","id":"x1","parentId":"k1","customType":"note","content":"from an extension","display":true}"#,
+        "\n",
+        r#"{"type":"message","id":"u3","parentId":"x1","message":{"role":"user","content":[{"type":"text","text":"now add a test"},{"type":"image","data":"","mimeType":"image/png"}]}}"#,
+        "\n",
+        r#"{"type":"message","id":"a4","parentId":"u3","message":{"role":"assistant","content":[{"type":"toolCall","id":"c4","name":"write","arguments":{}},{"type":"text","text":"Added."}],"stopReason":"stop"}}"#,
+        "\n",
+    );
+
+    fn turn(prompt: &str, tools: &[&str], texts: &[&str]) -> Turn {
+        let strings = |v: &[&str]| v.iter().map(|s| s.to_string()).collect();
+        Turn {
+            prompt: prompt.to_string(),
+            tools: strings(tools),
+            texts: strings(texts),
+        }
+    }
+
+    #[test]
+    fn pi_turns_are_those_of_the_active_branch() {
+        let first = turn("fix the test", &["bash", "edit"], &["Looking.", "Fixed."]);
+        let active = vec![
+            first.clone(),
+            turn("now add a test", &["write"], &["Added."]),
+        ];
+        assert_eq!(pi_turns(PI_FIXTURE), active);
+
+        // Back on the branch that was left: the last entry says so, whatever it is.
+        let label = r#"{"type":"label","id":"l1","parentId":"a3","targetId":"a3","label":"x"}"#;
+        let left = vec![first, turn("rewrite it all", &[], &["Rewritten."])];
+        assert_eq!(pi_turns(&format!("{PI_FIXTURE}{label}\n")), left);
+    }
+
+    #[test]
+    fn pi_turns_come_from_damaged_and_old_files_too() {
+        // A half-written last line, and one that is no entry in the middle.
+        let half = r#"{"type":"message","id":"u4","parentId":"a4","mess"#;
+        let damaged = PI_FIXTURE.replacen('\n', "\nnot json\n[1]\n", 1) + half;
+        assert_eq!(pi_turns(&damaged), pi_turns(PI_FIXTURE));
+
+        // Only the end of a big file: the branch goes back as far as there are parents.
+        let (_, end) = PI_FIXTURE.split_once(r#"{"type":"compaction""#).unwrap();
+        let (_, end) = end.split_once('\n').unwrap();
+        let last = vec![turn("now add a test", &["write"], &["Added."])];
+        assert_eq!(pi_turns(end), last);
+
+        // A loop, which Pi never writes, ends.
+        let looped = PI_FIXTURE.replacen(r#""parentId":null"#, r#""parentId":"a4""#, 1);
+        assert_eq!(pi_turns(&looped), pi_turns(PI_FIXTURE));
+
+        // The first version: no ids, one branch.
+        let old = concat!(
+            r#"{"type":"session","id":"0199","cwd":"/w"}"#,
+            "\n",
+            r#"{"type":"message","message":{"role":"user","content":"hi"}}"#,
+            "\n",
+            r#"{"type":"message","message":{"role":"assistant","content":[{"type":"text","text":"Hello."}]}}"#,
+        );
+        assert_eq!(pi_turns(old), vec![turn("hi", &[], &["Hello."])]);
+        assert_eq!(pi_turns(""), vec![]);
+    }
+
+    #[test]
+    fn a_pi_skill_prompt_reads_as_it_was_typed() {
+        let entry = |text: &str| {
+            json!({"type": "message", "id": "u", "parentId": null,
+                   "message": {"role": "user", "content": text}})
+            .to_string()
+        };
+        let skill = "<skill name=\"review\" location=\"/s/SKILL.md\">\nReferences are relative to \
+                     /s.\n\nLong text\n</skill>";
+        let prompt = |text: &str| pi_turns(&entry(text)).remove(0).prompt;
+        assert_eq!(prompt(skill), "/skill:review");
+        assert_eq!(
+            prompt(&format!("{skill}\n\nthe parser")),
+            "/skill:review the parser"
+        );
+        assert_eq!(prompt("<skill name=\"cut"), "<skill name=\"cut");
+    }
+
+    #[test]
+    fn a_brief_of_a_pi_session_has_its_active_branch() {
+        let turns = pi_turns(PI_FIXTURE);
+        let b = build_brief(&BriefInput {
+            source_pane: 3,
+            source_app: "pi",
+            cwd: Some("/w"),
+            task: None,
+            git: None,
+            turns: &turns,
+            max_turns: 5,
+            screen_tail: None,
+            max_bytes: 8192,
+        });
+        assert!(b.contains("`pi` in pane %3"), "{b}");
+        assert!(
+            b.contains("**Prompt**: fix the test\n\n**Actions**: bash → edit"),
+            "{b}"
+        );
+        assert!(b.contains("Added."), "{b}");
+        assert!(!b.contains("rewrite it all"), "{b}");
     }
 
     #[test]

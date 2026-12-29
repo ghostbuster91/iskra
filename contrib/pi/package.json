@@ -1,0 +1,18 @@
+{
+  "name": "iskra-pi",
+  "version": "0.3.0",
+  "private": true,
+  "type": "module",
+  "description": "iskra terminal integration for Pi: conversations you can fork, resume and hand off, clean agent replies, Neovim follow mode and the iskra skills",
+  "license": "Apache-2.0",
+  "keywords": ["pi-package"],
+  "pi": {
+    "extensions": ["./index.ts"]
+  },
+  "scripts": {
+    "test": "node --test test/extension.test.ts"
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-coding-agent": "*"
+  }
+}

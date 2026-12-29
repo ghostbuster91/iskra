@@ -2,7 +2,8 @@
 #
 # Installs iskra (GUI, server, CLI and the desktop entry), turns on the graphics stack wgpu needs,
 # and sources the zsh integration. With `claudeCode.enable` it also installs a `claude` wrapper
-# that loads the iskra plugin straight from the store. Nothing is written outside the store; the
+# that loads the iskra plugin straight from the store, and with `pi.enable` a `pi` wrapper that
+# loads the iskra extension. Nothing is written outside the store; the
 # Neovim shims are referenced from Nix as `${config.programs.iskra.package}/share/iskra/nvim`.
 # Per-user settings stay in ~/.config/iskra/config.toml.
 self:
@@ -31,6 +32,32 @@ let
     '';
     meta.mainProgram = "claude";
   };
+
+  # `pi --extension <store path>`, for the same reason. Pi knows a subcommand only as its first
+  # argument, so those run as they are: they load no extensions.
+  piWrapper = pkgs.symlinkJoin {
+    name = "pi-iskra";
+    paths = [ cfg.pi.package ];
+    postBuild = ''
+      rm "$out/bin/pi"
+      cat > "$out/bin/pi" <<'EOF'
+      #!${pkgs.runtimeShell}
+      case "''${1-}" in
+        install | remove | uninstall | update | list | config | mcp | auth)
+          exec ${cfg.pi.package}/bin/pi "$@" ;;
+      esac
+      exec ${cfg.pi.package}/bin/pi --extension ${share}/iskra/pi-extension ${lib.optionalString cfg.pi.tui.enable "--skill ${cfg.pi.tui.package}/share/iskra/tui-plugin/skills/tui "}"$@"
+      EOF
+      chmod +x "$out/bin/pi"
+    '';
+    meta.mainProgram = "pi";
+  };
+
+  tuiPackage =
+    if cfg.package == self.packages.${pkgs.stdenv.hostPlatform.system}.iskra then
+      self.packages.${pkgs.stdenv.hostPlatform.system}.tui
+    else
+      pkgs.callPackage ./tui.nix { iskra = cfg.package; };
 in
 {
   options.programs.iskra = {
@@ -85,13 +112,40 @@ in
 
         package = lib.mkOption {
           type = lib.types.package;
-          default =
-            if cfg.package == self.packages.${pkgs.stdenv.hostPlatform.system}.iskra then
-              self.packages.${pkgs.stdenv.hostPlatform.system}.tui
-            else
-              pkgs.callPackage ./tui.nix { iskra = cfg.package; };
+          default = tuiPackage;
           defaultText = lib.literalExpression "inputs.iskra.packages.\${pkgs.stdenv.hostPlatform.system}.tui";
           description = "The `iskra-tui` package whose plugin the `claude` wrapper loads.";
+        };
+      };
+    };
+
+    pi = {
+      enable = lib.mkEnableOption ''
+        a system-wide `pi` that loads the iskra extension (conversations to fork, resume and hand
+        off, clean replies, `/iskra:merge`) from the store via `--extension`. It takes precedence
+        over another `pi` in the system profile, but a `pi` in your user profile (e.g. Home
+        Manager) comes first on PATH and shadows it
+      '';
+
+      package = lib.mkOption {
+        type = lib.types.package;
+        default = pkgs.pi-coding-agent;
+        defaultText = lib.literalExpression "pkgs.pi-coding-agent";
+        description = "The Pi package to wrap; 1.1 or later, which reports its status itself.";
+      };
+
+      tui = {
+        enable = lib.mkEnableOption ''
+          the skill of `iskra-tui` as well: Pi opens TUIs and live dashboards it writes as
+          json-render specs in a pane beside its own. It brings Node.js 24 into the wrapper's
+          closure
+        '';
+
+        package = lib.mkOption {
+          type = lib.types.package;
+          default = tuiPackage;
+          defaultText = lib.literalExpression "inputs.iskra.packages.\${pkgs.stdenv.hostPlatform.system}.tui";
+          description = "The `iskra-tui` package whose skill the `pi` wrapper loads.";
         };
       };
     };
@@ -103,11 +157,16 @@ in
         assertion = !cfg.claudeCode.tui.enable || cfg.claudeCode.enable;
         message = "programs.iskra.claudeCode.tui.enable requires programs.iskra.claudeCode.enable = true";
       }
+      {
+        assertion = !cfg.pi.tui.enable || cfg.pi.enable;
+        message = "programs.iskra.pi.tui.enable requires programs.iskra.pi.enable = true";
+      }
     ];
     environment.systemPackages = [
       cfg.package
     ]
-    ++ lib.optional cfg.claudeCode.enable (lib.hiPrio claudeWrapper);
+    ++ lib.optional cfg.claudeCode.enable (lib.hiPrio claudeWrapper)
+    ++ lib.optional cfg.pi.enable (lib.hiPrio piWrapper);
 
     # wgpu renders through Vulkan or GL.
     hardware.graphics.enable = lib.mkDefault true;

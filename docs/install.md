@@ -52,6 +52,7 @@ programs.iskra = {
   # enableZshIntegration = true;  # default: programs.zsh.enable
   # defaultTerminal = true;       # sets $TERMINAL to iskra-gui
   # claudeCode.enable = true;     # `claude` loads the iskra plugin from the store
+  # pi.enable = true;             # `pi` loads the iskra extension from the store
 };
 ```
 
@@ -72,6 +73,8 @@ programs.neovim.extraLuaConfig = let nvim = "${osConfig.programs.iskra.package}/
 
 `claudeCode.enable` installs a `claude` that runs `claude --plugin-dir <store path> "$@"`, so the plugin always matches the installed iskra and nothing is registered in `~/.claude`. It wraps `claudeCode.package` (default `pkgs.claude-code`, which is unfree, so it needs `nixpkgs.config.allowUnfree`) and wins over another `claude` in `environment.systemPackages`. A `claude` in your user profile (Home Manager, `nix profile`, npm) comes earlier on `PATH`, so wrap that one instead, with `${osConfig.programs.iskra.package}/share/iskra/claude-plugin` (or `inputs.iskra.packages.<system>.claude-plugin` in standalone Home Manager).
 
+`pi.enable` does the same for [Pi](#pi-extension): a `pi` that runs `pi --extension <store path> "$@"`, around `pi.package` (default `pkgs.pi-coding-agent`). Pi's subcommands, such as `pi install`, run without the flag, because Pi knows them only as the first argument.
+
 Your settings stay in `~/.config/iskra/config.toml`. Fonts come from fontconfig, so add the font you set as `[font] family` to `fonts.packages`.
 
 ## Build from source
@@ -85,7 +88,7 @@ The binaries land in `target/release/`. Run them from the dev shell, which provi
 
 ## Integrations
 
-The integrations are shipped in `contrib/` and installed into the `iskra` Nix package (`$out/share/zsh/plugins/iskra/`, `$out/share/iskra/claude-plugin/`, `$out/share/iskra/nvim/`, `$out/share/iskra/shaders/`). Full details and manual hook configs live in [docs/workflows.md](workflows.md).
+The integrations are shipped in `contrib/` and installed into the `iskra` Nix package (`$out/share/zsh/plugins/iskra/`, `$out/share/iskra/claude-plugin/`, `$out/share/iskra/pi-extension/`, `$out/share/iskra/nvim/`, `$out/share/iskra/shaders/`). Full details and manual hook configs live in [docs/workflows.md](workflows.md).
 
 ### Shell integration (zsh)
 
@@ -112,6 +115,14 @@ Reports live agent status, turns (`OSC 7502`), session IDs (`fork` / `review` / 
 - **Non-Nix (plugin):** `claude plugin marketplace add /path/to/iskra && claude plugin install iskra@iskra` (or `claude --plugin-dir /path/to/iskra/contrib/claude-plugin`).
 - **Manual `~/.claude/settings.json`:** see [docs/workflows.md §4.6](workflows.md#46-claude-code-plugin--hooks).
 - **Agent-made TUIs (optional, needs Node.js 24):** the separate `iskra-tui` plugin lets Claude open TUIs and live dashboards beside its pane. Use `packages.<system>.tui` (`$out/share/iskra/tui-plugin`), `programs.iskra.claudeCode.tui.enable = true` in the NixOS module, or `claude plugin install iskra-tui@iskra`; see [docs/workflows.md §3d](workflows.md#3d-agent-made-tuis-and-live-dashboards-iskra-tui).
+
+### Pi extension
+
+For [Pi](https://pi.dev) 1.1 or later, which reports its status by itself: turns, session IDs (`fork` / `resume` / `handoff`), Neovim follow-mode edit events, `/iskra:merge`, the `iskra` and `supervise` skills, and Pi's model and prompts through `iskra pane`. Details are in [docs/workflows.md §4.8](workflows.md#48-pi-extension).
+
+- **NixOS:** `programs.iskra.pi.enable = true`; `programs.iskra.pi.tui.enable = true` adds the skill for agent-made TUIs, with Node.js 24.
+- **Home Manager / Nix:** list `inputs.iskra.packages.<system>.pi-extension` (or `${iskra}/share/iskra/pi-extension`) under `extensions` in `~/.pi/agent/settings.json`. It calls that build's `iskra`; `ISKRA_BIN` overrides it.
+- **Non-Nix:** `pi install /path/to/iskra/contrib/pi`.
 
 ### Neovim shims
 

@@ -78,6 +78,8 @@ pub fn builtin_approval_keys(app: &str) -> Option<ApprovalKeys> {
             approve: Some(ApprovalKey::Char('1')),
             deny: Some(ApprovalKey::Char('3')),
         }),
+        // Not `pi`: it asks for no permission of its own. The questions come from extensions, as
+        // lists where Enter takes whatever row is highlighted, and any row can be the first one.
         _ => None,
     }
 }

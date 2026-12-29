@@ -12929,3 +12929,330 @@ fn neovim_sends_a_selection_to_the_agent_that_runs_now() {
     });
     h.wait_pane(opened, "the selection", |screen| screen.contains("three"));
 }
+
+/// `contrib/pi`'s stand-in for the `pi` command: the real extension, run as Pi runs it. Needs
+/// Node.js 24, which the dev shell and the Nix build have.
+fn pi_stand_in() -> std::path::PathBuf {
+    std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../contrib/pi/test")
+        .canonicalize()
+        .expect("contrib/pi/test")
+}
+
+/// What a shell needs to find `pi` and this build's `iskra`, with Pi's session files in `sessions`.
+fn pi_exports(sessions: &std::path::Path) -> String {
+    let cli = workspace_cli();
+    format!(
+        "export PATH='{}':'{}':\"$PATH\" ISKRA_BIN='{}' FAKE_PI_SESSIONS='{}'",
+        pi_stand_in().display(),
+        cli.parent().expect("a directory").display(),
+        cli.display(),
+        sessions.display()
+    )
+}
+
+/// The conversation reported for `pane`.
+fn conversation(server: &TestServer, pane: PaneId) -> Option<iskra_proto::WireAgentSession> {
+    let mut ctl = server.connect();
+    write_frame_blocking(&mut ctl, &ClientMsg::GetOverview).expect("ask");
+    let ServerMsg::OverviewUpdate(sessions) = Harness::cli_reply(&mut ctl) else {
+        panic!("expected OverviewUpdate");
+    };
+    let mut panes = sessions
+        .into_iter()
+        .flat_map(|s| s.tabs)
+        .flat_map(|t| t.panes);
+    panes.find(|p| p.id == pane)?.agent_session
+}
+
+/// Wait until `pane` runs a conversation of Pi that is not `other`.
+fn wait_pi_conversation(server: &TestServer, pane: PaneId, other: &str) -> String {
+    iskra_server::testing::wait_until("Pi's conversation", || {
+        let session = conversation(server, pane)?;
+        (session.app == "pi" && session.id != other).then_some(session.id)
+    })
+}
+
+fn wait_agent_state(h: &mut Harness, pane: PaneId, state: WireAgentState) {
+    h.wait_until(&format!("the agent {state:?}"), |core, _| {
+        let panes = &core.layout.as_ref()?.panes;
+        let agent = panes.iter().find(|p| p.pane == pane)?.agent.as_ref()?;
+        (agent.state == state && agent.app.as_deref() == Some("pi")).then_some(())
+    });
+}
+
+#[test]
+fn pi_reports_its_status_conversation_and_turns() {
+    let mut h = Harness::start("pi_reports_its_status_conversation_and_turns");
+    let server = Rc::clone(h.home_server());
+    let run = |args: &[&str]| {
+        let (code, out) = run_cli(&server, None, args);
+        assert_eq!(code, Some(0), "{args:?}: {out}");
+        out
+    };
+    let pane = h.core().focused_pane.expect("attached");
+    let target = pane.0.to_string();
+    let dir = server.dir().canonicalize().expect("a real path");
+    std::fs::create_dir(dir.join("work")).expect("create work");
+    // The shells of new panes find `pi` too.
+    let exports = pi_exports(&dir.join("sessions"));
+    let start = format!("{exports}; cd '{}'; clear", dir.join("work").display());
+    h.run_line(&start);
+
+    // It asks the terminal whether it wants status reports, as Pi does, and then sends them.
+    h.type_text("pi\n");
+    h.wait_line("pi [] in work");
+    wait_agent_state(&mut h, pane, WireAgentState::Idle);
+    let id = wait_pi_conversation(&server, pane, "");
+
+    // A question while the user looks at another tab: the attention key leads to it.
+    h.type_in_program("ask\n");
+    wait_agent_state(&mut h, pane, WireAgentState::Waiting);
+    h.key("ctrl+b");
+    h.key("c");
+    h.wait_until("a second tab with focus", |core, _| {
+        let layout = core.layout.as_ref()?;
+        (layout.tabs.len() == 2 && layout.focused_pane != pane).then_some(())
+    });
+    assert!(run(&["attention", "--json"]).contains(r#""app":"pi""#));
+    let waiting = h
+        .core()
+        .agent_seen
+        .get(&(ServerId::HOME, pane))
+        .map(|s| s.0);
+    assert_eq!(waiting, Some(WireAgentState::Waiting));
+    h.key("ctrl+shift+a");
+    h.wait_until("focus on Pi", |core, _| {
+        (core.focused_pane == Some(pane)).then_some(())
+    });
+    h.key("enter");
+    wait_agent_state(&mut h, pane, WireAgentState::Done);
+
+    // The reply is copied as Pi wrote it, not as it drew it.
+    h.type_in_program("edit notes.txt\n");
+    h.wait_line("• to edit notes.txt");
+    let reply = "## Reply\n\n- to **edit notes.txt**";
+    iskra_server::testing::wait_until("the turn", || {
+        (run_cli(&server, None, &["capture", &target, "--last-turn"])
+            .1
+            .trim_end()
+            == reply)
+            .then_some(())
+    });
+    run_from_palette(
+        &mut h,
+        "output history",
+        "Prompt: Command Output / Agent Reply History",
+    );
+    let detail = h.wait_until("the newest reply in the list", |core, _| {
+        match &core.modal.as_ref()?.kind {
+            ModalKind::Pick(pick) => {
+                let newest = pick.options.first()?;
+                (newest.label == "edit notes.txt").then(|| newest.detail.clone())
+            }
+            _ => None,
+        }
+    });
+    assert!(
+        detail.as_deref().is_some_and(|d| d.starts_with("pi reply")),
+        "{detail:?}"
+    );
+    h.key("enter");
+    h.wait_until("the reply on the clipboard", |_, effects| {
+        clipboard_sets(effects).contains(&reply).then_some(())
+    });
+
+    // What Pi shows and offers on its pane.
+    iskra_server::testing::wait_until("Pi's state", || {
+        let state: serde_json::Value =
+            serde_json::from_str(&run(&["pane", "state", &target, "--json"])).ok()?;
+        let text = state.to_string();
+        (text.contains("model-1") && text.contains(&id)).then_some(())
+    });
+    run(&["pane", "call", &target, "prompt", r#"{"text":"called"}"#]);
+    h.wait_line("• to called");
+    wait_agent_state(&mut h, pane, WireAgentState::Done);
+
+    // Another conversation takes the place of the first, and quitting ends it.
+    h.type_in_program("/new\n");
+    let second = wait_pi_conversation(&server, pane, &id);
+    h.wait_line(&format!("session {second}"));
+    h.type_in_program("/quit\n");
+    iskra_server::testing::wait_until("the conversation to end", || {
+        conversation(&server, pane).is_none().then_some(())
+    });
+}
+
+#[test]
+fn a_long_run_of_pi_is_not_stalled_once_it_uses_a_tool() {
+    let mut h = Harness::start_with_server_config(
+        "a_long_run_of_pi_is_not_stalled_once_it_uses_a_tool",
+        "[agents]\nstall_after = \"1s\"\n",
+    );
+    let pane = h.core().focused_pane.expect("attached");
+    let exports = pi_exports(&h.server_dir().join("sessions"));
+    h.run_line(&format!("{exports}; clear"));
+    h.type_text("pi work\n");
+    h.wait_line("busy");
+    let stalled = |core: &crate::app::AppCore| {
+        let panes = &core.layout.as_ref()?.panes;
+        let agent = panes.iter().find(|p| p.pane == pane)?.agent.as_ref()?;
+        Some(agent.is_stalled())
+    };
+    h.wait_until("the quiet run marked stalled", |core, _| {
+        stalled(core)?.then_some(())
+    });
+    // Pi itself says nothing new about its status here.
+    h.key("enter");
+    h.wait_until("the stall cleared by the tool", |core, _| {
+        (!stalled(core)?).then_some(())
+    });
+    wait_agent_state(&mut h, pane, WireAgentState::Working);
+    h.type_in_program("stop\n");
+    wait_agent_state(&mut h, pane, WireAgentState::Done);
+}
+
+#[test]
+fn a_conversation_of_pi_is_forked_handed_off_and_asked_to_merge() {
+    let repo = WtRepo::new("");
+    let sessions = repo.at("sessions");
+    let env = [
+        repo.env(),
+        vec![("XDG_RUNTIME_DIR", repo.at("run").display().to_string())],
+    ]
+    .concat();
+    std::fs::create_dir(repo.at("run")).expect("create the runtime directory");
+    let run = |args: &[&str]| {
+        let (code, out) = run_cli_in(&repo.server, &repo.at("repo"), &env, args);
+        assert_eq!(code, Some(0), "{args:?}: {out}");
+        out
+    };
+    // Every start of `pi` below finds the stand-in, by the adapter's own arguments.
+    let pi = repo.at("bin/pi");
+    std::fs::create_dir(repo.at("bin")).expect("create bin");
+    let exec = pi_stand_in().join("pi");
+    write_script(
+        &pi,
+        &format!(
+            "#!/bin/sh\n{}\nexec '{}' \"$@\"\n",
+            pi_exports(&sessions),
+            exec.display()
+        ),
+    );
+    let argv = |rest: &str| format!("[\"{}\", {rest}]", pi.display());
+    std::fs::write(
+        repo.server.config_path(),
+        format!(
+            "[agents.adapters.pi]\nbin = \"{}\"\nfork = {}\nprompt = {}\n",
+            pi.display(),
+            argv("\"--fork\", \"{id}\", \"{prompt?}\""),
+            argv("\"{prompt}\""),
+        ),
+    )
+    .expect("write the config");
+
+    repo.ok("repo", &["add", "feat", "--headless"]);
+    let feat = repo.at(&repo.wt("feat")).display().to_string();
+    let start = pi.display().to_string();
+    run(&["new-session", "work", "--cwd", &feat, "--", &start]);
+    let newest = || {
+        let tabs = panes_of(&repo.server, "work").0;
+        tabs.iter().flatten().copied().max_by_key(|p| p.0)
+    };
+    let pane = newest().expect("the pane");
+    let target = pane.0.to_string();
+    repo.server.wait_capture_contains(pane, "pi [] in feat");
+    let id = wait_pi_conversation(&repo.server, pane, "");
+    for prompt in ["edit made", "why is that"] {
+        run(&["send", &target, prompt, "--enter"]);
+        repo.server
+            .wait_capture_contains(pane, &format!("• to {prompt}"));
+    }
+
+    // The fork is a conversation of its own.
+    run(&["fork", &target, "--tab", "-p", "try the other way"]);
+    let forked = newest().filter(|p| *p != pane).expect("the fork's pane");
+    repo.server
+        .wait_capture_contains(forked, &format!("--fork {id}"));
+    repo.server
+        .wait_capture_contains(forked, "• to try the other way");
+    wait_pi_conversation(&repo.server, forked, &id);
+
+    // The brief has the turns of the session file, and without the file those Pi reported.
+    let brief = || {
+        let args = [
+            "handoff",
+            &target,
+            "--to-agent",
+            "pi",
+            "--tab",
+            "-p",
+            "go on",
+        ];
+        let out = run(&[&args[..], &["--json"]].concat());
+        let made: serde_json::Value = serde_json::from_str(&out).expect("JSON");
+        let receiver = PaneId(made["pane"].as_u64().expect("the new pane"));
+        repo.server
+            .wait_capture_contains(receiver, "Handoff from pi");
+        std::fs::read_to_string(made["brief"].as_str().expect("the brief's path"))
+            .expect("the brief")
+    };
+    let from_file = brief();
+    assert!(
+        from_file.contains("**Prompt**: edit made\n\n**Actions**: edit"),
+        "{from_file}"
+    );
+    std::fs::remove_file(sessions.join(format!("{id}.jsonl"))).expect("remove the session");
+    let from_turns = brief();
+    assert!(!from_turns.contains("**Actions**"), "{from_turns}");
+    assert!(
+        from_turns.contains("**Prompt**: why is that\n\n**Outcome**:\n\n## Reply"),
+        "{from_turns}"
+    );
+    assert!(!from_turns.contains("Last screen"), "{from_turns}");
+
+    // `/iskra:merge` is a command of the extension; the agent gets the skill.
+    let out = repo.ok("repo", &["finish", "feat", "--pane", &target]);
+    assert!(out.contains(&format!("asked pane %{target}")), "{out}");
+    repo.server.wait_capture_contains(pane, "• to the skill");
+}
+
+#[test]
+fn pi_is_back_in_its_conversation_after_a_restart() {
+    let home = TestHome::with(&[("config.toml", ""), ("work/x", "")]);
+    let zshrc = format!(
+        "PS1='$ '\nexport ISKRA_CONFIG='{}/config.toml'\n{}\n",
+        home.path().display(),
+        pi_exports(&home.path().join("sessions")),
+    );
+    std::fs::write(home.path().join(".zshrc"), zshrc).expect("write .zshrc");
+    let mut server = TestServer::start_with_zsh(&home, "");
+    let dir = home.path().join("work").display().to_string();
+    let (code, out) = run_cli(&server, None, &["new-session", "main", "--cwd", &dir]);
+    assert_eq!(code, Some(0), "{out}");
+    let pane = panes_of(&server, "main").0[0][0];
+    let target = pane.0.to_string();
+    server.wait_capture_contains(pane, "$");
+    let send = |server: &TestServer, text: &str| {
+        let (code, out) = run_cli(server, None, &["send", &target, text, "--enter"]);
+        assert_eq!(code, Some(0), "{out}");
+    };
+    send(&server, "pi");
+    let id = wait_pi_conversation(&server, pane, "");
+    send(&server, "remember me");
+    server.wait_capture_contains(pane, "• to remember me");
+
+    // Pi is told to end with the daemon. The user did not quit it, so it does not say so.
+    server.restart();
+    let mut h =
+        Harness::start_with_server("pi_is_back_in_its_conversation_after_a_restart", server);
+    h.wait_screen("Pi in its conversation", |screen| {
+        screen.contains("pi [--session") && screen.contains(&id)
+    });
+    h.type_in_program("/quit\n");
+    let saved = h.home_server().saved_sessions_path();
+    h.wait_until("the conversation to be forgotten", |_, _| {
+        let saved = std::fs::read_to_string(&saved).ok()?;
+        (saved.contains("work") && !saved.contains(&id)).then_some(())
+    });
+}

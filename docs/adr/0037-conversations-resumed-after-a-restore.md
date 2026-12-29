@@ -33,7 +33,7 @@ Checked by hand (Claude Code 2.1.354, zsh):
    The record only fills in `{id}`, which is `[A-Za-z0-9._-]{1,128}` and does not start with `-`. The whole record goes through `WireAgentSession::validate` when it is reported and again when it is read from the file, where its paths must also be absolute. Each element is one argument; no shell parses them. Whoever can change the file can choose another of the user's conversations, and nothing else.
 2. **Flags are not carried over.** A Claude started with `--dangerously-skip-permissions` or `--model` is resumed without them. A user who wants a flag every time writes it in the template, where they can see it.
 3. **It never asks.** What the config names is resumed; anything else leaves the shell. The daemon starts with no window to ask in, and a question per pane after every reboot would soon be answered without reading.
-4. **On for Claude Code, off per agent with `resume = []`.** `iskra resume` then ends without a word. `[terminal] restore_sessions = false` turns it off with the rest. Codex follows once its hooks report a conversation and its command has been checked.
+4. **On for Claude Code, off per agent with `resume = []`.** `iskra resume` then ends without a word. `[terminal] restore_sessions = false` turns it off with the rest. Codex follows once its hooks report a conversation and its command has been checked. *(Added 2026-12-29: Pi is on too, with `pi --session <id>`, reported by the extension in `contrib/pi`.)*
 
 ### Whose report counts
 
@@ -61,7 +61,7 @@ Checked by hand (Claude Code 2.1.354, zsh):
 ### `OSC 7577`
 
 11. **It would be a second way to fill the same record, not a second way to run things.** A report is accepted under the protocol's own rules (checksum, 60 seconds), and the `pid` it must carry is the owner, checked as above. Its command is then compared with the `resume` templates: `claude --resume <id>` matches the one above and yields `claude-code` and the id. The command itself is not stored. If nothing matches, the pane has no record. The templates are the trust rules, so there is one list to read.
-12. **Not built now.** Claude Code does not send it by itself; under Rex a hook does, and ours already reports through the socket. By Rex's list only Pi has it built in. It is worth adding when a program the user runs does. It has a price: the server would have to know the templates, sent in `WireServerConfig` like its other settings, and so a little about agents, which decision 8 avoids.
+12. **Not built now.** Claude Code does not send it by itself; under Rex a hook does, and ours already reports through the socket. By Rex's list only Pi has it built in. It is worth adding when a program the user runs does. It has a price: the server would have to know the templates, sent in `WireServerConfig` like its other settings, and so a little about agents, which decision 8 avoids. *(2026-12-29: still not built. Pi has it since 1.7, but only sends it with `OSC7577_TOKEN` set, and its extension already reports through the socket.)*
 
 Not chosen:
 

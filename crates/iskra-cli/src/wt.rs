@@ -1937,7 +1937,11 @@ pub(crate) fn same_as_commit(dir: &Path, commit: &str, path: &str) -> bool {
     worktree == in_commit
 }
 
-/// `iskra wt finish`: ask the worktree's Claude Code agent to commit and merge its own work
+/// The agents that know `/iskra:merge`: iskra's Claude Code plugin has it as a skill, its Pi
+/// extension as a command.
+const MERGING_AGENTS: [&str; 2] = ["claude-code", "pi"];
+
+/// `iskra wt finish`: ask the worktree's agent to commit and merge its own work
 /// (`/iskra:merge`), as workmux's `/merge` does. The agent writes the commit message and
 /// resolves conflicts; `iskra wt merge` does the rest, by `[worktree] merge_strategy`.
 fn cmd_wt_finish(socket: &Path, cwd: &Path, args: &[String]) -> Result<(), crate::agent::CliError> {
@@ -2005,11 +2009,11 @@ fn cmd_wt_finish(socket: &Path, cwd: &Path, args: &[String]) -> Result<(), crate
         }
     };
 
-    // The Claude Code pane working in that worktree (the given pane if it is one).
+    // The agent's pane working in that worktree (the given pane if it is one).
     let in_wt = |p: &&&PaneOverview| {
         pane_cwd(p.id).is_some_and(|c| Path::new(&c).starts_with(&wt.path))
             && p.agent_session.as_ref().is_some_and(|a| {
-                iskra_config::agent_adapters::canonical_app(&a.app) == "claude-code"
+                MERGING_AGENTS.contains(&iskra_config::agent_adapters::canonical_app(&a.app))
             })
     };
     let agent = all_panes
@@ -2019,7 +2023,7 @@ fn cmd_wt_finish(socket: &Path, cwd: &Path, args: &[String]) -> Result<(), crate
         .or_else(|| all_panes.iter().find(in_wt))
         .ok_or_else(|| {
             format!(
-                "no Claude Code pane is working in `{}`; run `iskra wt merge {}` instead",
+                "no Claude Code or Pi pane is working in `{}`; run `iskra wt merge {}` instead",
                 wt.handle(),
                 wt.handle()
             )

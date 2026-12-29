@@ -105,8 +105,10 @@
             # `iskra-cli` tests build throwaway git repos and worktrees (fork / review), and carry
             # direnv permissions between them. A GUI scenario runs `contrib/nvim` scripts in Neovim.
             # The shell integration is tested in a real zsh. The status hook looks for its terminal
-            # with `ps`, and its test takes that away with `setsid`.
+            # with `ps`, and its test takes that away with `setsid`. The Pi scenarios run the
+            # extension in Node.js, which only the tests see: nothing installed refers to it.
             nativeCheckInputs = [
+              pkgs.nodejs-slim_24
               pkgs.procps
               pkgs.util-linux
               pkgs.git
@@ -157,7 +159,17 @@
                 substituteInPlace "$f" \
                   --replace-fail 'ISKRA_BIN="''${ISKRA_BIN:-iskra}"' "ISKRA_BIN=\"\''${ISKRA_BIN:-$out/bin/iskra}\""
               done
+
+              # Pi extension, with the same skills as the plugin. Pi brings the Node.js it runs in.
+              pi="$out/share/iskra/pi-extension"
+              mkdir -p "$pi"
+              cp -rL contrib/pi/{package.json,index.ts,iskra.ts,pane.ts,skills} "$pi/"
+              substituteInPlace "$pi/iskra.ts" \
+                --replace-fail 'process.env.ISKRA_BIN || "iskra"' "process.env.ISKRA_BIN || \"$out/bin/iskra\""
             '';
+
+            # iskra itself never depends on Node.js; an agent that needs it brings its own.
+            disallowedRequisites = [ pkgs.nodejs-slim_24 ];
 
             postFixup = ''
               # Test tool for the Wayland smoke (`nix run .#e2e-wayland`), not for users' PATH.
@@ -183,6 +195,12 @@
           # (e.g. home-manager): `inputs.iskra.packages.<system>.claude-plugin`.
           claude-plugin = pkgs.runCommand "iskra-claude-plugin" { } ''
             cp -r ${self.packages.${pkgs.stdenv.hostPlatform.system}.iskra}/share/iskra/claude-plugin $out
+          '';
+
+          # The Pi extension on its own, for the `packages` or `extensions` of Pi's settings:
+          # `inputs.iskra.packages.<system>.pi-extension`.
+          pi-extension = pkgs.runCommand "iskra-pi-extension" { } ''
+            cp -r ${self.packages.${pkgs.stdenv.hostPlatform.system}.iskra}/share/iskra/pi-extension $out
           '';
 
           # Agent-made TUIs (`contrib/tui`): `iskra-tui` and its Claude Code plugin at
@@ -400,6 +418,11 @@
                     package = fakeClaude;
                     tui.enable = true;
                   };
+                  pi = {
+                    enable = true;
+                    package = fakePi;
+                    tui.enable = true;
+                  };
                 };
               }
             ];
@@ -408,6 +431,10 @@
 
           # Stands in for (unfree) claude-code: prints the arguments it was run with.
           fakeClaude = pkgs.writeShellScriptBin "claude" ''echo "$@"'';
+          fakePi = pkgs.writeShellScriptBin "pi" ''echo "$@"'';
+          piWrapper = pkgs.lib.findFirst (
+            p: (p.name or "") == "pi-iskra"
+          ) (throw "programs.iskra.pi added no pi wrapper") moduleConfig.environment.systemPackages;
           claudeWrapper = pkgs.lib.findFirst (
             p: (p.name or "") == "claude-code-iskra"
           ) (throw "programs.iskra.claudeCode added no claude wrapper") moduleConfig.environment.systemPackages;
@@ -424,6 +451,7 @@
             assert builtins.elem pkg moduleConfig.environment.systemPackages;
             assert moduleConfig.environment.sessionVariables.TERMINAL == "iskra-gui";
             assert (claudeWrapper.meta.priority or 0) < 0;
+            assert (piWrapper.meta.priority or 0) < 0;
             pkgs.runCommand "iskra-nixos-module" { } ''
               set -eu
               test -f ${moduleConfig.programs.iskra.package}/share/iskra/nvim/smart-splits-iskra.lua
@@ -438,6 +466,12 @@
               args=$(${claudeWrapper}/bin/claude -p hello)
               tui=${moduleConfig.programs.iskra.claudeCode.tui.package}
               test "$args" = "--plugin-dir ${pkg}/share/iskra/claude-plugin --plugin-dir $tui/share/iskra/tui-plugin -p hello"
+
+              # So does `pi`, except for its subcommands, which have to come first.
+              args=$(${piWrapper}/bin/pi --session abc)
+              test "$args" = "--extension ${pkg}/share/iskra/pi-extension --skill $tui/share/iskra/tui-plugin/skills/tui --session abc"
+              test "$(${piWrapper}/bin/pi install ./x)" = "install ./x"
+              test "$(${piWrapper}/bin/pi)" = "--extension ${pkg}/share/iskra/pi-extension --skill $tui/share/iskra/tui-plugin/skills/tui"
               touch $out
             '';
 
@@ -463,6 +497,27 @@
               }
               ''
                 zsh -f ${./contrib/shell/test-completion.zsh} ${pkg}/share/zsh/site-functions
+                touch $out
+              '';
+
+          # The installed Pi extension under Pi's events, with a stand-in for `iskra`. Then with
+          # this build's `iskra`, which it calls without being told where it is.
+          pi-extension =
+            pkgs.runCommand "iskra-pi-extension-check"
+              {
+                nativeBuildInputs = [ pkgs.nodejs-slim_24 ];
+                extension = self.packages.${pkgs.stdenv.hostPlatform.system}.pi-extension;
+              }
+              ''
+                set -eu
+                cp -r "$extension" pi
+                chmod -R u+w pi
+                cp -r ${./contrib/pi/test} pi/test
+                HOME=$PWD node --test pi/test/extension.test.ts
+                test -f "$extension/skills/merge/SKILL.md"
+                test ! -e "$extension/test"
+                test -z "$(find "$extension" -type l)"
+                grep -qF 'process.env.ISKRA_BIN || "${pkg}/bin/iskra"' "$extension/iskra.ts"
                 touch $out
               '';
 

@@ -3,7 +3,7 @@
 //!
 //! iskra never hard-codes agent behavior in the daemon (ADR-0011). The CLI looks up the adapter
 //! for a pane's agent `app` (the OSC 7501 / `iskra set-agent-session` vocabulary) and runs the
-//! resulting argv. Built-in defaults cover Claude Code and Codex; `[agents.adapters.<app>]`
+//! resulting argv. Built-in defaults cover Claude Code, Codex and Pi; `[agents.adapters.<app>]`
 //! overrides any field or adds a new agent:
 //!
 //! ```toml
@@ -80,6 +80,24 @@ pub fn builtin_adapters() -> Vec<(&'static str, AgentAdapter)> {
                 prompt: argv(&["codex", "{prompt}"]),
                 review: argv(&["codex", "--sandbox", "read-only", "{prompt}"]),
                 resume: None,
+            },
+        ),
+        // Checked against Pi 1.12. `--fork` finds an id in every project and writes the copy into
+        // the project it is started in, which a fork into a worktree needs. `--session` asks
+        // before it takes a session of another project; `iskra resume` starts it in the session's
+        // own directory, so it never does.
+        //
+        // Pi has no sandbox and no plan mode: `--tools` only leaves the tools out that write files,
+        // those of extensions among them. `bash` stays, because a reviewer reads the change with
+        // `git diff`, so nothing but its instructions keeps it from writing through that.
+        (
+            "pi",
+            AgentAdapter {
+                bin: "pi".to_string(),
+                fork: argv(&["pi", "--fork", "{id}", "{prompt?}"]),
+                prompt: argv(&["pi", "{prompt}"]),
+                review: argv(&["pi", "--tools", "read,bash,grep,find,ls", "{prompt}"]),
+                resume: argv(&["pi", "--session", "{id}"]),
             },
         ),
     ]
@@ -351,30 +369,67 @@ mod tests {
     }
 
     #[test]
+    fn pi_is_built_in_and_can_be_changed() {
+        let pi = |toml: &str| {
+            let cfg = crate::Config::parse_toml(toml).unwrap().0;
+            resolve_adapter("pi", &cfg.agents.adapters).unwrap()
+        };
+        let id = Some("0199c5f2-7a1e-7000-8000-000000000001");
+        let expand = |template: &Option<Vec<String>>, id, prompt| {
+            expand_argv(template.as_ref().unwrap(), id, prompt)
+                .unwrap()
+                .join(" ")
+        };
+        let builtin = pi("");
+        assert_eq!(builtin.bin, "pi");
+        assert_eq!(
+            expand(&builtin.fork, id, None),
+            "pi --fork 0199c5f2-7a1e-7000-8000-000000000001"
+        );
+        assert_eq!(
+            expand(&builtin.fork, id, Some("go on")),
+            "pi --fork 0199c5f2-7a1e-7000-8000-000000000001 go on"
+        );
+        assert_eq!(expand(&builtin.prompt, None, Some("-v?")), "pi -- -v?");
+        assert_eq!(
+            expand(&builtin.review, None, Some("look")),
+            "pi --tools read,bash,grep,find,ls look"
+        );
+        assert_eq!(
+            expand(&builtin.resume, id, None),
+            "pi --session 0199c5f2-7a1e-7000-8000-000000000001"
+        );
+
+        let mine = pi("[agents.adapters.pi]\nreview = [\"pi\", \"-t\", \"read\", \"{prompt}\"]\n");
+        assert_eq!(mine.review, Some(s(&["pi", "-t", "read", "{prompt}"])));
+        assert_eq!(mine.fork, builtin.fork);
+    }
+
+    #[test]
     fn overrides_merge_over_builtins_and_add_agents() {
         let cfg = crate::Config::parse_toml(
             r#"
 [agents.adapters.claude]
 review = ["claude", "{prompt}"]
 
-[agents.adapters.pi]
-fork = ["pi", "--fork", "{id}"]
-prompt = ["pi", "{prompt}"]
+[agents.adapters.agy]
+fork = ["agy", "--fork", "{id}"]
+prompt = ["agy", "{prompt}"]
 bogus = 1
 "#,
         )
         .unwrap();
         let (cfg, warnings) = cfg;
-        assert_eq!(warnings, vec!["unknown key `agents.adapters.pi.bogus`"]);
+        assert_eq!(warnings, vec!["unknown key `agents.adapters.agy.bogus`"]);
         let ov = &cfg.agents.adapters;
         let claude = resolve_adapter("claude-code", ov).unwrap();
         assert_eq!(claude.review, Some(s(&["claude", "{prompt}"])));
         assert_eq!(claude.bin, "claude");
         assert!(claude.fork.is_some());
-        let pi = resolve_adapter("pi", ov).unwrap();
-        assert_eq!(pi.bin, "pi");
-        assert_eq!(pi.review, None);
+        let agy = resolve_adapter("agy", ov).unwrap();
+        assert_eq!(agy.bin, "agy");
+        assert_eq!(agy.review, None);
         assert!(resolve_adapter("nope", ov).is_none());
-        assert_eq!(known_apps(ov), s(&["claude-code", "codex", "pi"]));
+        assert_eq!(known_apps(ov), s(&["claude-code", "codex", "pi", "agy"]));
     }
 }

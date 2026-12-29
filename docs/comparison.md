@@ -38,7 +38,7 @@ For `tmux`, Zellij, Ghostty, WezTerm, kitty, foot and Alacritty, see the table i
 | **Extending it** | Lua or TOML config, external scripts | Lua, non-terminal block SDK/plugins | Luau plugins (host + window), Surface Protocol SDKs | Web extensions with permissions, marketplace | Some Rex plugins, Lua | Plugins, hooks, tape scripts |
 | **Remote machines** | ssh | ssh, Tailscale | QUIC (with relay), ssh setup, Tailscale | ssh; TLS after pairing | No built-in transport | ssh; experimental QUIC; web client |
 | **Programs survive a daemon upgrade** | The old daemon keeps running beside the new one | Restarted, some resume | ✅ live upgrade (macOS, Linux) | The old server stays until its terminals end | ❌ | ✅ live upgrade (experimental) |
-| **After a reboot** | Sessions, tabs, splits and directories; Claude Code resumes | Sessions, tabs and panes; some programs resume | Directories, screens, scrollback; agents and `OSC 7577` resume | Tabs, screen and history; some programs resume | Nothing is restored | Layout, directories, history; agents can resume |
+| **After a reboot** | Sessions, tabs, splits and directories; Claude Code and Pi resume | Sessions, tabs and panes; some programs resume | Directories, screens, scrollback; agents and `OSC 7577` resume | Tabs, screen and history; some programs resume | Nothing is restored | Layout, directories, history; agents can resume |
 | **Written in** | Rust | Not documented | Rust | Rust | Rust, TypeScript | Go |
 | **Licence** | Apache-2.0 | No source or licence found in its docs | MIT | Apache-2.0 | Calls itself open source, but has no licence file | MIT |
 
@@ -60,7 +60,7 @@ For `tmux`, Zellij, Ghostty, WezTerm, kitty, foot and Alacritty, see the table i
 | **Extending it** | Lua or TOML config, external scripts | Runtime packages in the source tree | Built-in integrations | Plugins: packs, processes, web views |
 | **Remote machines** | ssh | LAN, ssh, encrypted relay | ssh; phone over Tailscale | ssh, WSL, Kubernetes, encrypted relay |
 | **Programs survive a daemon upgrade** | The old daemon keeps running beside the new one | ✅ live takeover | ✅ live handover | Restarted, agents resume |
-| **After a reboot** | Sessions, tabs, splits and directories; Claude Code resumes | Stopped sessions stay listed; agents can resume | Screen and directory; agents resume | Sessions and directories; agents resume |
+| **After a reboot** | Sessions, tabs, splits and directories; Claude Code and Pi resume | Stopped sessions stay listed; agents can resume | Screen and directory; agents resume | Sessions and directories; agents resume |
 | **Written in** | Rust | Rust, Swift | Odin, Swift | Go |
 | **Licence** | Apache-2.0 | MIT; the relay backend is closed | AGPL-3.0 | MIT |
 
@@ -76,7 +76,7 @@ These are left out on purpose:
 - **Plugins and a marketplace.** The CLI, the event stream and a Lua config are the extension points. No user code runs in the daemon.
 - **Servers for several users, accounts and network listeners.** The daemon belongs to one user, and remote attach goes through OpenSSH ([ADR-0014](adr/0014-remote-attach-over-ssh.md)).
 
-If you need one of these, another project here is a better choice. Two more limits are not design decisions, just where the project is today: only Claude Code has a full, tested integration, and Nix is the only packaging.
+If you need one of these, another project here is a better choice. Two more limits are not design decisions, just where the project is today: only Claude Code and Pi have a full integration, of which only Claude Code's is in daily use, and Nix is the only packaging.
 
 ## Project by project
 
