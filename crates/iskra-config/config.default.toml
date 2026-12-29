@@ -308,8 +308,10 @@ enabled = true
 scope = "project"
 
 [history.keys]
-# In that search, for the selected command and the list. `delete` takes two presses.
+# In that search, for the selected command and the list. `scope` goes to the next scope and
+# `prev_scope` back. `delete` takes two presses.
 scope = "ctrl+r"
+prev_scope = "ctrl+shift+r"
 failed = "alt+f"
 every_run = "alt+e"
 split = "alt+s"

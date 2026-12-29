@@ -210,6 +210,7 @@
 
 ---@class iskra.HistoryKeys Keys of the search.
 ---@field scope? string The next scope. Default "ctrl+r".
+---@field prev_scope? string The previous scope. Default "ctrl+shift+r".
 ---@field failed? string Only what failed. Default "alt+f".
 ---@field every_run? string Every run, or one row for each command. Default "alt+e".
 ---@field split? string Open a split in the directory it ran in. Default "alt+s".

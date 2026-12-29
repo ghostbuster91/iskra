@@ -181,6 +181,7 @@ leaves the line as it was. Nothing runs before you press `Enter` in the shell.
 | Key | In the search |
 | --- | --- |
 | `Ctrl+R` | Next scope: project, directory, session, this host, all connected hosts |
+| `Ctrl+Shift+R` | Previous scope |
 | `Alt+F` | Only commands that failed |
 | `Alt+E` | Every run instead of one row for the same text |
 | `Alt+S` | Open a split in the directory it ran in, with the command on its prompt |
@@ -197,7 +198,7 @@ session. The keys and the first scope can be set:
 scope = "session"     # "project" (default), "directory", "session", "host" or "all_hosts"
 
 [history.keys]
-failed = "ctrl+x"     # also: scope, every_run, split, output, copy, delete
+failed = "ctrl+x"     # also: scope, prev_scope, every_run, split, output, copy, delete
 ```
 
 `Ctrl+R` is bound only where zsh has its own default, so fzf, atuin and others keep it. To bind the search

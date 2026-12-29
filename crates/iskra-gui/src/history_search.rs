@@ -384,6 +384,7 @@ impl HistorySearch {
         let keys = &self.keys;
         let commands = [
             &keys.scope,
+            &keys.prev_scope,
             &keys.failed,
             &keys.every_run,
             &keys.split,
@@ -398,9 +399,16 @@ impl HistorySearch {
         self.notice = None;
         let deleting = std::mem::take(&mut self.deleting);
         let pressed = |chord: &KeyChord| matches_chord(chord, key, mods);
-        if pressed(&self.keys.scope) {
+        let step = if pressed(&self.keys.scope) {
+            Some(1)
+        } else if pressed(&self.keys.prev_scope) {
+            Some(self.scopes.len() - 1)
+        } else {
+            None
+        };
+        if let Some(step) = step {
             let at = self.scopes.iter().position(|s| *s == self.scope);
-            let next = at.map_or(0, |i| (i + 1) % self.scopes.len());
+            let next = at.map_or(0, |i| (i + step) % self.scopes.len());
             self.scope = self.scopes[next];
             self.ask_anew(false);
             return HistoryKey::Changed;
@@ -666,6 +674,7 @@ impl HistorySearch {
         let failed = if self.failed { "all" } else { "failed only" };
         let list = [
             hint(&keys.scope, "next scope"),
+            hint(&keys.prev_scope, "previous"),
             hint(&keys.failed, failed),
             hint(&keys.every_run, every_run),
             "Esc cancel".to_string(),

@@ -6433,6 +6433,21 @@ fn ctrl_r_searches_the_history_in_the_window() {
     assert_eq!(history_rows(&mut h).len(), session.len());
     h.key("ctrl+r");
     assert_eq!(history_rows(&mut h), project);
+    // And the other way: from the project around to the host, the session and the directory.
+    // The window does not take the key for its own `reload_config`.
+    for scope in ["this host", "session", "dir"] {
+        h.key("ctrl+shift+r");
+        h.wait_until(&format!("the search of {scope}"), |core, _| {
+            let labels = history_search(core)?.scope_labels();
+            labels
+                .iter()
+                .any(|(label, searched)| *searched && label.starts_with(scope))
+                .then_some(())
+        });
+    }
+    assert_eq!(history_rows(&mut h), in_dir);
+    h.key("ctrl+shift+r");
+    assert_eq!(history_rows(&mut h), project);
     h.key("alt+f");
     wait_history(&mut h, &["(exit 3)"]);
     h.key("alt+f");

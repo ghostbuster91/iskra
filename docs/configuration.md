@@ -70,6 +70,7 @@ scope = "project"                         # where Ctrl+R in zsh searches first: 
 
 [history.keys]                            # in that search
 scope = "ctrl+r"                          # next scope
+prev_scope = "ctrl+shift+r"               # previous scope
 failed = "alt+f"                          # only what failed
 every_run = "alt+e"                       # every run, or one row for the same text
 split = "alt+s"                           # a split where it ran, with the command on its prompt

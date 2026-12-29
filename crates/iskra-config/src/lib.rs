@@ -712,7 +712,10 @@ pub struct HistorySearchConfig {
 /// The keys of a search. The others are those of every prompt.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HistoryKeys {
+    /// To the next scope, and around to the first.
     pub scope: KeyChord,
+    /// The other way.
+    pub prev_scope: KeyChord,
     pub failed: KeyChord,
     pub every_run: KeyChord,
     pub split: KeyChord,
@@ -735,6 +738,14 @@ impl Default for HistorySearchConfig {
             scope: HistoryScope::Project,
             keys: HistoryKeys {
                 scope: chord(true, "r"),
+                prev_scope: KeyChord {
+                    mods: ModSpec {
+                        ctrl: true,
+                        shift: true,
+                        ..ModSpec::default()
+                    },
+                    key: "r",
+                },
                 failed: chord(false, "f"),
                 every_run: chord(false, "e"),
                 split: chord(false, "s"),
@@ -2387,6 +2398,7 @@ fn parse_history_keys(
     for (k, v) in tbl {
         let slot = match k.as_str() {
             "scope" => &mut out.scope,
+            "prev_scope" => &mut out.prev_scope,
             "failed" => &mut out.failed,
             "every_run" => &mut out.every_run,
             "split" => &mut out.split,
@@ -2415,6 +2427,7 @@ fn parse_history_keys(
     }
     let all = [
         ("scope", &out.scope),
+        ("prev_scope", &out.prev_scope),
         ("failed", &out.failed),
         ("every_run", &out.every_run),
         ("split", &out.split),
@@ -3481,6 +3494,7 @@ R = "set_session_cwd"
         let keys = &cfg.history_search.keys;
         assert_eq!(keys.failed.display_label(), "Ctrl+x");
         assert_eq!(keys.scope.display_label(), "Ctrl+r");
+        assert_eq!(keys.prev_scope.display_label(), "Ctrl+Shift+r");
         assert_eq!(back.history.ignore, ["*--password*"]);
         assert!(Config::default().history.enabled, "on by default");
 
