@@ -850,43 +850,48 @@
           libs = mkNativeLibs pkgs;
         in
         {
-          default = pkgs.mkShell {
-            packages = [
-              pkgs.rustc
-              pkgs.cargo
-              pkgs.clippy
-              pkgs.rustfmt
-              pkgs.rust-analyzer
-              pkgs.pkg-config
-              pkgs.clang
-              pkgs.git
-              pkgs.direnv
-              pkgs.neovim-unwrapped
-              pkgs.zsh
-              pkgs.vtebench
-              pkgs.notcurses
-              # `contrib/tui`: Node.js to work on it, and `iskra-tui` for an agent in this shell.
-              pkgs.nodejs_24
-              # `contrib/agy`: its hook reads JSON.
-              pkgs.jq
-              (pkgs.callPackage ./nix/tui.nix { })
-            ]
-            ++ libs.buildInputs;
+          default = pkgs.mkShell (
+            {
+              packages = [
+                pkgs.rustc
+                pkgs.cargo
+                pkgs.clippy
+                pkgs.rustfmt
+                pkgs.rust-analyzer
+                pkgs.pkg-config
+                pkgs.clang
+                pkgs.git
+                pkgs.direnv
+                pkgs.neovim-unwrapped
+                pkgs.zsh
+                pkgs.vtebench
+                pkgs.notcurses
+                # `contrib/tui`: Node.js to work on it, and `iskra-tui` for an agent in this shell.
+                pkgs.nodejs_24
+                # `contrib/agy`: its hook reads JSON.
+                pkgs.jq
+                (pkgs.callPackage ./nix/tui.nix { })
+              ]
+              ++ libs.buildInputs;
 
-            # Expose dlopen'd Wayland/GPU/XKB libs to `cargo run` inside `nix develop` (Linux;
-            # empty on macOS).
-            LD_LIBRARY_PATH = pkgs.lib.makeLibraryPath libs.runtimeLibs;
-            # Link the same libzstd as the package build, instead of compiling zstd-sys's copy.
-            ZSTD_SYS_USE_PKG_CONFIG = "1";
-            # For bindgen if/when generating C FFI bindings against libghostty-vt or Wayland headers.
-            LIBCLANG_PATH = "${pkgs.llvmPackages.libclang.lib}/lib";
-            RUST_SRC_PATH = "${pkgs.rustPlatform.rustLibSrc}";
+              # Expose dlopen'd Wayland/GPU/XKB libs to `cargo run` inside `nix develop` (Linux;
+              # empty on macOS).
+              LD_LIBRARY_PATH = pkgs.lib.makeLibraryPath libs.runtimeLibs;
+              # Link the same libzstd as the package build, instead of compiling zstd-sys's copy.
+              ZSTD_SYS_USE_PKG_CONFIG = "1";
+              # For bindgen if/when generating C FFI bindings against libghostty-vt or Wayland headers.
+              LIBCLANG_PATH = "${pkgs.llvmPackages.libclang.lib}/lib";
+              RUST_SRC_PATH = "${pkgs.rustPlatform.rustLibSrc}";
+            }
             # Link with lld for faster rebuilds. The wrapped one, since a bare `ld.lld` leaves out the
             # rpath to the libraries above. Dev shell only: the package and the checks keep the
-            # default linker. A `RUSTFLAGS` of your own replaces this.
-            "CARGO_TARGET_${pkgs.stdenv.hostPlatform.rust.cargoEnvVarTarget}_RUSTFLAGS" =
-              "-Clink-arg=--ld-path=${pkgs.llvmPackages.bintools}/bin/ld.lld";
-          };
+            # default linker. A `RUSTFLAGS` of your own replaces this. Linux only: this lld links
+            # ELF, and macOS keeps its own linker.
+            // pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
+              "CARGO_TARGET_${pkgs.stdenv.hostPlatform.rust.cargoEnvVarTarget}_RUSTFLAGS" =
+                "-Clink-arg=--ld-path=${pkgs.llvmPackages.bintools}/bin/ld.lld";
+            }
+          );
         }
       );
     };
