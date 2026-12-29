@@ -279,6 +279,8 @@ animation_secs = 2.0
 # are expanded, and a relative path starts at the main checkout.
 dir = "../{project}__worktrees"
 default_agent = "claude"
+# How `iskra wt merge` and the `/iskra:merge` skill merge a worktree: "rebase" (then fast-forward),
+# "squash" (one commit) or "merge" (a merge commit).
 merge_strategy = "rebase"
 # base_branch = "main"
 # default_layout = "dev"
@@ -308,8 +310,10 @@ enabled = true
 scope = "project"
 
 [history.keys]
-# In that search, for the selected command and the list. `delete` takes two presses.
+# In that search, for the selected command and the list. `scope` goes to the next scope and
+# `prev_scope` back. `delete` takes two presses.
 scope = "ctrl+r"
+prev_scope = "ctrl+shift+r"
 failed = "alt+f"
 every_run = "alt+e"
 split = "alt+s"

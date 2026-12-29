@@ -21,7 +21,7 @@ use smithay_client_toolkit::reexports::protocols::wp::viewporter::client::wp_vie
     self, WpViewporter,
 };
 
-use crate::App;
+use super::app::App;
 
 /// The window's surface when its scale can be a fraction. Drop it before the surface.
 pub struct FractionalScale {

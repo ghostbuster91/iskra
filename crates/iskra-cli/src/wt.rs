@@ -698,7 +698,7 @@ pub(crate) const WT_USAGE: &str = "Usage: iskra wt <subcommand> [options]\n\n\
            iskra wt open <handle> [--layout L] [--agent A] [--session S] [-b]\n  \
            iskra wt close <handle>                  Close iskra tab, keep git worktree\n  \
            iskra wt remove <handle> [-f|--force] [--keep-branch]\n  \
-           iskra wt merge [handle] [--rebase|--squash|--merge] [--into BASE] [--keep]\n  \
+           iskra wt merge [handle] [--rebase|--squash|--merge] [--into BASE] [--keep] [--dry-run]\n  \
            iskra wt finish [handle] [--pane P] [--keep]   Ask the worktree's agent to /iskra:merge\n  \
            iskra wt path <handle>                   Print worktree filesystem path";
 
@@ -1530,6 +1530,7 @@ fn cmd_wt_merge(socket: &Path, cwd: &Path, args: &[String]) -> Result<(), String
     let mut strategy_override: Option<MergeStrategy> = None;
     let mut into: Option<String> = None;
     let mut keep = false;
+    let mut dry_run = false;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -1545,6 +1546,7 @@ fn cmd_wt_merge(socket: &Path, cwd: &Path, args: &[String]) -> Result<(), String
                 );
             }
             "--keep" => keep = true,
+            "--dry-run" => dry_run = true,
             other if !other.starts_with('-') && target.is_none() => {
                 target = Some(other.to_string())
             }
@@ -1718,6 +1720,17 @@ fn cmd_wt_merge(socket: &Path, cwd: &Path, args: &[String]) -> Result<(), String
         if !dirty.is_empty() {
             check_superseded(&dirty)?;
         }
+    }
+
+    // Everything above only reads. The `/iskra:merge` skill asks here how the branch is merged,
+    // which `[worktree] merge_strategy` decides, before it brings the branch up to date.
+    if dry_run {
+        println!(
+            "would merge `{branch}` into `{target_branch}` ({}) in {}",
+            strategy.as_str(),
+            merge_dir.display()
+        );
+        return Ok(());
     }
 
     if strategy == MergeStrategy::Rebase {
@@ -1924,9 +1937,9 @@ pub(crate) fn same_as_commit(dir: &Path, commit: &str, path: &str) -> bool {
     worktree == in_commit
 }
 
-/// `iskra wt finish`: ask the worktree's Claude Code agent to commit, rebase and merge its own
-/// work (`/iskra:merge`), as workmux's `/merge` does. The agent writes the commit message and
-/// resolves conflicts; `iskra wt merge` does the rest.
+/// `iskra wt finish`: ask the worktree's Claude Code agent to commit and merge its own work
+/// (`/iskra:merge`), as workmux's `/merge` does. The agent writes the commit message and
+/// resolves conflicts; `iskra wt merge` does the rest, by `[worktree] merge_strategy`.
 fn cmd_wt_finish(socket: &Path, cwd: &Path, args: &[String]) -> Result<(), crate::agent::CliError> {
     let mut target: Option<String> = None;
     let mut pane: Option<PaneId> = None;

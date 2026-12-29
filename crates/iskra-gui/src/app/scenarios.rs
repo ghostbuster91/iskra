@@ -6433,6 +6433,21 @@ fn ctrl_r_searches_the_history_in_the_window() {
     assert_eq!(history_rows(&mut h).len(), session.len());
     h.key("ctrl+r");
     assert_eq!(history_rows(&mut h), project);
+    // And the other way: from the project around to the host, the session and the directory.
+    // The window does not take the key for its own `reload_config`.
+    for scope in ["this host", "session", "dir"] {
+        h.key("ctrl+shift+r");
+        h.wait_until(&format!("the search of {scope}"), |core, _| {
+            let labels = history_search(core)?.scope_labels();
+            labels
+                .iter()
+                .any(|(label, searched)| *searched && label.starts_with(scope))
+                .then_some(())
+        });
+    }
+    assert_eq!(history_rows(&mut h), in_dir);
+    h.key("ctrl+shift+r");
+    assert_eq!(history_rows(&mut h), project);
     h.key("alt+f");
     wait_history(&mut h, &["(exit 3)"]);
     h.key("alt+f");
@@ -6490,6 +6505,19 @@ fn ctrl_r_searches_the_history_in_the_window() {
     });
     h.key("escape");
     h.key("ctrl+u");
+    h.edit_config("");
+
+    // A key set to what another has by default takes it from that one: here from `prev_scope`.
+    h.edit_config("[history.keys]\nfailed = \"ctrl+shift+r\"\n");
+    h.key("ctrl+r");
+    assert!(history_rows(&mut h).len() > 1);
+    h.key("ctrl+shift+r");
+    wait_history(&mut h, &["(exit 3)"]);
+    let search = history_search(h.core()).expect("the search");
+    let scopes = search.scope_labels();
+    assert!(scopes[0].1, "still the project: {scopes:?}");
+    assert!(!search.hints()[1].contains("previous"), "it has no key");
+    h.key("escape");
     h.edit_config("");
 
     // Deleting takes the key twice.
@@ -10239,6 +10267,71 @@ fn wt_merge_brings_the_commits_over_and_leaves_no_worktree_or_branch() {
         assert_eq!(repo.branches("repo"), ["main"], "{strategy}: {out}");
         assert!(!repo.at(&repo.wt("feat")).exists());
     }
+}
+
+#[test]
+fn wt_merge_dry_run_says_how_the_config_merges_and_changes_nothing() {
+    for strategy in ["rebase", "squash", "merge"] {
+        let repo = WtRepo::new(&format!("[worktree]\nmerge_strategy = \"{strategy}\"\n"));
+        repo.ok("repo", &["add", "feat", "--headless"]);
+        let feat = repo.wt("feat");
+        repo.commit(&feat, "new", "from feat\n");
+        repo.commit(&feat, "more", "from feat\n");
+        repo.commit("repo", "other", "meanwhile\n");
+        let state = || {
+            ["repo", feat.as_str()].map(|dir| {
+                let status = repo.git(dir, &["status", "--porcelain", "--branch"]);
+                (repo.git(dir, &["rev-parse", "HEAD"]), status)
+            })
+        };
+        let before = state();
+        // From inside the worktree, as the `/iskra:merge` skill asks.
+        let out = repo.ok(&feat, &["merge", "--dry-run"]);
+        let said = format!("would merge `feat` into `main` ({strategy}) in ");
+        assert!(out.contains(&said), "{strategy}: {out}");
+        assert_eq!(state(), before, "{strategy}");
+        assert_eq!(repo.branches("repo"), ["feat", "main"], "{strategy}");
+
+        // Without a flag, the merge is the one it announced.
+        let out = repo.ok("repo", &["merge", "feat"]);
+        let said = format!("merged `feat` into `main` ({strategy}) in ");
+        assert!(out.contains(&said), "{strategy}: {out}");
+        let subjects = repo.git("repo", &["log", "--format=%s", "-n", "3", "--first-parent"]);
+        let expected = match strategy {
+            "rebase" => "change more\nchange new\nchange other",
+            _ => "Merge branch 'feat'\nchange other\nchange file",
+        };
+        assert_eq!(subjects, expected, "{strategy}");
+        let parents = repo.git("repo", &["log", "--format=%p", "-n", "1"]);
+        let merge_commit = parents.split_whitespace().count() == 2;
+        assert_eq!(merge_commit, strategy == "merge", "{strategy}");
+    }
+}
+
+#[test]
+fn wt_merge_dry_run_refuses_what_the_merge_would_refuse() {
+    let repo = WtRepo::new("[worktree]\nmerge_strategy = \"squash\"\n");
+    repo.ok("repo", &["add", "feat", "--headless"]);
+    let feat = repo.wt("feat");
+    repo.commit(&feat, "file", "feat's\n");
+    repo.commit("repo", "file", "main's\n");
+    let (ok, out) = repo.run(&feat, &["merge", "--dry-run"]);
+    assert!(!ok && out.contains("conflicts in file"), "{out}");
+    assert!(out.contains("Merge `main` into `feat`"), "{out}");
+
+    // Resolved in the worktree of the branch, as the message says, it can go ahead.
+    repo.git(&feat, &["merge", "-q", "-s", "ours", "main"]);
+    let out = repo.ok(&feat, &["merge", "--dry-run"]);
+    assert!(
+        out.contains("would merge `feat` into `main` (squash)"),
+        "{out}"
+    );
+    // A flag still decides against the config.
+    let out = repo.ok(&feat, &["merge", "--dry-run", "--merge"]);
+    assert!(
+        out.contains("would merge `feat` into `main` (merge)"),
+        "{out}"
+    );
 }
 
 #[test]

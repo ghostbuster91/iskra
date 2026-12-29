@@ -204,6 +204,7 @@ return {
     scope = "project",
     keys = {
       scope = "ctrl+r",
+      prev_scope = "ctrl+shift+r",
       failed = "alt+f",
       every_run = "alt+e",
       split = "alt+s",

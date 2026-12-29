@@ -709,38 +709,46 @@ pub struct HistorySearchConfig {
     pub keys: HistoryKeys,
 }
 
-/// The keys of a search. The others are those of every prompt.
+/// The keys of a search. The others are those of every prompt. One has no key when the config
+/// gave its default to another.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HistoryKeys {
-    pub scope: KeyChord,
-    pub failed: KeyChord,
-    pub every_run: KeyChord,
-    pub split: KeyChord,
-    pub output: KeyChord,
-    pub copy: KeyChord,
-    pub delete: KeyChord,
+    /// To the next scope, and around to the first.
+    pub scope: Option<KeyChord>,
+    /// The other way.
+    pub prev_scope: Option<KeyChord>,
+    pub failed: Option<KeyChord>,
+    pub every_run: Option<KeyChord>,
+    pub split: Option<KeyChord>,
+    pub output: Option<KeyChord>,
+    pub copy: Option<KeyChord>,
+    pub delete: Option<KeyChord>,
 }
 
 impl Default for HistorySearchConfig {
     fn default() -> Self {
-        let chord = |ctrl: bool, key: &'static str| KeyChord {
-            mods: ModSpec {
-                ctrl,
-                alt: !ctrl,
-                ..ModSpec::default()
-            },
-            key,
+        let chord = |ctrl: bool, shift: bool, key: &'static str| {
+            Some(KeyChord {
+                mods: ModSpec {
+                    ctrl,
+                    alt: !ctrl,
+                    shift,
+                    ..ModSpec::default()
+                },
+                key,
+            })
         };
         Self {
             scope: HistoryScope::Project,
             keys: HistoryKeys {
-                scope: chord(true, "r"),
-                failed: chord(false, "f"),
-                every_run: chord(false, "e"),
-                split: chord(false, "s"),
-                output: chord(false, "o"),
-                copy: chord(false, "c"),
-                delete: chord(false, "d"),
+                scope: chord(true, false, "r"),
+                prev_scope: chord(true, true, "r"),
+                failed: chord(false, false, "f"),
+                every_run: chord(false, false, "e"),
+                split: chord(false, false, "s"),
+                output: chord(false, false, "o"),
+                copy: chord(false, false, "c"),
+                delete: chord(false, false, "d"),
             },
         }
     }
@@ -849,7 +857,7 @@ pub enum ConfigAction {
     ReviewAgentCross,
     /// Hand its task to another agent (picker for the target).
     HandoffAgent,
-    /// Ask the focused worktree's agent to commit, rebase and merge it (`/iskra:merge`).
+    /// Ask the focused worktree's agent to commit and merge it (`/iskra:merge`).
     FinishWorktree,
     SessionSwitcher,
     /// Open the project directory picker to switch to or create a project session.
@@ -2384,19 +2392,21 @@ fn parse_history_keys(
     out: &mut HistoryKeys,
     warnings: &mut Vec<String>,
 ) {
+    // Each with whether the config set it.
+    let mut keys = [
+        ("scope", &mut out.scope, false),
+        ("prev_scope", &mut out.prev_scope, false),
+        ("failed", &mut out.failed, false),
+        ("every_run", &mut out.every_run, false),
+        ("split", &mut out.split, false),
+        ("output", &mut out.output, false),
+        ("copy", &mut out.copy, false),
+        ("delete", &mut out.delete, false),
+    ];
     for (k, v) in tbl {
-        let slot = match k.as_str() {
-            "scope" => &mut out.scope,
-            "failed" => &mut out.failed,
-            "every_run" => &mut out.every_run,
-            "split" => &mut out.split,
-            "output" => &mut out.output,
-            "copy" => &mut out.copy,
-            "delete" => &mut out.delete,
-            other => {
-                warnings.push(format!("unknown key `history.keys.{other}`"));
-                continue;
-            }
+        let Some((_, slot, set)) = keys.iter_mut().find(|(name, ..)| name == k) else {
+            warnings.push(format!("unknown key `history.keys.{k}`"));
+            continue;
         };
         match v.as_str().map(parse_key_chord) {
             // Every prompt has them.
@@ -2408,26 +2418,29 @@ fn parse_history_keys(
                 "`history.keys.{k}`: {} types into the search; add Ctrl or Alt",
                 chord.display_label()
             )),
-            Some(Ok(chord)) => *slot = chord,
+            Some(Ok(chord)) => {
+                **slot = Some(chord);
+                *set = true;
+            }
             Some(Err(e)) => warnings.push(format!("`history.keys.{k}`: {e}")),
             None => warnings.push(format!("`history.keys.{k}` must be a string")),
         }
     }
-    let all = [
-        ("scope", &out.scope),
-        ("failed", &out.failed),
-        ("every_run", &out.every_run),
-        ("split", &out.split),
-        ("output", &out.output),
-        ("copy", &out.copy),
-        ("delete", &out.delete),
-    ];
-    for (i, (name, chord)) in all.iter().enumerate() {
-        if let Some((first, _)) = all[..i].iter().find(|(_, other)| other == chord) {
+    // A chord is one key's: one the config set before one left at its default, then the first.
+    for i in 0..keys.len() {
+        let (name, set) = (keys[i].0, keys[i].2);
+        let Some(chord) = keys[i].1.clone() else {
+            continue;
+        };
+        let winner = keys.iter().enumerate().find(|(j, (_, other, other_set))| {
+            other.as_ref() == Some(&chord) && (!*other_set, *j) < (!set, i)
+        });
+        if let Some((_, (winner, ..))) = winner {
             warnings.push(format!(
-                "`history.keys.{name}`: {} is `{first}` already",
+                "`history.keys.{name}`: {} is `{winner}` already, so `{name}` has no key",
                 chord.display_label()
             ));
+            *keys[i].1 = None;
         }
     }
 }
@@ -3479,8 +3492,10 @@ R = "set_session_cwd"
         assert!(!back.history.enabled);
         assert_eq!(cfg.history_search.scope, HistoryScope::Session);
         let keys = &cfg.history_search.keys;
-        assert_eq!(keys.failed.display_label(), "Ctrl+x");
-        assert_eq!(keys.scope.display_label(), "Ctrl+r");
+        let label = |key: &Option<KeyChord>| key.as_ref().map(KeyChord::display_label);
+        assert_eq!(label(&keys.failed).as_deref(), Some("Ctrl+x"));
+        assert_eq!(label(&keys.scope).as_deref(), Some("Ctrl+r"));
+        assert_eq!(label(&keys.prev_scope).as_deref(), Some("Ctrl+Shift+r"));
         assert_eq!(back.history.ignore, ["*--password*"]);
         assert!(Config::default().history.enabled, "on by default");
 
@@ -3497,10 +3512,6 @@ R = "set_session_cwd"
             ("failed = \"f5\"\ncopy = \"ctrl+y\"", None),
             ("failed = \"alt+e\"\nevery_run = \"alt+f\"", None),
             (
-                "failed = \"alt+e\"",
-                Some("`history.keys.every_run`: Alt+e is `failed` already"),
-            ),
-            (
                 "copy = \"y\"",
                 Some("`history.keys.copy`: y types into the search"),
             ),
@@ -3514,9 +3525,43 @@ R = "set_session_cwd"
                 "{warnings:?}"
             );
             // One that types stays what it was.
-            let copy = cfg.history_search.keys.copy.display_label();
+            let copy = cfg.history_search.keys.copy.expect("a key").display_label();
             assert_eq!(copy == "Alt+c", !keys.contains("ctrl+y"), "{copy}");
         }
+    }
+
+    #[test]
+    fn a_key_of_the_history_search_takes_its_chord_from_a_default() {
+        let labels = |toml: &str| {
+            let toml = format!("[history.keys]\n{toml}\n");
+            let (cfg, warnings) = Config::parse_toml(&toml).expect("parse");
+            let keys = cfg.history_search.keys;
+            let label = |key: Option<KeyChord>| key.map(|chord| chord.display_label());
+            let (failed, every_run) = (label(keys.failed), label(keys.every_run));
+            (label(keys.prev_scope), failed, every_run, warnings)
+        };
+
+        // Whichever of the two the search asks about first.
+        let (prev_scope, failed, _, warnings) = labels("failed = \"ctrl+shift+r\"");
+        assert_eq!(failed.as_deref(), Some("Ctrl+Shift+r"));
+        assert_eq!(prev_scope, None);
+        let told = "`history.keys.prev_scope`: Ctrl+Shift+r is `failed` already";
+        assert_eq!(warnings, [format!("{told}, so `prev_scope` has no key")]);
+        let (_, failed, every_run, warnings) = labels("failed = \"alt+e\"");
+        assert_eq!(failed.as_deref(), Some("Alt+e"));
+        assert_eq!(every_run, None);
+        assert!(warnings[0].contains("`history.keys.every_run`: Alt+e is `failed` already"));
+        let (_, failed, every_run, warnings) = labels("every_run = \"alt+f\"");
+        assert_eq!(every_run.as_deref(), Some("Alt+f"));
+        assert_eq!(failed, None);
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+
+        // Of two the config set to the same, the first keeps it.
+        let (prev_scope, failed, _, warnings) =
+            labels("failed = \"ctrl+shift+r\"\nprev_scope = \"ctrl+shift+r\"");
+        assert_eq!(prev_scope.as_deref(), Some("Ctrl+Shift+r"));
+        assert_eq!(failed, None);
+        assert!(warnings[0].contains("`history.keys.failed`: Ctrl+Shift+r is `prev_scope`"));
     }
 
     #[test]

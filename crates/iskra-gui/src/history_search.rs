@@ -384,6 +384,7 @@ impl HistorySearch {
         let keys = &self.keys;
         let commands = [
             &keys.scope,
+            &keys.prev_scope,
             &keys.failed,
             &keys.every_run,
             &keys.split,
@@ -391,16 +392,25 @@ impl HistorySearch {
             &keys.copy,
             &keys.delete,
         ];
-        commands.iter().any(|chord| matches_chord(chord, key, mods))
+        commands
+            .into_iter()
+            .any(|chord| is_pressed(chord, key, mods))
     }
 
     pub fn handle_key(&mut self, key: Key, utf8: Option<&str>, mods: &InputMods) -> HistoryKey {
         self.notice = None;
         let deleting = std::mem::take(&mut self.deleting);
-        let pressed = |chord: &KeyChord| matches_chord(chord, key, mods);
-        if pressed(&self.keys.scope) {
+        let pressed = |chord: &Option<KeyChord>| is_pressed(chord, key, mods);
+        let step = if pressed(&self.keys.scope) {
+            Some(1)
+        } else if pressed(&self.keys.prev_scope) {
+            Some(self.scopes.len() - 1)
+        } else {
+            None
+        };
+        if let Some(step) = step {
             let at = self.scopes.iter().position(|s| *s == self.scope);
-            let next = at.map_or(0, |i| (i + 1) % self.scopes.len());
+            let next = at.map_or(0, |i| (i + step) % self.scopes.len());
             self.scope = self.scopes[next];
             self.ask_anew(false);
             return HistoryKey::Changed;
@@ -502,7 +512,7 @@ impl HistorySearch {
         };
         let entry = &row.entry;
         let text = entry.text.clone();
-        let pressed = |chord: &KeyChord| matches_chord(chord, key, mods);
+        let pressed = |chord: &Option<KeyChord>| is_pressed(chord, key, mods);
         if pressed(&self.keys.copy) {
             return Ok(Some(HistoryCommand::Copy(text)));
         }
@@ -526,7 +536,8 @@ impl HistorySearch {
         self.deleting = Some(text);
         // The selection must not move to another entry between the two presses.
         self.moved = true;
-        let again = self.keys.delete.display_label();
+        let again = self.keys.delete.as_ref().map(KeyChord::display_label);
+        let again = again.unwrap_or_default();
         self.notice = Some(format!("{again} again deletes every run of this command"));
         Ok(None)
     }
@@ -642,9 +653,13 @@ impl HistorySearch {
 
     /// The keys for the selected entry, and those for the list.
     pub fn hints(&self) -> [String; 2] {
-        let hint = |chord: &KeyChord, what: &str| format!("{} {what}", chord.display_label());
+        // One without a key is not named.
+        let hint = |chord: &Option<KeyChord>, what: &str| {
+            let chord = chord.as_ref()?;
+            Some(format!("{} {what}", chord.display_label()))
+        };
         let keys = &self.keys;
-        let mut entry = vec!["Enter use".to_string()];
+        let mut entry = vec![Some("Enter use".to_string())];
         if let Some(row) = self.selected_row() {
             let local = self.is_local(row);
             if local && row.entry.output.is_some() {
@@ -666,11 +681,16 @@ impl HistorySearch {
         let failed = if self.failed { "all" } else { "failed only" };
         let list = [
             hint(&keys.scope, "next scope"),
+            hint(&keys.prev_scope, "previous"),
             hint(&keys.failed, failed),
             hint(&keys.every_run, every_run),
-            "Esc cancel".to_string(),
+            Some("Esc cancel".to_string()),
         ];
-        [entry.join(" · "), list.join(" · ")]
+        let line = |hints: &[Option<String>]| {
+            let hints: Vec<&str> = hints.iter().flatten().map(String::as_str).collect();
+            hints.join(" · ")
+        };
+        [line(&entry), line(&list)]
     }
 
     /// What to say in place of rows.
@@ -681,6 +701,13 @@ impl HistorySearch {
             "Searching…"
         }
     }
+}
+
+/// Whether the key press is the chord of a key of the search that has one.
+fn is_pressed(chord: &Option<KeyChord>, key: Key, mods: &InputMods) -> bool {
+    chord
+        .as_ref()
+        .is_some_and(|chord| matches_chord(chord, key, mods))
 }
 
 /// How many cells `text` takes.
