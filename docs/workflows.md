@@ -870,7 +870,7 @@ scope = "pane"   # default "window"
 
 Hold `Ctrl` (`[mouse] link_modifier`) over a link and it is underlined, with what a click opens in
 the bottom bar; the click opens it. Hint `OPEN` does the same from the keyboard. Both go through
-`[open]` (see *Opening files and links* below). By default the desktop's handler (`xdg-open`) gets `http`, `https`, `ftp`, `ftps`,
+`[open]` (see *Opening files and links* below). By default the desktop's handler (`xdg-open`, or `open` on macOS) gets `http`, `https`, `ftp`, `ftps`,
 `mailto` and `file` addresses, on the machine the window is on. An address with another scheme
 (`s3://`, `vscode://`) is a link when a rule or `default_uri` takes it. When it fails, a toast says so and
 the address goes on the clipboard. An address with any other scheme (`javascript:`, an

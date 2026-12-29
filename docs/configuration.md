@@ -190,7 +190,7 @@ A `run` rule starts its program on the host of the pane, which may not have it: 
   - `editor`: a pane of the tab serving `open` (such as Neovim with `iskra-follow.lua`), then a Neovim running in the tab, then `[editor]` in a new pane.
   - `editor_spawn`: `[editor]` in a new pane straight away.
   - `cd`: `cd` at the prompt of the pane it was opened from (a hint's origin), or a new shell in the directory when that pane is busy.
-  - `desktop`: `xdg-open`, for the address schemes above only, and only for files of the window's own machine.
+  - `desktop`: `xdg-open` (`open` on macOS), for the address schemes above only, and only for files of the window's own machine.
   - `yank`: copies the target.
   The placement keys apply to the pane a built-in starts.
 - `rpc = "open"` calls a method of a pane in the tab that serves it ([ADR-0030](adr/0030-pane-structured-state-and-rpc.md)), with `{ path, line, col, uri, kind }`. As a table: `{ method = "open", scope = "session", fallback = { use = "editor_spawn" } }`.

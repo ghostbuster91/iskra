@@ -35,7 +35,6 @@ zbus = "5.19"
 
 # The AppKit shell (`src/macos/`, ADR-0040).
 [target.'cfg(target_os = "macos")'.dependencies]
-iskra-os.workspace = true
 objc2 = "0.6"
 # Only the classes the shell touches; the defaults bind every framework AppKit mentions.
 objc2-app-kit = { version = "0.3", default-features = false, features = [

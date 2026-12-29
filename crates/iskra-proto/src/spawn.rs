@@ -643,6 +643,8 @@ mod tests {
         );
     }
 
+    // The stand-in for the server reads `/proc`, as only a system with systemd has to.
+    #[cfg(target_os = "linux")]
     #[test]
     fn scoped_spawn_passes_flags_detaches_session_and_runs_server() {
         let tmp = TempDir::new("scoped");
