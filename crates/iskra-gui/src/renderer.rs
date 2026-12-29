@@ -6,7 +6,6 @@
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
-use std::ptr::NonNull;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
@@ -21,9 +20,7 @@ use iskra_proto::{
 use iskra_vt::{
     Cell, CellWidth, CursorStyle, Frame, ROW_DECOR_BG, ROW_DECOR_LINE, Rgb, UnderlineStyle,
 };
-use raw_window_handle::{
-    RawDisplayHandle, RawWindowHandle, WaylandDisplayHandle, WaylandWindowHandle,
-};
+use raw_window_handle::{RawDisplayHandle, RawWindowHandle};
 use wgpu::util::DeviceExt;
 
 use crate::box_drawing::light_stroke;
@@ -607,23 +604,17 @@ fn catch_quietly<T>(f: impl FnOnce() -> T) -> Option<T> {
 
 impl GpuRenderer {
     /// # Safety
-    /// `display_ptr` and `surface_ptr` must remain valid until `GpuRenderer` is dropped.
+    /// The display and window the handles name (a `wl_display` and a `wl_surface`) must remain
+    /// valid until `GpuRenderer` is dropped.
     ///
     /// # Errors
     /// No driver can draw to the window. After a GPU reset that can be so for a while.
     pub unsafe fn new(
-        display_ptr: *mut std::ffi::c_void,
-        surface_ptr: *mut std::ffi::c_void,
+        raw_display_handle: RawDisplayHandle,
+        raw_window_handle: RawWindowHandle,
         width: u32,
         height: u32,
     ) -> Result<Self, String> {
-        let raw_display_handle = RawDisplayHandle::Wayland(WaylandDisplayHandle::new(
-            NonNull::new(display_ptr).expect("non-null wl_display"),
-        ));
-        let raw_window_handle = RawWindowHandle::Wayland(WaylandWindowHandle::new(
-            NonNull::new(surface_ptr).expect("non-null wl_surface"),
-        ));
-
         // One backend per `wgpu::Instance`, Vulkan first. An instance asked for both sets up EGL
         // even when Vulkan works, and `wgpu-hal` panics there when `libEGL` has no driver behind
         // it (a Nix build on another distro with only Vulkan drivers wired up).
