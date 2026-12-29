@@ -2192,6 +2192,50 @@ fn the_wheel_scrolls_back_and_forward() {
 }
 
 #[test]
+fn enter_only_takes_a_scrolled_back_pane_to_the_bottom() {
+    let mut h = Harness::start("enter_only_takes_a_scrolled_back_pane_to_the_bottom");
+    h.type_text("seq 1 300\n");
+    h.wait_line("300");
+    let pane = h.core().focused_pane.expect("a pane");
+    let (row, col) = h.locate_line("300");
+    let scrolled_back = move |core: &super::AppCore| {
+        let sb = core.pane_scrollbars.get(&pane)?;
+        Some(sb.offset + sb.len < sb.total)
+    };
+
+    // A command waits on the prompt while its pane is read further up. Enter, held long
+    // enough to repeat once the view is back, does not run it.
+    h.type_text("echo sent-$((40+2))");
+    h.wait_screen("the command on the prompt", |screen| {
+        screen.contains("echo sent-$((40+2))")
+    });
+    h.scroll(row, col, -5);
+    h.wait_until("the view back in the scrollback", |core, _| {
+        scrolled_back(core)?.then_some(())
+    });
+    h.hold_key("enter");
+    h.wait_until("the bottom of the pane", |core, _| {
+        (!scrolled_back(core)?).then_some(())
+    });
+    // So what is typed next is still part of that command, and Enter runs it now.
+    h.type_text("-more\n");
+    h.wait_line("sent-42-more");
+
+    // Every other key is typing: it takes the view back, and the Enter after it is sent, also
+    // before the window has heard that it is at the bottom.
+    h.type_text("echo ahead-4");
+    h.wait_screen("the next command on the prompt", |screen| {
+        screen.contains("echo ahead-4")
+    });
+    h.scroll(row, col, -5);
+    h.wait_until("the view back in the scrollback again", |core, _| {
+        scrolled_back(core)?.then_some(())
+    });
+    h.keys_in_one_turn(&["3", "enter"]);
+    h.wait_line("ahead-43");
+}
+
+#[test]
 fn a_slow_touchpad_scrolls_too() {
     let mut h = Harness::start("a_slow_touchpad_scrolls_too");
     h.type_text("seq 1 300\n");

@@ -35,8 +35,8 @@ use iskra_proto::{
     WireUiPromptKind, WireUiPromptResult, WireViewport, check_pane_env,
 };
 use iskra_vt::{
-    DirtyFrame, ExtractMode, KeyAction, KeyInput, KittyGraphicsOptions, MarkId, Terminal,
-    TerminalEvent, Theme, TurnMessage,
+    DirtyFrame, ExtractMode, Key, KeyAction, KeyInput, KittyGraphicsOptions, MarkId, Mods,
+    Terminal, TerminalEvent, Theme, TurnMessage,
 };
 
 use crate::commands::{PaneCommands, SentTimes};
@@ -801,6 +801,10 @@ struct ClientConn {
     watched: Vec<PaneId>,
     /// The panes this client scrolled into the history of. It follows every other pane.
     scrolled: HashMap<PaneId, ScrolledView>,
+    /// The Enter that took this client back to the bottom of a pane and was not sent to it
+    /// (`enter_only_returns`), while it is down: its repeats and its release are not the
+    /// pane's either.
+    returning_enter: Option<Key>,
     /// Per-pane output listings requested by this client (`WireRequest::ListCommandOutputs`),
     /// so concurrent readers (`iskra turns`, GUI Output History) don't clobber each other.
     listed_outputs: HashMap<PaneId, ListedOutputs>,
@@ -1179,6 +1183,7 @@ impl ServerState {
                 event_sub: None,
                 watched: Vec::new(),
                 scrolled: HashMap::new(),
+                returning_enter: None,
                 listed_outputs: HashMap::new(),
                 in_flight_frame: None,
                 blocked_since: None,
@@ -2279,7 +2284,10 @@ impl ServerState {
             }
             ClientMsg::KeyInput { pane, event } => {
                 let pane = self.typed_into(client_id, pane);
-                self.write_key(client_id, pane, &wire_to_key_input(&event));
+                let input = wire_to_key_input(&event);
+                if !self.enter_only_returns(client_id, pane, &input) {
+                    self.write_key(client_id, pane, &input);
+                }
             }
             ClientMsg::SendKeys { pane, keys } => {
                 let reply = match self.send_keys(client_id, pane, &keys) {
@@ -4785,6 +4793,62 @@ impl ServerState {
                 }
             }
         }
+    }
+
+    /// Whether `input` is an Enter that only takes `client_id` back to the bottom of `pane`,
+    /// and is not sent to it. That is Enter alone from a client reading the pane's history:
+    /// it was not shown the prompt, so what is on it is not for sending. Every other key is
+    /// typing, Enter with a modifier too, and goes to the pane (`write_key`). The repeats and
+    /// the release of an Enter that was kept are kept as well: held down, it would be sent as
+    /// soon as the client is at the bottom.
+    fn enter_only_returns(
+        &mut self,
+        client_id: ClientId,
+        pane: PaneId,
+        input: &KeyInput<'_>,
+    ) -> bool {
+        const TYPING_MODS: u16 = Mods::SHIFT.0 | Mods::CTRL.0 | Mods::ALT.0 | Mods::SUPER.0;
+        let Some(client) = self.clients.get_mut(&client_id) else {
+            return false;
+        };
+        if input.action != KeyAction::Press {
+            if client.returning_enter != Some(input.key) {
+                return false;
+            }
+            if input.action == KeyAction::Release {
+                client.returning_enter = None;
+            }
+            return true;
+        }
+        client.returning_enter = None;
+        let enter_alone = matches!(input.key, Key::Enter | Key::NumpadEnter)
+            && input.mods.0 & TYPING_MODS == 0
+            && !input.composing;
+        if !enter_alone || !self.reads_history(client_id, pane) {
+            return false;
+        }
+        self.scroll_client_view(client_id, pane, ScrollTo::Bottom);
+        if let Some(client) = self.clients.get_mut(&client_id) {
+            client.returning_enter = Some(input.key);
+        }
+        true
+    }
+
+    /// Whether `client_id` is shown rows above the live screen of `pane_id`: it scrolled there
+    /// and there is still history to be in. A view held for copy mode does not count.
+    fn reads_history(&mut self, client_id: ClientId, pane_id: PaneId) -> bool {
+        if self.scrolled_views == 0 {
+            return false;
+        }
+        let (Some(pane), Some(client)) = (
+            self.panes.get_mut(&pane_id),
+            self.clients.get_mut(&client_id),
+        ) else {
+            return false;
+        };
+        client.scrolled.get_mut(&pane_id).is_some_and(|view| {
+            view.hold == Hold::Free && view.place(&mut pane.terminal) != ViewPlace::Gone
+        })
     }
 
     /// Encode `event` with `pane`'s live keyboard modes and write it to the PTY. `client_id`,
