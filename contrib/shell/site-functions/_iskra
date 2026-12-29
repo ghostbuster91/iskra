@@ -109,6 +109,7 @@ _iskra_wt() {
             '(--rebase --squash)--merge[create a merge commit]' \
             '--into[branch to merge into]:branch:_iskra_branches' \
             '--keep[keep the worktree afterwards]' \
+            '--dry-run[say what would be merged, and how, without doing it]' \
             '1:worktree:_iskra_linked_worktrees'
           ;;
         finish)

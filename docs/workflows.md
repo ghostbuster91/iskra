@@ -1108,6 +1108,7 @@ iskra wt list --json
 iskra wt open feat-auth
 iskra wt close feat-auth
 iskra wt merge feat-auth --rebase
+iskra wt merge feat-auth --dry-run   # say what would be merged, and how, without doing it
 iskra wt remove feat-auth --force
 iskra wt path feat-auth
 ```
@@ -1158,7 +1159,7 @@ iskra wt list                    # forks show ⑂ <branch>@<sha>
 iskra review                     # --agent codex, --scope worktree|staged|branch
 
 # Merge a fork back (see "Merging a fork" below)
-iskra wt finish fork-iskra-1     # ask its agent to /iskra:merge: commit, rebase, merge, clean up
+iskra wt finish fork-iskra-1     # ask its agent to /iskra:merge: commit, merge, clean up
 iskra wt merge fork-iskra-1      # or do the mechanical merge yourself
 
 # Hand the task to another agent with a brief (recent turns, git state, or screen tail)
@@ -1189,8 +1190,11 @@ branch is recorded like a fork's, so `Ctrl+b M` / `iskra wt merge` merge it back
 
 As in workmux, the agent does the part that needs judgement and the CLI does the mechanics.
 `iskra wt finish` (or `Ctrl+b M`) types `/iskra:merge` into the worktree's Claude Code pane. The skill
-commits everything with a real message, rebases onto the base branch (resolving conflicts, asking you
-if unsure), and runs `iskra wt merge --rebase`, which:
+commits everything with a real message and asks `iskra wt merge --dry-run` how the branch is merged:
+by `[worktree] merge_strategy` (`rebase`, `squash` or `merge`), as when you run `iskra wt merge`
+without a flag. With `rebase` it rebases onto the base branch. With `squash` or `merge` it leaves the
+commits as they are, and merges the base branch into the fork only when the two conflict. Either way
+it resolves the conflicts, asking you if unsure. Then it runs `iskra wt merge`, which:
 
 - merges into the branch the worktree was made from (`git config branch.<fork>.iskra-base`, written
   by `iskra fork --wt` and `iskra wt add`), else `[worktree] base_branch`, else the branch the main

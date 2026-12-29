@@ -860,7 +860,7 @@ pub enum ConfigAction {
     ReviewAgentCross,
     /// Hand its task to another agent (picker for the target).
     HandoffAgent,
-    /// Ask the focused worktree's agent to commit, rebase and merge it (`/iskra:merge`).
+    /// Ask the focused worktree's agent to commit and merge it (`/iskra:merge`).
     FinishWorktree,
     SessionSwitcher,
     /// Open the project directory picker to switch to or create a project session.

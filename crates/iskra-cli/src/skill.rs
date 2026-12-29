@@ -216,6 +216,20 @@ mod tests {
         assert!(SUPERVISE.starts_with("---\nname: supervise\ndescription: "));
     }
 
+    /// The `/iskra:merge` skill leaves the merge itself to `iskra wt merge`.
+    const MERGE: &str = include_str!("../../../contrib/claude-plugin/skills/merge/SKILL.md");
+
+    #[test]
+    fn merge_skill_commands_match_cli_usage() {
+        let problems = drift(MERGE, &all_entries());
+        assert!(
+            problems.is_empty(),
+            "skills/merge/SKILL.md is out of sync with the CLI usage:\n  {}",
+            problems.join("\n  ")
+        );
+        assert!(MERGE.starts_with("---\nname: merge\ndescription: "));
+    }
+
     #[test]
     fn skill_shows_enough_commands_to_be_checked() {
         let count: usize = code_segments(SKILL)

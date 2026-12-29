@@ -10257,6 +10257,71 @@ fn wt_merge_brings_the_commits_over_and_leaves_no_worktree_or_branch() {
 }
 
 #[test]
+fn wt_merge_dry_run_says_how_the_config_merges_and_changes_nothing() {
+    for strategy in ["rebase", "squash", "merge"] {
+        let repo = WtRepo::new(&format!("[worktree]\nmerge_strategy = \"{strategy}\"\n"));
+        repo.ok("repo", &["add", "feat", "--headless"]);
+        let feat = repo.wt("feat");
+        repo.commit(&feat, "new", "from feat\n");
+        repo.commit(&feat, "more", "from feat\n");
+        repo.commit("repo", "other", "meanwhile\n");
+        let state = || {
+            ["repo", feat.as_str()].map(|dir| {
+                let status = repo.git(dir, &["status", "--porcelain", "--branch"]);
+                (repo.git(dir, &["rev-parse", "HEAD"]), status)
+            })
+        };
+        let before = state();
+        // From inside the worktree, as the `/iskra:merge` skill asks.
+        let out = repo.ok(&feat, &["merge", "--dry-run"]);
+        let said = format!("would merge `feat` into `main` ({strategy}) in ");
+        assert!(out.contains(&said), "{strategy}: {out}");
+        assert_eq!(state(), before, "{strategy}");
+        assert_eq!(repo.branches("repo"), ["feat", "main"], "{strategy}");
+
+        // Without a flag, the merge is the one it announced.
+        let out = repo.ok("repo", &["merge", "feat"]);
+        let said = format!("merged `feat` into `main` ({strategy}) in ");
+        assert!(out.contains(&said), "{strategy}: {out}");
+        let subjects = repo.git("repo", &["log", "--format=%s", "-n", "3", "--first-parent"]);
+        let expected = match strategy {
+            "rebase" => "change more\nchange new\nchange other",
+            _ => "Merge branch 'feat'\nchange other\nchange file",
+        };
+        assert_eq!(subjects, expected, "{strategy}");
+        let parents = repo.git("repo", &["log", "--format=%p", "-n", "1"]);
+        let merge_commit = parents.split_whitespace().count() == 2;
+        assert_eq!(merge_commit, strategy == "merge", "{strategy}");
+    }
+}
+
+#[test]
+fn wt_merge_dry_run_refuses_what_the_merge_would_refuse() {
+    let repo = WtRepo::new("[worktree]\nmerge_strategy = \"squash\"\n");
+    repo.ok("repo", &["add", "feat", "--headless"]);
+    let feat = repo.wt("feat");
+    repo.commit(&feat, "file", "feat's\n");
+    repo.commit("repo", "file", "main's\n");
+    let (ok, out) = repo.run(&feat, &["merge", "--dry-run"]);
+    assert!(!ok && out.contains("conflicts in file"), "{out}");
+    assert!(out.contains("Merge `main` into `feat`"), "{out}");
+
+    // Resolved in the worktree of the branch, as the message says, it can go ahead.
+    repo.git(&feat, &["merge", "-q", "-s", "ours", "main"]);
+    let out = repo.ok(&feat, &["merge", "--dry-run"]);
+    assert!(
+        out.contains("would merge `feat` into `main` (squash)"),
+        "{out}"
+    );
+    // A flag still decides against the config.
+    let out = repo.ok(&feat, &["merge", "--dry-run", "--merge"]);
+    assert!(
+        out.contains("would merge `feat` into `main` (merge)"),
+        "{out}"
+    );
+}
+
+#[test]
 fn wt_merge_takes_the_branch_when_a_tag_has_its_name() {
     for strategy in ["--rebase", "--squash", "--merge"] {
         let repo = WtRepo::new("");

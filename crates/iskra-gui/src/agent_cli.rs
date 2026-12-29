@@ -52,7 +52,7 @@ pub enum AgentCliKind {
     NewWorktree,
     Review,
     Handoff,
-    /// Ask the worktree's agent to commit, rebase and merge (`iskra wt finish` → `/iskra:merge`).
+    /// Ask the worktree's agent to commit and merge (`iskra wt finish` → `/iskra:merge`).
     FinishWorktree,
 }
 

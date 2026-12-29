@@ -279,6 +279,8 @@ animation_secs = 2.0
 # are expanded, and a relative path starts at the main checkout.
 dir = "../{project}__worktrees"
 default_agent = "claude"
+# How `iskra wt merge` and the `/iskra:merge` skill merge a worktree: "rebase" (then fast-forward),
+# "squash" (one commit) or "merge" (a merge commit).
 merge_strategy = "rebase"
 # base_branch = "main"
 # default_layout = "dev"
