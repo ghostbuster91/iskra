@@ -6507,6 +6507,19 @@ fn ctrl_r_searches_the_history_in_the_window() {
     h.key("ctrl+u");
     h.edit_config("");
 
+    // A key set to what another has by default takes it from that one: here from `prev_scope`.
+    h.edit_config("[history.keys]\nfailed = \"ctrl+shift+r\"\n");
+    h.key("ctrl+r");
+    assert!(history_rows(&mut h).len() > 1);
+    h.key("ctrl+shift+r");
+    wait_history(&mut h, &["(exit 3)"]);
+    let search = history_search(h.core()).expect("the search");
+    let scopes = search.scope_labels();
+    assert!(scopes[0].1, "still the project: {scopes:?}");
+    assert!(!search.hints()[1].contains("previous"), "it has no key");
+    h.key("escape");
+    h.edit_config("");
+
     // Deleting takes the key twice.
     h.type_text("cekout");
     h.key("ctrl+r");

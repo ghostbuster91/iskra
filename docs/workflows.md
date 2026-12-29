@@ -201,6 +201,9 @@ scope = "session"     # "project" (default), "directory", "session", "host" or "
 failed = "ctrl+x"     # also: scope, prev_scope, every_run, split, output, copy, delete
 ```
 
+A key set to what another one has by default takes it from that one, which then has no key until
+it is given one: `failed = "ctrl+shift+r"` leaves `prev_scope` without. The config's warnings say so.
+
 `Ctrl+R` is bound only where zsh has its own default, so fzf, atuin and others keep it. To bind the search
 over them, or to another key, put this at the end of `.zshrc`. The widget is there only in iskra:
 
