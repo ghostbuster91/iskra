@@ -44,6 +44,11 @@ Take the base branch and the strategy from that line.
 
 If it refuses instead:
 
+- It says that the branch this one was made from is already merged, or no longer exists, and tells
+  you to say where to merge with `--into`. Do not choose yourself: ask the user which branch to merge
+  into, offering the ones it names, the first one as the likely answer. Then run
+  `iskra wt merge --dry-run --into <their-choice>`, and pass the same `--into` every time you run
+  `iskra wt merge` below. Without this refusal, never pass `--into`.
 - It says that merging conflicts in some files and tells you to merge the base branch into this
   one. The strategy is then `squash` or `merge`: do that in step 3, with the base branch it names.
 - Anything else: report its message to the user and stop. In particular, if it says the target
@@ -80,8 +85,10 @@ Before this step, tell the user in one or two sentences what is being merged and
 Run:
 
 ```
-iskra wt merge [--keep]
+iskra wt merge [--into <branch>] [--keep]
 ```
+
+`--into` only if the user chose the branch in step 2.
 
 If it refuses, report its message to the user and stop.
 

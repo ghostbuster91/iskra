@@ -10640,6 +10640,116 @@ fn wt_merge_into_the_branch_of_another_worktree_deletes_the_merged_one() {
     assert_eq!(repo.branches("repo"), ["dev", "main"]);
 }
 
+/// `a` made from `main`, with a commit, and `a2` made from `a`, with one more.
+fn repo_with_fork_of_a_fork() -> WtRepo {
+    let repo = WtRepo::new("");
+    repo.ok("repo", &["add", "a", "--headless"]);
+    repo.commit(&repo.wt("a"), "a", "a\n");
+    repo.ok(&repo.wt("a"), &["add", "a2", "--headless"]);
+    repo.commit(&repo.wt("a2"), "a2", "a2\n");
+    repo
+}
+
+#[test]
+fn wt_merge_follows_a_base_that_iskra_merged_and_deleted() {
+    for strategy in ["--rebase", "--squash", "--merge"] {
+        let repo = repo_with_fork_of_a_fork();
+        repo.commit("repo", "other", "meanwhile\n");
+        repo.ok("repo", &["merge", "a", strategy]);
+        let out = repo.ok(&repo.wt("a2"), &["merge", strategy]);
+        assert!(out.contains("merged `a2` into `main`"), "{strategy}: {out}");
+        assert!(repo.read("repo/a2").is_some(), "{strategy}");
+        assert_eq!(repo.branches("repo"), ["main"], "{strategy}");
+    }
+
+    // Merged by hand, and then removed with iskra.
+    let repo = repo_with_fork_of_a_fork();
+    repo.git("repo", &["merge", "-q", "a"]);
+    repo.ok("repo", &["remove", "a"]);
+    let out = repo.ok(&repo.wt("a2"), &["merge"]);
+    assert!(out.contains("merged `a2` into `main`"), "{out}");
+}
+
+#[test]
+fn wt_merge_asks_where_to_when_the_base_is_already_merged() {
+    let by_git: [&[&[&str]]; 4] = [
+        &[&["merge", "-q", "--ff-only", "a"]],
+        &[&["merge", "-q", "--no-ff", "--no-edit", "a"]],
+        &[
+            &["merge", "-q", "--squash", "a"],
+            &["commit", "-qm", "squashed"],
+        ],
+        // As a rebased pull request.
+        &[
+            &["commit", "-q", "--allow-empty", "-m", "meanwhile"],
+            &["cherry-pick", "a"],
+        ],
+    ];
+    for steps in by_git {
+        let repo = repo_with_fork_of_a_fork();
+        for args in steps {
+            repo.git("repo", args);
+        }
+        let a = repo.git("repo", &["rev-parse", "a"]);
+        for args in [&["merge", "--dry-run"][..], &["merge"]] {
+            let (ok, out) = repo.run(&repo.wt("a2"), args);
+            assert!(!ok && out.contains("already merged into `main`"), "{out}");
+            assert!(out.contains("iskra wt merge a2 --into main"), "{out}");
+            assert!(out.contains("`--into a`"), "{out}");
+        }
+        assert_eq!(repo.git("repo", &["rev-parse", "a"]), a, "{steps:?}");
+        // Either answer is taken.
+        let out = repo.ok(&repo.wt("a2"), &["merge", "--dry-run", "--into", "a"]);
+        assert!(out.contains("would merge `a2` into `a`"), "{out}");
+        let out = repo.ok(&repo.wt("a2"), &["merge", "--into", "main"]);
+        assert!(out.contains("merged `a2` into `main`"), "{out}");
+    }
+
+    // Kept after its merge, `a` may go on, and is the base again once it has.
+    let repo = repo_with_fork_of_a_fork();
+    repo.ok("repo", &["merge", "a", "--keep"]);
+    let (ok, out) = repo.run(&repo.wt("a2"), &["merge", "--dry-run"]);
+    assert!(!ok && out.contains("already merged into `main`"), "{out}");
+    repo.commit(&repo.wt("a"), "more", "a\n");
+    let out = repo.ok(&repo.wt("a2"), &["merge", "--dry-run"]);
+    assert!(out.contains("would merge `a2` into `a`"), "{out}");
+
+    // Gone without iskra, which then cannot tell where to.
+    let repo = repo_with_fork_of_a_fork();
+    repo.git(
+        "repo",
+        &[
+            "worktree",
+            "remove",
+            &repo.at(&repo.wt("a")).display().to_string(),
+        ],
+    );
+    repo.git("repo", &["branch", "-q", "-D", "a"]);
+    let (ok, out) = repo.run(&repo.wt("a2"), &["merge"]);
+    assert!(!ok && out.contains("no longer exists"), "{out}");
+    assert!(out.contains("iskra wt merge a2 --into main"), "{out}");
+}
+
+#[test]
+fn wt_merge_into_a_base_without_commits_of_its_own_does_not_ask() {
+    let repo = WtRepo::new("");
+    repo.ok("repo", &["add", "a", "--headless"]);
+    // What is done in `a` is not committed yet, so `main` has all its commits.
+    repo.ok(&repo.wt("a"), &["add", "a2", "--headless"]);
+    repo.commit(&repo.wt("a2"), "a2", "a2\n");
+    repo.commit("repo", "other", "meanwhile\n");
+    let out = repo.ok(&repo.wt("a2"), &["merge"]);
+    assert!(out.contains("merged `a2` into `a`"), "{out}");
+
+    // Nor does one made from `main` while the main checkout is ahead on another branch.
+    repo.git("repo", &["switch", "-q", "-c", "elsewhere"]);
+    repo.commit("repo", "ahead", "x\n");
+    repo.ok("repo", &["add", "b", "--base", "main", "--headless"]);
+    repo.commit(&repo.wt("b"), "b", "b\n");
+    let out = repo.ok(&repo.wt("b"), &["merge", "--dry-run"]);
+    assert!(out.contains("would merge `b` into `main`"), "{out}");
+}
+
 #[test]
 fn a_wt_merge_that_fails_leaves_the_target_as_it_was() {
     let repo = WtRepo::new("");

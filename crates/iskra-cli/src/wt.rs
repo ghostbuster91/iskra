@@ -17,8 +17,9 @@ use iskra_proto::{
 use serde_json::{Value, json};
 
 use crate::git::{
-    branch_exists, current_branch, git_bytes, git_dir, git_ok, git_output, is_ignored,
-    local_branch, merge_conflicts, merge_target, record_merge_target, toplevel,
+    branch_exists, current_branch, default_branch, git_bytes, git_dir, git_output, is_ancestor,
+    is_ignored, is_merged, local_branch, merge_conflicts, merge_target, record_merge_target,
+    retarget_merges, toplevel,
 };
 use crate::{
     AgentLaunch, LayoutTab, env_session, is_agent_command, pane_option, rpc, spawn_layout_tab,
@@ -1437,8 +1438,10 @@ fn cmd_wt_remove(socket: &Path, cwd: &Path, args: &[String]) -> Result<(), Strin
 
     if !keep_branch && let Some(ref br) = wt.branch {
         validate_git_ref(br, "branch")?;
-        let base = merge_target(&main_root, br);
-        delete_branch(&main_root, br, base.as_deref(), force);
+        // `git branch -d` asks about the upstream, or the branch of the main checkout.
+        let merged_into =
+            merge_target(&main_root, br).filter(|base| is_ancestor(&main_root, br, base));
+        delete_branch(&main_root, br, merged_into.as_deref(), force);
     }
 
     println!("removed worktree `{handle}`");
@@ -1448,20 +1451,20 @@ fn cmd_wt_remove(socket: &Path, cwd: &Path, args: &[String]) -> Result<(), Strin
     Ok(())
 }
 
-/// Delete `branch`, whose worktree is gone, with what iskra recorded about it. Without `force` one
-/// with commits that are neither in `target` nor where git looks is kept, which is said.
-fn delete_branch(main_root: &Path, branch: &str, target: Option<&str>, force: bool) {
-    // `git branch -d` asks about the upstream, or the branch of the main checkout.
-    let merged = target.is_some_and(|target| {
-        let [branch, target] = [branch, target].map(|b| format!("refs/heads/{b}"));
-        git_ok(
-            main_root,
-            &["merge-base", "--is-ancestor", &branch, &target],
-        )
-    });
-    let flag = if force || merged { "-D" } else { "-d" };
+/// Delete `branch`, whose worktree is gone, with what iskra recorded about it. The branches made
+/// from it then merge into `merged_into`, which has its work. Without that or `force`, a branch with
+/// commits that are not where git looks is kept, which is said.
+fn delete_branch(main_root: &Path, branch: &str, merged_into: Option<&str>, force: bool) {
+    let flag = if force || merged_into.is_some() {
+        "-D"
+    } else {
+        "-d"
+    };
     match git_output(main_root, &["branch", flag, "--", branch]) {
         Ok(_) => {
+            if let Some(target) = merged_into {
+                retarget_merges(main_root, branch, target);
+            }
             let _ = git_output(
                 main_root,
                 &["update-ref", "-d", &crate::agent::carried_ref(branch)],
@@ -1531,6 +1534,59 @@ impl MergeUndo<'_> {
     }
 }
 
+/// Where `iskra wt merge` merges `branch` without `--into`: the branch it was made from, when
+/// `wt add` or a fork recorded one. When that one is merged itself, or gone, only the user knows
+/// whether `branch` still belongs there, so the error asks for `--into`.
+fn default_merge_target(
+    main_root: &Path,
+    cfg: &WorktreeConfig,
+    handle: &str,
+    branch: &str,
+) -> Result<String, String> {
+    let Some(base) = merge_target(main_root, branch) else {
+        return Ok(cfg
+            .base_branch
+            .clone()
+            .or_else(|| current_branch(main_root))
+            .unwrap_or_else(|| "main".to_string()));
+    };
+    let default = default_branch(main_root);
+    let configured = cfg.base_branch.clone();
+    let trunk = configured
+        .filter(|b| branch_exists(main_root, b))
+        .or_else(|| default.clone());
+    if !branch_exists(main_root, &base) {
+        let into = trunk.as_deref().unwrap_or("<branch>");
+        return Err(format!(
+            "`{base}`, which `{branch}` was made from, no longer exists. Say where to merge \
+             `{branch}`: `iskra wt merge {handle} --into {into}`, or another branch"
+        ));
+    }
+
+    // It may have gone into a branch that is merged by now as well.
+    let mut passed = vec![base.clone()];
+    let mut holder = base.clone();
+    while Some(&holder) != trunk.as_ref() && Some(&holder) != default.as_ref() {
+        let next = merge_target(main_root, &holder)
+            .filter(|b| branch_exists(main_root, b))
+            .or_else(|| trunk.clone());
+        match next {
+            Some(next) if !passed.contains(&next) && is_merged(main_root, &holder, &next) => {
+                passed.push(next.clone());
+                holder = next;
+            }
+            _ => break,
+        }
+    }
+    if holder == base || holder == branch {
+        return Ok(base);
+    }
+    Err(format!(
+        "`{base}`, which `{branch}` was made from, is already merged into `{holder}`. Say where to \
+         merge `{branch}`: `iskra wt merge {handle} --into {holder}`, or `--into {base}`"
+    ))
+}
+
 fn cmd_wt_merge(socket: &Path, cwd: &Path, args: &[String]) -> Result<(), String> {
     let mut target: Option<String> = None;
     let mut strategy_override: Option<MergeStrategy> = None;
@@ -1588,12 +1644,10 @@ fn cmd_wt_merge(socket: &Path, cwd: &Path, args: &[String]) -> Result<(), String
         .branch
         .clone()
         .ok_or_else(|| "worktree has a detached HEAD; cannot merge".to_string())?;
-    // The branch it was made from, when `wt add` or a fork recorded one.
-    let target_branch = into
-        .or_else(|| merge_target(&main_root, &branch))
-        .or(cfg.worktree.base_branch.clone())
-        .or_else(|| current_branch(&main_root))
-        .unwrap_or_else(|| "main".to_string());
+    let target_branch = match into {
+        Some(into) => into,
+        None => default_merge_target(&main_root, &cfg.worktree, &wt.handle(), &branch)?,
+    };
     validate_git_ref(&branch, "branch")?;
     validate_git_ref(&target_branch, "target branch")?;
 
@@ -1806,8 +1860,7 @@ fn cmd_wt_merge(socket: &Path, cwd: &Path, args: &[String]) -> Result<(), String
         let wt_str = wt.path.to_string_lossy().into_owned();
         // Remove the worktree before closing its tab: the merge often runs from inside it.
         git_output(&main_root, &["worktree", "remove", "--", &wt_str])?;
-        let squashed = strategy == MergeStrategy::Squash;
-        delete_branch(&main_root, &branch, Some(&target_branch), squashed);
+        delete_branch(&main_root, &branch, Some(&target_branch), false);
         if let Some(tab) = find_tab_for_handle(&overview, &handle, Some(&wt.path)) {
             tab.close_after_worktree(socket);
         }

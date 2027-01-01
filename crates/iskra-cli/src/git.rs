@@ -159,6 +159,76 @@ pub(crate) fn merge_target(repo: &Path, branch: &str) -> Option<String> {
         .filter(|b| !b.is_empty())
 }
 
+/// The branches made from `gone`, which was merged into `target` and deleted, merge there as well.
+pub(crate) fn retarget_merges(repo: &Path, gone: &str, target: &str) {
+    let all = ["config", "-z", "--get-regexp", r"^branch\..*\.iskra-base$"];
+    // It fails when there are none.
+    let recorded = git_bytes(repo, &all).unwrap_or_default();
+    for entry in recorded.split(|b| *b == 0) {
+        let entry = String::from_utf8_lossy(entry);
+        let Some((key, base)) = entry.split_once('\n') else {
+            continue;
+        };
+        let branch = key
+            .strip_prefix("branch.")
+            .and_then(|k| k.strip_suffix(".iskra-base"));
+        if let Some(branch) = branch
+            && base == gone
+            && branch != target
+            && let Err(e) = record_merge_target(repo, branch, target)
+        {
+            eprintln!("iskra: {e}; use `iskra wt merge --into {target}` for `{branch}`");
+        }
+    }
+}
+
+/// The branch the work of a repository ends up in: what `origin` has as its `HEAD`, else `main` or
+/// `master`.
+pub(crate) fn default_branch(repo: &Path) -> Option<String> {
+    let origin = git_output(
+        repo,
+        &["symbolic-ref", "--quiet", "refs/remotes/origin/HEAD"],
+    );
+    origin
+        .ok()
+        .and_then(|r| r.strip_prefix("refs/remotes/origin/").map(str::to_string))
+        .into_iter()
+        .chain(["main", "master"].map(str::to_string))
+        .find(|b| branch_exists(repo, b))
+}
+
+/// Whether all the commits of `branch` are in `target`.
+pub(crate) fn is_ancestor(repo: &Path, branch: &str, target: &str) -> bool {
+    let [branch, target] = [branch, target].map(|b| format!("refs/heads/{b}"));
+    git_ok(repo, &["merge-base", "--is-ancestor", &branch, &target])
+}
+
+/// Whether the work done on `branch` is in `target`, also as a squash or as rebased commits. A
+/// branch on which nothing was done yet has not been merged, though `target` has its commits.
+pub(crate) fn is_merged(repo: &Path, branch: &str, target: &str) -> bool {
+    let [branch_ref, target_ref] = [branch, target].map(|b| format!("refs/heads/{b}"));
+    if is_ancestor(repo, branch, target) {
+        let args = [
+            "log",
+            "-g",
+            "-1",
+            "--no-show-signature",
+            "--format=%gs",
+            &branch_ref,
+            "--",
+        ];
+        let last = git_output(repo, &args).unwrap_or_default();
+        // The branch as it was made, unless it was made from its own copy on a remote.
+        return !last
+            .strip_prefix("branch: Created from ")
+            .is_some_and(|from| !from.ends_with(&format!("/{branch}")));
+    }
+    // Merging it would change nothing. Before 2.38 git cannot say.
+    let args = ["merge-tree", "--write-tree", &target_ref, &branch_ref];
+    let tree = git_output(repo, &["rev-parse", &format!("{target_ref}^{{tree}}")]);
+    git_output(repo, &args).is_ok_and(|merged| tree == Ok(merged))
+}
+
 /// The changes to tracked files in the checkout `cwd`, staged or not, for [`apply_patch`]. The
 /// options undo what the user's git config may do to `git diff`, which is meant for people.
 pub(crate) fn uncommitted_patch(cwd: &Path) -> Result<Vec<u8>, String> {

@@ -1231,6 +1231,12 @@ it resolves the conflicts, asking you if unsure. Then it runs `iskra wt merge`, 
 - merges into the branch the worktree was made from (`git config branch.<fork>.iskra-base`, written
   by `iskra fork --wt` and `iskra wt add`), else `[worktree] base_branch`, else the branch the main
   checkout is on; `--into` overrides;
+- follows the branch the worktree was made from when that one is merged first. If `iskra wt merge`
+  merged and deleted it, the forks made from it now merge where it went (fork `a2` of `a`, merge `a`
+  into `main`, and `a2` merges into `main`). If it is still there but already merged (`--keep`,
+  `git merge`, a pull request, also squashed or rebased), or was deleted some other way, the merge
+  refuses and names the branches to pass with `--into`; `/iskra:merge` asks you which one. A branch
+  without commits of its own yet does not count as merged;
 - merges in whichever worktree has that branch checked out (the source checkout), not always the main one;
 - refuses before touching anything if the fork has uncommitted changes or no new commits, or if it
   adds a path where the target checkout has files that git ignores (git would replace them silently);
