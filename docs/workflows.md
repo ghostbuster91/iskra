@@ -1047,7 +1047,8 @@ Whether you organize work as **one tab per project** or **one session per projec
 ```toml
 [terminal]
 # Where new tabs start when no explicit directory is given:
-# "session" (default: Session.cwd when set, else focused pane), "pane", or "home".
+# "session" (default: Session.cwd when set, else the focused pane's directory, or the main
+# checkout when that is in a linked git worktree), "pane" (always the focused pane's), or "home".
 new_tab_cwd = "session"
 
 [projects]
@@ -1058,7 +1059,7 @@ git_only = true          # true: only `.git/` repos (skips linked worktrees and 
 ```
 
 - **Open Project picker (`Ctrl+b O`, palette `Session: Open Project…`, action `open_project`):** scans `[projects] dirs` in the background (locally or over `iskra remote`), badges repos that already have a live session, and switches to or creates a session rooted at the chosen project (`Session.cwd`). Typing a name that doesn't match an existing project (or an explicit `~/...` / `/...` path) offers **`+ Create <name>`** to `mkdir -p` the directory and open a new project session immediately. With nothing to list, the picker says why, e.g. that `[projects] dirs` is not set.
-- **Tab vs. split directories:** in a session with a root directory, new tabs (`Ctrl+b c`, sidebar `n`) start at `Session.cwd` (the project root), while splits (`Ctrl+b %` / `"`) stay in the focused pane's directory (e.g. a worktree). A plain session, one without a root, starts in your home directory, and its new tabs open in the focused pane's directory.
+- **Tab vs. split directories:** in a session with a root directory, new tabs (`Ctrl+b c`, sidebar `n`) start at `Session.cwd` (the project root), while splits (`Ctrl+b %` / `"`) stay in the focused pane's directory (e.g. a worktree). A plain session, one without a root, starts in your home directory, and its new tabs open in the focused pane's directory; from a linked git worktree they open at the top of the repository's main checkout. `new_tab_cwd = "pane"` stays in the worktree. A repository that is bare has no main checkout, so there a new tab stays in the worktree too.
 - **Pin or clear a session root anytime:** palette `Session: Set Root Directory (Current Pane)` (`set_session_cwd`) or:
 
 ```bash

@@ -70,7 +70,8 @@ return {
     shell_integration = true,
     -- Open your sessions again when the daemon starts, after a reboot or an upgrade.
     restore_sessions = true,
-    -- "session" (use session root dir when set, else focused pane), "pane", or "home".
+    -- "session" (the session's root dir when set, else the focused pane's, or the main checkout
+    -- when that is in a linked git worktree), "pane" (always the focused pane's), or "home".
     new_tab_cwd = "session",
     -- Closing a tab renumbers the ones left (1, 2, 3 without 2 become 1, 2); false keeps 1, 3.
     renumber_tabs = true,

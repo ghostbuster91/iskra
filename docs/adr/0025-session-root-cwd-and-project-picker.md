@@ -24,6 +24,7 @@ At the same time, directory scanning must never block `iskra-server`'s single-th
 2. **Configurable `new_tab_cwd` policy (`[terminal] new_tab_cwd = "session" | "pane" | "home"`).**
    - Propagated to `iskra-server` through `ServerSettings` / `WireServerConfig` so both `config.toml` and `config.lua` apply it.
    - Default `"session"`: `NewTab` (when no explicit `cwd` is given) starts in `Session.cwd` when set, falling back to the focused pane's cwd.
+     *Amended 2027-01-01: when that cwd is in a linked git worktree, the fallback is the top of the repository's main checkout, so a plain session's new tabs leave the worktree as a project session's do. `"pane"` is the way to stay in it. The daemon reads the worktree's `.git` and `commondir` files, runs no `git`, and does it on a thread it waits 100 ms for, so a dead mount cannot stop the event loop.*
    - `"pane"` always inherits the focused pane's cwd (falling back to `Session.cwd`); `"home"` always starts in `$HOME`.
    - Splits (`SplitPane`) and popups (`OpenPopup`) continue inheriting the target pane's cwd (falling back to `Session.cwd`), so splits inside a worktree tab stay in that worktree.
 
@@ -37,5 +38,5 @@ At the same time, directory scanning must never block `iskra-server`'s single-th
 ## Consequences
 
 - Both tab-per-project and session-per-project workflows are first-class with zero extra overhead when `[projects]` is unset.
-- `iskra-server` remains free of filesystem scanning and git I/O (ADR-0017).
+- `iskra-server` runs no `git` and scans no directories (ADR-0017); for a new tab it only looks up which checkout the focused pane is in.
 - `iskra fork --wt` / `iskra handoff --wt` / `iskra wt add --fork` can fall back to `Session.cwd` when invoked from a non-git tab inside a project session.

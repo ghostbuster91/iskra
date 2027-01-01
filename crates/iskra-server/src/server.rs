@@ -678,6 +678,31 @@ struct SameTabEditors {
     candidates: Vec<WireEditorCandidate>,
 }
 
+/// How long a new tab waits to learn whether the focused pane is in a linked worktree.
+const MAIN_CHECKOUT_TIMEOUT: Duration = Duration::from_millis(100);
+
+/// `dir`, or the main checkout of its repository when it is in a linked worktree.
+///
+/// Takes a few small reads, on a thread of their own because `dir` can be on a mount that no
+/// longer answers, which must not stop the event loop. Without an answer in time it is `dir`.
+fn main_checkout_or(dir: String) -> String {
+    let (tx, rx) = mpsc::sync_channel(1);
+    let asked = PathBuf::from(&dir);
+    let spawned = std::thread::Builder::new()
+        .name("iskra-checkout".to_string())
+        .spawn(move || {
+            let _ = tx.send(iskra_history::main_checkout_of(&asked));
+        });
+    if spawned.is_err() {
+        return dir;
+    }
+    rx.recv_timeout(MAIN_CHECKOUT_TIMEOUT)
+        .ok()
+        .flatten()
+        .and_then(|main| main.into_os_string().into_string().ok())
+        .unwrap_or(dir)
+}
+
 /// Maximum queued off-thread `OpenInEditor` and `LocatePath` requests.
 const MAX_QUEUED_EDITOR_JOBS: usize = 16;
 
@@ -6297,7 +6322,9 @@ impl ServerState {
         };
         let inherited_cwd = if cwd.is_none() {
             match self.new_tab_cwd {
-                NewTabCwd::Session => session_cwd.or_else(|| self.pane_cwd(prev_focused)),
+                NewTabCwd::Session => {
+                    session_cwd.or_else(|| self.pane_cwd(prev_focused).map(main_checkout_or))
+                }
                 NewTabCwd::Pane => self.pane_cwd(prev_focused).or(session_cwd),
                 NewTabCwd::Home => self
                     .home

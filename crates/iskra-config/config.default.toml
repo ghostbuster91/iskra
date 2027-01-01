@@ -44,7 +44,8 @@ shell_integration = true
 # splits, each with a shell in the directory it was in. `false` also forgets what was saved.
 restore_sessions = true
 # Where new tabs start when no explicit directory is given:
-#   "session"  the session's root directory when set, otherwise the focused pane's directory
+#   "session"  the session's root directory when set, otherwise the focused pane's directory, or
+#              the repository's main checkout when that is in a linked git worktree
 #   "pane"     always the focused pane's directory
 #   "home"     always $HOME
 new_tab_cwd = "session"

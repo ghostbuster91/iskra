@@ -5375,6 +5375,72 @@ fn project_sessions_and_new_tab_cwd() {
 }
 
 #[test]
+fn a_new_tab_from_a_worktree_opens_in_the_main_checkout() {
+    let mut h = Harness::start("a_new_tab_from_a_worktree_opens_in_the_main_checkout");
+    h.wait_prompt();
+    let root = h.home_server().dir().canonicalize().expect("a real path");
+    let repo = root.join("repo");
+    std::fs::create_dir_all(repo.join("main-sub")).expect("create the repository");
+    let git = |args: &[&str]| {
+        let done = std::process::Command::new("git")
+            .args(["-c", "user.name=t", "-c", "user.email=t@example.org"])
+            .args(args)
+            .current_dir(&repo)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .output()
+            .expect("run git");
+        assert!(done.status.success(), "{args:?}: {done:?}");
+    };
+    git(&["init", "-q", "-b", "main"]);
+    git(&["commit", "-q", "--allow-empty", "-m", "first"]);
+    // Inside the main checkout, where only its `.git` file tells it from a plain directory.
+    git(&["worktree", "add", "-q", "-b", "feat", ".worktrees/feat"]);
+    std::fs::create_dir(repo.join(".worktrees/feat/sub")).expect("create a directory");
+
+    let go_to = |h: &mut Harness, dir: &str| {
+        let dir = repo.join(dir);
+        h.type_text(&format!(
+            "cd {} && echo \"went:${{PWD##*/}}:\"\n",
+            dir.display()
+        ));
+        let name = dir.file_name().expect("a name").to_string_lossy();
+        h.wait_line(&format!("went:{name}:"));
+    };
+    let new_tab = |h: &mut Harness| {
+        let before = h.core().focused_pane;
+        h.key("ctrl+b");
+        h.key("c");
+        h.wait_until("a new tab", |core, _| {
+            (core.focused_pane.is_some() && core.focused_pane != before).then_some(())
+        });
+        h.wait_prompt();
+        h.type_text("echo \"in:${PWD##*/}:\"\n");
+    };
+
+    go_to(&mut h, ".worktrees/feat/sub");
+    new_tab(&mut h);
+    h.wait_line("in:repo:");
+
+    // In the main checkout a new tab stays in the pane's directory.
+    go_to(&mut h, "main-sub");
+    new_tab(&mut h);
+    h.wait_line("in:main-sub:");
+
+    // `"pane"` stays in a worktree as well.
+    let mut config = iskra_config::Config::default();
+    config.terminal.new_tab_cwd = iskra_config::NewTabCwd::Pane;
+    let applied = h.cli_request(&ClientMsg::ApplyServerConfig {
+        config: config.server_settings().to_wire(),
+        announce: false,
+    });
+    assert_eq!(applied, ServerMsg::Ok);
+    go_to(&mut h, ".worktrees/feat/sub");
+    new_tab(&mut h);
+    h.wait_line("in:sub:");
+}
+
+#[test]
 fn creating_a_project_that_has_a_session_already_shows_that_session() {
     let mut h = Harness::start("creating_a_project_that_has_a_session_already_shows_that_session");
     let server = Rc::clone(h.home_server());

@@ -30,7 +30,7 @@ use rusqlite::{
 
 pub use ignore::matches;
 pub use import::Import;
-pub use project::project_of;
+pub use project::{main_checkout_of, project_of};
 pub use search::{Found, Query, Results, Scope};
 
 /// The number of the format, in `user_version`. Raised only by a change that older builds would
@@ -1051,15 +1051,20 @@ mod tests {
         }
         std::os::unix::fs::symlink(&app, root.join("link")).expect("link");
 
-        for (dir, project) in [
-            ("app/src", Some("app")),
-            ("tree/src", Some("app")),
-            ("link/src", Some("app")),
-            ("app/vendor", Some("app/vendor")),
-            ("of-bare", Some("bare.git")),
-            ("app/src/deleted/since", Some("app")),
-            ("plain", None),
+        for (dir, project, main_checkout) in [
+            ("app/src", Some("app"), None),
+            ("tree/src", Some("app"), Some("app")),
+            ("link/src", Some("app"), None),
+            ("app/vendor", Some("app/vendor"), None),
+            ("of-bare", Some("bare.git"), None),
+            ("app/src/deleted/since", Some("app"), None),
+            ("plain", None, None),
         ] {
+            assert_eq!(
+                main_checkout_of(&root.join(dir)),
+                main_checkout.map(|p| root.join(p)),
+                "{dir}"
+            );
             assert_eq!(
                 project_of(&root.join(dir)),
                 project.map(|p| root.join(p)),

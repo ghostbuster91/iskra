@@ -605,7 +605,8 @@ impl ConfirmClose {
 /// Where new tabs start when no explicit `cwd` is given (`[terminal] new_tab_cwd`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum NewTabCwd {
-    /// Use the session's root directory when set, otherwise inherit the focused pane's cwd.
+    /// Use the session's root directory when set, otherwise the focused pane's cwd, or the main
+    /// checkout of its repository when that is in a linked git worktree.
     #[default]
     Session,
     /// Always inherit the focused pane's cwd (falling back to the session's root directory).
