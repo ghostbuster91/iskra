@@ -145,6 +145,8 @@ link_modifier = "ctrl"
 # The modifier to hold while clicking a file path (`src/main.rs:42`) to open it in the editor
 # below: one of the same, or "none".
 path_modifier = "shift"
+# Scrolling a pane with the wheel or a touchpad focuses it, as a click does.
+focus_on_scroll = true
 
 [editor]
 # Read by the window: for a click, a hint, and `iskra open` in a pane of the session it shows.

@@ -290,6 +290,8 @@ pub struct MouseConfig {
     /// `"shift"` (default), one of the others, or `None` for `"none"`: a click never opens a
     /// file path.
     pub path_modifier: Option<ClickModifier>,
+    /// Scrolling a pane with the wheel or a touchpad focuses it, as a click does.
+    pub focus_on_scroll: bool,
 }
 
 impl Default for MouseConfig {
@@ -297,6 +299,7 @@ impl Default for MouseConfig {
         Self {
             link_modifier: ClickModifier::Ctrl,
             path_modifier: Some(ClickModifier::Shift),
+            focus_on_scroll: true,
         }
     }
 }
@@ -2097,6 +2100,10 @@ fn parse_mouse_section(
                     )),
                 },
             },
+            "focus_on_scroll" => match v.as_bool() {
+                Some(b) => out.focus_on_scroll = b,
+                None => warnings.push("`mouse.focus_on_scroll` must be a boolean".to_string()),
+            },
             other => warnings.push(format!("unknown key `mouse.{other}`")),
         }
     }
@@ -2837,6 +2844,26 @@ mod tests {
             (
                 Some(ClickModifier::Shift),
                 vec!["`mouse.path_modifier` must be one of: ctrl, alt, shift, super, none".into()]
+            )
+        );
+    }
+
+    #[test]
+    fn focus_on_scroll_defaults_to_on_and_can_be_turned_off() {
+        let focus_on_scroll = |toml: &str| {
+            let (cfg, warnings) = Config::parse_toml(toml).unwrap();
+            (cfg.mouse.focus_on_scroll, warnings)
+        };
+        assert_eq!(focus_on_scroll(""), (true, vec![]));
+        assert_eq!(
+            focus_on_scroll("[mouse]\nfocus_on_scroll = false\n"),
+            (false, vec![])
+        );
+        assert_eq!(
+            focus_on_scroll("[mouse]\nfocus_on_scroll = \"no\"\n"),
+            (
+                true,
+                vec!["`mouse.focus_on_scroll` must be a boolean".into()]
             )
         );
     }

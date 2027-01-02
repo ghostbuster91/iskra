@@ -106,6 +106,7 @@
 ---@class iskra.MouseConfig
 ---@field link_modifier? "ctrl"|"alt"|"shift"|"super" Held while clicking a link to open it.
 ---@field path_modifier? "ctrl"|"alt"|"shift"|"super"|"none" Held while clicking a file path to open it as `open` says.
+---@field focus_on_scroll? boolean Scrolling a pane with the wheel or a touchpad focuses it, as a click does.
 
 ---@class iskra.EditorConfig
 ---@field run? string|string[] A command line, or an argv list. `{path}`, `{line}` and `{col}` are replaced.

@@ -998,17 +998,28 @@ impl Harness {
 
     /// Turn the wheel over a cell of the focused pane; negative `steps` scroll back.
     pub fn scroll(&mut self, row: u16, col: u16, steps: i32) {
-        let _ = writeln!(self.transcript, "scroll {steps} at row {row} col {col}");
+        let pane = self.state.core.focused_pane.expect("a focused pane");
+        self.scroll_in(pane, row, col, steps);
+    }
+
+    /// [`Self::scroll`] over a cell of `pane`, focused or not.
+    pub fn scroll_in(&mut self, pane: PaneId, row: u16, col: u16, steps: i32) {
+        let _ = writeln!(
+            self.transcript,
+            "scroll {steps} in pane {} at row {row} col {col}",
+            pane.0
+        );
         let vertical = AxisInput {
             absolute: f64::from(steps) * 15.0,
             discrete: steps,
             ..AxisInput::default()
         };
-        self.scroll_axis(row, col, vertical);
+        self.scroll_axis(pane, row, col, vertical);
     }
 
     /// One scroll event as a touchpad sends it: a few pixels, no clicks.
     pub fn scroll_px(&mut self, row: u16, col: u16, absolute: f64) {
+        let pane = self.state.core.focused_pane.expect("a focused pane");
         let _ = writeln!(
             self.transcript,
             "scroll {absolute}px at row {row} col {col}"
@@ -1017,18 +1028,17 @@ impl Harness {
             absolute,
             ..AxisInput::default()
         };
-        self.scroll_axis(row, col, vertical);
+        self.scroll_axis(pane, row, col, vertical);
     }
 
-    fn scroll_axis(&mut self, row: u16, col: u16, vertical: AxisInput) {
-        self.pointer(
-            row,
-            col,
-            PointerKind::Axis {
-                horizontal: AxisInput::default(),
-                vertical,
-            },
-        );
+    fn scroll_axis(&mut self, pane: PaneId, row: u16, col: u16, vertical: AxisInput) {
+        let (x, y) = self.cell_center_in(pane, row, col);
+        let kind = PointerKind::Axis {
+            horizontal: AxisInput::default(),
+            vertical,
+        };
+        self.state.core.on_pointer(&PointerInput { x, y, kind });
+        self.run_effects();
         self.pump();
     }
 

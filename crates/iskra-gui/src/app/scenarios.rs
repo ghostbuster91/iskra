@@ -2232,6 +2232,74 @@ fn the_wheel_scrolls_back_and_forward() {
 }
 
 #[test]
+fn the_wheel_focuses_the_pane_it_scrolls() {
+    let mut h = Harness::start("the_wheel_focuses_the_pane_it_scrolls");
+    let server = Rc::clone(h.home_server());
+    let left = h.core().focused_pane.expect("attached");
+    h.type_text("seq 1 300\n");
+    h.wait_line("300");
+    h.key("ctrl+b");
+    h.key("%");
+    let right = h.wait_until("a second pane with focus", |core, _| {
+        (core.layout.as_ref()?.panes.len() == 2).then_some(())?;
+        core.focused_pane.filter(|p| *p != left)
+    });
+    let lines_back = |core: &super::AppCore, pane| {
+        let sb = core.pane_scrollbars.get(&pane)?;
+        Some(sb.total - sb.len - sb.offset)
+    };
+
+    // The first step scrolls the pane as well as focusing it, and typing goes there.
+    h.scroll_in(left, 3, 3, -5);
+    h.wait_until("the left pane focused and scrolled back", |core, _| {
+        (core.focused_pane == Some(left) && lines_back(core, left)? == 15).then_some(())
+    });
+    h.type_text("echo in-$((40+2))\n");
+    h.wait_until("the command run in the left pane", |_, _| {
+        capture_on(&server, left).contains("in-42").then_some(())
+    });
+    assert!(!capture_on(&server, right).contains("in-"));
+
+    // A selection being dragged is not dropped by the wheel over the other pane.
+    h.pointer(3, 1, PointerKind::Press(PointerButton::Left));
+    h.pointer(3, 4, PointerKind::Motion);
+    assert!(h.core().mouse_drag.is_some());
+    h.scroll_in(right, 3, 3, -1);
+    assert!(h.core().mouse_drag.is_some());
+    assert!(h.core().pending_focus_moves.is_empty());
+    h.pointer(3, 4, PointerKind::Release(PointerButton::Left));
+
+    // Copy Mode ends where the focus leaves it, as with a click.
+    h.key("ctrl+shift+x");
+    h.wait_until("copy mode on the left pane", |core, _| {
+        (core.copy_mode.as_ref()?.pane == left).then_some(())
+    });
+    h.scroll_in(right, 3, 3, -1);
+    h.wait_until("the right pane focused, out of copy mode", |core, _| {
+        (core.focused_pane == Some(right) && core.copy_mode.is_none()).then_some(())
+    });
+
+    // The docked sidebar gives the keyboard up too, also to the pane that had the focus.
+    h.key("ctrl+b");
+    h.key("B");
+    h.wait_until("the sidebar focused", |core, _| {
+        core.sidebar.dock_focused().then_some(())
+    });
+    h.scroll_in(right, 3, 3, -1);
+    assert!(!h.core().sidebar.dock_focused());
+
+    // Turned off, the wheel scrolls the pane and leaves the focus alone.
+    h.edit_config("[mouse]\nfocus_on_scroll = false\n");
+    let before = lines_back(h.core(), left).expect("the left pane's scrollbar");
+    h.scroll_in(left, 3, 3, -5);
+    h.wait_until("the left pane scrolled back", |core, _| {
+        (lines_back(core, left)? == before + 15).then_some(())
+    });
+    assert!(h.core().pending_focus_moves.is_empty());
+    assert_eq!(h.core().focused_pane, Some(right));
+}
+
+#[test]
 fn enter_only_takes_a_scrolled_back_pane_to_the_bottom() {
     let mut h = Harness::start("enter_only_takes_a_scrolled_back_pane_to_the_bottom");
     h.type_text("seq 1 300\n");

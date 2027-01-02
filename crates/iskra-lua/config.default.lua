@@ -128,6 +128,8 @@ return {
     link_modifier = "ctrl",
     -- The same for a file path, which opens as `open` says; or "none".
     path_modifier = "shift",
+    -- Scrolling a pane with the wheel or a touchpad focuses it, as a click does.
+    focus_on_scroll = true,
   },
 
   -- The editor `use = "editor"` starts when no pane of the tab takes the file. `{path}`, `{line}`

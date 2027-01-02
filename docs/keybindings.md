@@ -4,6 +4,8 @@ Defaults follow `tmux`: a `Ctrl+b` leader for multiplexing, plus `Ctrl+Shift` ch
 
 Change the leader with `keys.leader` (e.g. `"ctrl+a"`, `"ctrl+space"` or `"none"`), and rebind or unbind anything under `[keys.direct]` and `[keys.leader_bindings]` in your config. A single letter after the leader is the one you type: `"c"` and `"C"` (`Shift+c`) are different bindings.
 
+Scrolling a pane with the wheel or a touchpad focuses it, as a click does. While a mouse button is held, the focus stays where it is. `[mouse] focus_on_scroll = false` turns this off.
+
 While the focused pane is scrolled back, the status bar says how far, e.g. `[-1,234 / 98,766 L · 1%]`: lines above the live screen, out of all the scrollback there is. Typing takes the pane back to the bottom. `Enter` only does that: it is not sent to the program, so a command waiting on the prompt does not run until you press it again.
 
 Direct and leader bindings also work inside Vi Copy Mode (switching panes or tabs exits Copy Mode while keeping the old pane's scroll position; pressing the leader twice sends it to Copy Mode, e.g. `Ctrl+b Ctrl+b` for vi page-up).

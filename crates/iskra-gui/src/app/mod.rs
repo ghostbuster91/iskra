@@ -2384,6 +2384,48 @@ impl AppCore {
         self.send(&ClientMsg::FocusPane { pane });
     }
 
+    /// Give the keyboard back to the panes when the docked sidebar has it.
+    fn leave_docked_sidebar(&mut self) {
+        if self.sidebar.dock_focused() {
+            self.sidebar.focus_pane();
+            self.request_redraw();
+        }
+    }
+
+    /// Focus the pane on screen that the pointer pressed or scrolled.
+    fn focus_pointed_pane(&mut self, pane: PaneId) {
+        if self.focused_pane == Some(pane) {
+            return;
+        }
+        // Switching focus to another pane exits Copy Mode / Flash / Search on the previous pane
+        // so jumping and selection never span across split panes.
+        self.mouse_drag = None;
+        if self.copy_mode.take().is_some() {
+            self.request_redraw();
+        }
+        self.send_focus_pane(pane);
+    }
+
+    /// The wheel scrolled `pane`: it takes the focus, as with a click, unless
+    /// `[mouse] focus_on_scroll` is off.
+    fn focus_scrolled_pane(&mut self, pane: PaneId) {
+        // A held button keeps its selection, or its drag in a program, and picking a pane to swap
+        // with keeps the pane that is moved.
+        if !self.config.mouse.focus_on_scroll
+            || self.mouse_drag.is_some()
+            || self.mouse_captured_pane.is_some()
+            || self.pane_pick.is_some()
+        {
+            return;
+        }
+        self.leave_docked_sidebar();
+        // Each focus request is answered with the whole layout and its frames, and a touchpad
+        // scrolls many steps before the first answer is here.
+        if self.pending_focus_moves.is_empty() {
+            self.focus_pointed_pane(pane);
+        }
+    }
+
     /// Show `pane` (in `session` of the shown server) in this window, switching session when
     /// needed.
     pub fn focus_pane_in(&mut self, session: &str, pane: PaneId) {
@@ -8475,23 +8517,12 @@ impl AppCore {
                 if !self.has_live_session() {
                     return;
                 }
-                if self.sidebar.dock_focused() {
-                    self.sidebar.focus_pane();
-                    self.request_redraw();
-                }
+                self.leave_docked_sidebar();
 
                 let Some((pane, lx, ly, row, col)) = self.pane_hit_at_physical(px, py) else {
                     return;
                 };
-                if self.focused_pane != Some(pane) {
-                    // Switching focus to another pane exits Copy Mode / Flash / Search on the
-                    // previous pane so jumping and selection never span across split panes.
-                    self.mouse_drag = None;
-                    if self.copy_mode.take().is_some() {
-                        self.request_redraw();
-                    }
-                    self.send_focus_pane(pane);
-                }
+                self.focus_pointed_pane(pane);
 
                 // A left click with the link modifier held (Ctrl unless `[mouse] link_modifier`
                 // says otherwise) opens an OSC 8 hyperlink or plain-text URL directly.
@@ -8766,6 +8797,10 @@ impl AppCore {
                 if let Some((pane, lx, ly, _, _)) = self.pane_hit_at_physical(px, py) {
                     let in_copy_mode = self.copy_mode.as_ref().is_some_and(|cm| cm.pane == pane);
                     let app_wants_mouse = !in_copy_mode && self.program_takes_mouse(pane);
+                    // Only a program that takes the mouse scrolls sideways.
+                    if v_steps != 0 || (app_wants_mouse && h_steps != 0) {
+                        self.focus_scrolled_pane(pane);
+                    }
                     if app_wants_mouse {
                         let (mx, my) = self.mouse_px_in_layout_space(pane, lx, ly);
                         if v_steps != 0 {

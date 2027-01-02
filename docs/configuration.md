@@ -48,6 +48,7 @@ enabled = false                           # agent sidebar on startup
 # read by the window
 link_modifier = "ctrl"                    # held while clicking a link to open it; or "alt", "shift", "super"
 path_modifier = "shift"                   # the same for a file path, opened as [open] says; "none" turns it off
+focus_on_scroll = true                    # scrolling a pane with the wheel or a touchpad focuses it, as a click does
 
 [editor]
 # read by whoever opens the file: the window (click, hint) or the CLI (`iskra open`)
