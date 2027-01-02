@@ -623,7 +623,6 @@ impl HistorySearch {
             .delete
             .iter()
             .find(|chord| matches_chord(chord, key, mods))
-            .or_else(|| self.keys.delete.first())
             .map(KeyChord::display_label)
             .unwrap_or_default();
         self.notice = Some(format!("{again} again deletes every run of this command"));
@@ -660,17 +659,14 @@ impl HistorySearch {
     pub fn counts(&self) -> String {
         let shown = self.rows.len();
         let more = if shown == LIMIT as usize { "+" } else { "" };
-        let widened = self.widened().then(|| {
-            let chosen = match self.chosen {
-                HistoryScope::Project => "project",
-                HistoryScope::Directory => "directory",
-                HistoryScope::Session => "session",
-                HistoryScope::Host => "this host",
-                HistoryScope::AllHosts => "all hosts",
-            };
-            format!(" · none in {chosen}")
-        });
-        let widened = widened.as_deref().unwrap_or("");
+        let widened = match self.chosen {
+            _ if !self.widened() => "",
+            HistoryScope::Project => " · none in project",
+            HistoryScope::Directory => " · none in directory",
+            HistoryScope::Session => " · none in session",
+            // The search does not go on from these.
+            HistoryScope::Host | HistoryScope::AllHosts => "",
+        };
         let failed = if self.failed { " · failed only" } else { "" };
         let every_run = if self.every_run { " · every run" } else { "" };
         format!("{shown}{more}{widened}{failed}{every_run}")
@@ -1237,7 +1233,15 @@ mod tests {
             s.notice.as_deref(),
             Some("Ctrl+d again deletes every run of this command")
         );
-        assert!(s.hints()[1].starts_with("Tab next scope · Shift+Tab previous"));
+    }
+
+    #[test]
+    fn the_hints_name_the_first_key_of_each() {
+        let [_, list] = search("", false).hints();
+        assert!(
+            list.starts_with("Tab next scope · Shift+Tab previous"),
+            "{list}"
+        );
     }
 
     #[test]
