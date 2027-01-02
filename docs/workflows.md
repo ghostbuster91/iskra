@@ -144,7 +144,7 @@ prompt (`right_format = "$time"` in starship) says nothing new.
 
 A command that failed has a red bar beside it, in the padding left of its prompt and what you typed.
 It stays with the command, in the scrollback too, and is not copied. One that ended with exit code
-130 or 148, as most do when you press Ctrl+C or Ctrl+Z, has none. `[window] failure_marks = false` turns the bars off.
+130 or 148 (146 on macOS), as most do when you press Ctrl+C or Ctrl+Z, has none. `[window] failure_marks = false` turns the bars off.
 They need a `padding` of 3 px, and of 4 px to be clear of the border of a split.
 
 The palette's `Prompt: Jump to Previous / Next Failed Command` scrolls from one to the next, or moves
@@ -877,7 +877,7 @@ scope = "pane"   # default "window"
 
 Hold `Ctrl` (`[mouse] link_modifier`) over a link and it is underlined, with what a click opens in
 the bottom bar; the click opens it. Hint `OPEN` does the same from the keyboard. Both go through
-`[open]` (see *Opening files and links* below). By default the desktop's handler (`xdg-open`) gets `http`, `https`, `ftp`, `ftps`,
+`[open]` (see *Opening files and links* below). By default the desktop's handler (`xdg-open`, or `open` on macOS) gets `http`, `https`, `ftp`, `ftps`,
 `mailto` and `file` addresses, on the machine the window is on. An address with another scheme
 (`s3://`, `vscode://`) is a link when a rule or `default_uri` takes it. When it fails, a toast says so and
 the address goes on the clipboard. An address with any other scheme (`javascript:`, an

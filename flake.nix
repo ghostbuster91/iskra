@@ -1,5 +1,5 @@
 {
-  description = "iskra — native Linux GPU terminal emulator and persistent multiplexer";
+  description = "iskra — native GPU terminal emulator and persistent multiplexer (Linux/Wayland, macOS)";
 
   inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
 
@@ -18,44 +18,63 @@
       systems = [
         "x86_64-linux"
         "aarch64-linux"
+        # The AppKit shell (ADR-0041).
+        "aarch64-darwin"
       ];
       forAllSystems = f: nixpkgs.lib.genAttrs systems (system: f nixpkgs.legacyPackages.${system});
 
       mkNativeLibs =
-        pkgs: {
-          # Link-time C libraries for VT emulation, Wayland input, GPU rendering, and text shaping.
+        pkgs:
+        let
+          inherit (pkgs) lib;
+          inherit (pkgs.stdenv.hostPlatform) isLinux;
+        in
+        {
+          # Link-time C libraries for VT emulation, and on Linux for Wayland input, GPU rendering
+          # and text shaping. macOS has its own of those: AppKit, Metal and the system fonts come
+          # with the SDK the stdenv provides.
           # If you need a newer libghostty-vt than nixpkgs carries, add
           # `inputs.ghostty.url = "github:ghostty-org/ghostty"` and swap in
           # `inputs.ghostty.packages.${system}.libghostty-vt`.
-          buildInputs = with pkgs; [
-            libghostty-vt
-            wayland
-            libxkbcommon
-            vulkan-loader
-            libGL # libglvnd: provides both libGL and libEGL
-            fontconfig
-            freetype
-            harfbuzz
+          buildInputs = [
+            pkgs.libghostty-vt
             # Compresses Kitty image chunks for remote GUIs (ADR-0028); `zstd-sys` finds it
             # through pkg-config.
-            zstd
+            pkgs.zstd
             # The history of shell commands (ADR-0038); `libsqlite3-sys` finds it the same way.
-            sqlite
-          ];
+            pkgs.sqlite
+          ]
+          ++ lib.optionals isLinux (
+            with pkgs;
+            [
+              wayland
+              libxkbcommon
+              vulkan-loader
+              libGL # libglvnd: provides both libGL and libEGL
+              fontconfig
+              freetype
+              harfbuzz
+            ]
+          );
 
           # Libraries loaded via dlopen at runtime by Wayland / wgpu / EGL stacks.
-          runtimeLibs = with pkgs; [
-            wayland
-            libxkbcommon
-            vulkan-loader
-            libGL
-          ];
+          runtimeLibs = lib.optionals isLinux (
+            with pkgs;
+            [
+              wayland
+              libxkbcommon
+              vulkan-loader
+              libGL
+            ]
+          );
         };
     in
     {
       packages = forAllSystems (
         pkgs:
         let
+          inherit (pkgs) lib;
+          inherit (pkgs.stdenv.hostPlatform) isLinux;
           libs = mkNativeLibs pkgs;
         in
         {
@@ -71,14 +90,20 @@
             # For `--version`: the source here has no `.git` to read the commit from.
             env.ISKRA_COMMIT = self.shortRev or self.dirtyShortRev or "";
 
+            # Every crate's tests run, and every failure is in one log, not only the first
+            # crate's.
+            cargoTestFlags = [ "--no-fail-fast" ];
+
             nativeBuildInputs = [
               pkgs.pkg-config
+            ]
+            ++ lib.optionals isLinux [
               pkgs.patchelf
               pkgs.copyDesktopItems
             ];
 
             # The window's app_id is "iskra"; StartupWMClass ties it to this entry.
-            desktopItems = [
+            desktopItems = lib.optionals isLinux [
               (pkgs.makeDesktopItem {
                 name = "iskra";
                 desktopName = "iskra";
@@ -121,7 +146,8 @@
 
             # The GUI's headless scenarios and text-shaping tests need a font, and the sandbox
             # has none. Pin one so they run here with the same cell metrics on every machine.
-            preCheck = ''
+            # (macOS reads its system font folders and no fontconfig.)
+            preCheck = lib.optionalString isLinux ''
               export FONTCONFIG_FILE=${
                 pkgs.makeFontsConf { fontDirectories = [ pkgs.dejavu_fonts ]; }
               }
@@ -188,8 +214,10 @@
                 mkdir -p "$out/libexec/iskra"
                 mv "$out/bin/iskra-wlinput" "$out/libexec/iskra/"
               fi
+            ''
+            + lib.optionalString isLinux ''
               if [ -x "$out/bin/iskra-gui" ]; then
-                patchelf --add-rpath "${pkgs.lib.makeLibraryPath libs.runtimeLibs}" "$out/bin/iskra-gui"
+                patchelf --add-rpath "${lib.makeLibraryPath libs.runtimeLibs}" "$out/bin/iskra-gui"
               fi
             '';
 
@@ -244,6 +272,8 @@
       apps = forAllSystems (
         pkgs:
         let
+          inherit (pkgs) lib;
+          inherit (pkgs.stdenv.hostPlatform) isLinux;
           pkg = self.packages.${pkgs.stdenv.hostPlatform.system}.iskra;
 
           vtebenchRunner = pkgs.writeShellScript "iskra-vtebench" ''
@@ -402,17 +432,7 @@
           default = {
             type = "app";
             program = "${pkg}/bin/iskra-gui";
-            meta.description = "iskra Wayland + GPU terminal emulator";
-          };
-          e2e-wayland = {
-            type = "app";
-            program = "${e2eWaylandRunner}";
-            meta.description = "Smoke of iskra-gui under headless sway with lavapipe (Slice 9G)";
-          };
-          e2e-mutter = {
-            type = "app";
-            program = "${e2eMutterRunner}";
-            meta.description = "Keyboard smoke of iskra-gui under headless mutter, GNOME's compositor";
+            meta.description = "iskra GPU terminal emulator";
           };
           bench = {
             type = "app";
@@ -430,11 +450,24 @@
             meta.description = "Run notcurses-demo (-c -d 0) live in terminal or headlessly through iskra-server";
           };
         }
+        // lib.optionalAttrs isLinux {
+          e2e-wayland = {
+            type = "app";
+            program = "${e2eWaylandRunner}";
+            meta.description = "Smoke of iskra-gui under headless sway with lavapipe (Slice 9G)";
+          };
+          e2e-mutter = {
+            type = "app";
+            program = "${e2eMutterRunner}";
+            meta.description = "Keyboard smoke of iskra-gui under headless mutter, GNOME's compositor";
+          };
+        }
       );
 
       checks = forAllSystems (
         pkgs:
         let
+          inherit (pkgs.stdenv.hostPlatform) isLinux;
           pkg = self.packages.${pkgs.stdenv.hostPlatform.system}.iskra;
 
           # A minimal system with the module on, evaluated (not built) for the check below.
@@ -481,7 +514,8 @@
             p: (p.name or "") == "claude-code-iskra"
           ) (throw "programs.iskra.claudeCode added no claude wrapper") moduleConfig.environment.systemPackages;
         in
-        {
+        # The NixOS module is checked where there is a NixOS.
+        pkgs.lib.filterAttrs (name: _: isLinux || name != "nixos-module") {
           # `nix flake check` builds `checks` (including cargo test via buildRustPackage)
           # rather than only evaluating `packages`.
           iskra-package = pkg;
@@ -816,42 +850,48 @@
           libs = mkNativeLibs pkgs;
         in
         {
-          default = pkgs.mkShell {
-            packages = [
-              pkgs.rustc
-              pkgs.cargo
-              pkgs.clippy
-              pkgs.rustfmt
-              pkgs.rust-analyzer
-              pkgs.pkg-config
-              pkgs.clang
-              pkgs.git
-              pkgs.direnv
-              pkgs.neovim-unwrapped
-              pkgs.zsh
-              pkgs.vtebench
-              pkgs.notcurses
-              # `contrib/tui`: Node.js to work on it, and `iskra-tui` for an agent in this shell.
-              pkgs.nodejs_24
-              # `contrib/agy`: its hook reads JSON.
-              pkgs.jq
-              (pkgs.callPackage ./nix/tui.nix { })
-            ]
-            ++ libs.buildInputs;
+          default = pkgs.mkShell (
+            {
+              packages = [
+                pkgs.rustc
+                pkgs.cargo
+                pkgs.clippy
+                pkgs.rustfmt
+                pkgs.rust-analyzer
+                pkgs.pkg-config
+                pkgs.clang
+                pkgs.git
+                pkgs.direnv
+                pkgs.neovim-unwrapped
+                pkgs.zsh
+                pkgs.vtebench
+                pkgs.notcurses
+                # `contrib/tui`: Node.js to work on it, and `iskra-tui` for an agent in this shell.
+                pkgs.nodejs_24
+                # `contrib/agy`: its hook reads JSON.
+                pkgs.jq
+                (pkgs.callPackage ./nix/tui.nix { })
+              ]
+              ++ libs.buildInputs;
 
-            # Expose dlopen'd Wayland/GPU/XKB libs to `cargo run` inside `nix develop`.
-            LD_LIBRARY_PATH = pkgs.lib.makeLibraryPath libs.runtimeLibs;
-            # Link the same libzstd as the package build, instead of compiling zstd-sys's copy.
-            ZSTD_SYS_USE_PKG_CONFIG = "1";
-            # For bindgen if/when generating C FFI bindings against libghostty-vt or Wayland headers.
-            LIBCLANG_PATH = "${pkgs.llvmPackages.libclang.lib}/lib";
-            RUST_SRC_PATH = "${pkgs.rustPlatform.rustLibSrc}";
+              # Expose dlopen'd Wayland/GPU/XKB libs to `cargo run` inside `nix develop` (Linux;
+              # empty on macOS).
+              LD_LIBRARY_PATH = pkgs.lib.makeLibraryPath libs.runtimeLibs;
+              # Link the same libzstd as the package build, instead of compiling zstd-sys's copy.
+              ZSTD_SYS_USE_PKG_CONFIG = "1";
+              # For bindgen if/when generating C FFI bindings against libghostty-vt or Wayland headers.
+              LIBCLANG_PATH = "${pkgs.llvmPackages.libclang.lib}/lib";
+              RUST_SRC_PATH = "${pkgs.rustPlatform.rustLibSrc}";
+            }
             # Link with lld for faster rebuilds. The wrapped one, since a bare `ld.lld` leaves out the
             # rpath to the libraries above. Dev shell only: the package and the checks keep the
-            # default linker. A `RUSTFLAGS` of your own replaces this.
-            "CARGO_TARGET_${pkgs.stdenv.hostPlatform.rust.cargoEnvVarTarget}_RUSTFLAGS" =
-              "-Clink-arg=--ld-path=${pkgs.llvmPackages.bintools}/bin/ld.lld";
-          };
+            # default linker. A `RUSTFLAGS` of your own replaces this. Linux only: this lld links
+            # ELF, and macOS keeps its own linker.
+            // pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
+              "CARGO_TARGET_${pkgs.stdenv.hostPlatform.rust.cargoEnvVarTarget}_RUSTFLAGS" =
+                "-Clink-arg=--ld-path=${pkgs.llvmPackages.bintools}/bin/ld.lld";
+            }
+          );
         }
       );
     };

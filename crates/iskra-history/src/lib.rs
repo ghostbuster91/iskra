@@ -1005,7 +1005,14 @@ mod tests {
     fn a_command_the_user_stopped_or_suspended_has_not_failed() {
         let dir = Dir::new();
         let mut history = History::open(&dir.db()).expect("open");
-        for (text, exit) in [("ok", 0), ("bad", 1), ("ctrl+c", 130), ("ctrl+z", 148)] {
+        let ended = [
+            ("ok", 0),
+            ("bad", 1),
+            ("ctrl+c", 130),
+            ("ctrl+z", 148),
+            ("ctrl+z on macOS", 146),
+        ];
+        for (text, exit) in ended {
             let id = history.start(&run(text, None)).expect("start");
             let duration_ms = 1;
             history.end(id, Outcome { duration_ms, exit }).expect("end");

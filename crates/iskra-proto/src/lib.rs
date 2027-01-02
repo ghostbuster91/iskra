@@ -1388,10 +1388,14 @@ pub enum WireCommandOutcome {
     Unknown,
 }
 
+/// `SIGTSTP` has another number on macOS than on Linux. Both count everywhere, since a window
+/// shows panes of machines with the other system, and there the number is of a signal that ends no
+/// program (`SIGCONT`, `SIGCHLD`).
 fn is_failure(exit_code: i32) -> bool {
     const INTERRUPTED: i32 = 128 + 2;
-    const SUSPENDED: i32 = 128 + 20;
-    ![0, INTERRUPTED, SUSPENDED].contains(&exit_code)
+    const SUSPENDED_ON_LINUX: i32 = 128 + 20;
+    const SUSPENDED_ON_MACOS: i32 = 128 + 18;
+    ![0, INTERRUPTED, SUSPENDED_ON_LINUX, SUSPENDED_ON_MACOS].contains(&exit_code)
 }
 
 impl WireCommandOutcome {

@@ -1,8 +1,8 @@
 //! What every window shell does the same way: read the command line and the config, reach the
 //! server, start the [`AppCore`], and carry out the effects that need no window system.
 //!
-//! The Wayland shell (`wayland/`) owns the window, the event loop and the effects that touch the
-//! desktop.
+//! The Wayland shell (`wayland/`) and the AppKit shell (`macos/`) each own their window, their
+//! event loop and the effects that touch the desktop.
 
 use std::os::fd::{BorrowedFd, OwnedFd};
 use std::path::PathBuf;
@@ -233,7 +233,8 @@ pub enum ShellEffect {
     SetClipboard(String),
     RequestPaste(PasteTarget),
     Notify(Notification),
-    CloseNotification(u32),
+    /// The AppKit shell has no way to close a notification, so it never reads the id.
+    CloseNotification(#[cfg_attr(target_os = "macos", allow(dead_code))] u32),
     Window(WindowOp),
     WatchConfigFiles(Vec<PathBuf>),
     WatchServer(ServerId),

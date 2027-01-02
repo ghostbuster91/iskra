@@ -378,7 +378,14 @@ mod tests {
             let dir = Dir::new("fifo");
             let fifo = dir.0.join("fifo");
             let shm = PathBuf::from(format!("/dev/shm/iskra-fifo-{}", std::process::id()));
-            for path in [&fifo, &shm] {
+            // Only on Linux is shared memory a directory a FIFO can be made in. Elsewhere there is
+            // no object of that name.
+            let fifos = if cfg!(target_os = "linux") {
+                vec![&fifo, &shm]
+            } else {
+                vec![&fifo]
+            };
+            for path in fifos {
                 let made = std::process::Command::new("mkfifo").arg(path).status();
                 assert!(made.unwrap().success());
             }

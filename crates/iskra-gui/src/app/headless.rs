@@ -600,6 +600,17 @@ impl Harness {
         self.wait_until(what, |core, _| pred(&pane_text(core, pane)).then_some(()));
     }
 
+    /// Wait until a line of `pane` contains `text`. A line is one as in [`Self::wait_line`], so
+    /// `text` may be wider than the pane.
+    pub fn wait_pane_line(&mut self, pane: PaneId, what: &str, text: &str) {
+        self.wait_until(what, |core, _| {
+            logical_lines(core, pane)
+                .iter()
+                .any(|(_, line)| line.contains(text))
+                .then_some(())
+        });
+    }
+
     /// Rewrite the GUI's config file and reload it, as the Wayland shell's file watcher does.
     pub fn edit_config(&mut self, toml: &str) {
         let _ = writeln!(self.transcript, "config file <<\n{toml}");
@@ -647,19 +658,21 @@ impl Harness {
         &self.watched_config_files
     }
 
-    /// Wait until some row of the focused pane, trimmed, equals `line` and the cursor has left
-    /// that row. The tty hands a line's text and its line break to the server separately, so a
-    /// row can show complete while the cursor is still at its end, one row above where the next
-    /// step expects it.
+    /// Wait until some line of the focused pane, trimmed, equals `line` and the cursor has left
+    /// it. A line is what the program printed: a row and the rows the terminal soft-wrapped it
+    /// onto, so a line wider than the pane (a long temp path) still matches. The tty hands a
+    /// line's text and its line break to the server separately, so a line can show complete
+    /// while the cursor is still at its end, one row above where the next step expects it.
     pub fn wait_line(&mut self, line: &str) {
         let what = format!("a screen line {line:?}");
         self.wait_until(&what, |core, _| {
             let pane = core.focused_pane?;
-            let cursor_row = core.frames.get(&pane)?.cursor.map(|c| usize::from(c.y));
-            pane_text(core, pane)
-                .lines()
-                .enumerate()
-                .any(|(row, text)| text.trim() == line && Some(row) != cursor_row)
+            let cursor_row = core.frames.get(&pane)?.cursor.map(|c| c.y);
+            logical_lines(core, pane)
+                .iter()
+                .any(|(rows, text)| {
+                    text.trim() == line && !cursor_row.is_some_and(|row| rows.contains(&row))
+                })
                 .then_some(())
         });
     }
@@ -790,6 +803,15 @@ impl Harness {
         self.pump();
     }
 
+    /// Type `text` as an input method does: all of it at once, and as no key of the keyboard.
+    pub fn insert_text(&mut self, text: &str) {
+        let _ = writeln!(self.transcript, "insert {text:?}");
+        let input = KeyInput::new(Key::Unidentified, None, Some(text.to_string()));
+        let core = &mut self.state.core;
+        core.handle_key_tagged(input, WireKeyAction::Press, "(headless)");
+        self.pump();
+    }
+
     /// The window gains or loses keyboard focus.
     pub fn set_focus(&mut self, focused: bool) {
         let _ = writeln!(self.transcript, "focus {focused}");
@@ -817,19 +839,22 @@ impl Harness {
         self.pump();
     }
 
-    /// Row and first column, in the focused pane, of the last row that reads `line` once
-    /// trimmed. Fails the test if there is none; wait for the line first.
+    /// Row and first column, in the focused pane, where the last line that reads `line` once
+    /// trimmed starts (a line as in [`Self::wait_line`]). Fails the test if there is none; wait
+    /// for the line first.
     pub fn locate_line(&self, line: &str) -> (u16, u16) {
-        let (row, text) = self
-            .screen()
-            .lines()
-            .enumerate()
-            .filter(|(_, text)| text.trim() == line)
-            .last()
-            .map(|(row, text)| (row, text.to_string()))
+        let lines = self
+            .state
+            .core
+            .focused_pane
+            .map(|pane| logical_lines(&self.state.core, pane))
+            .unwrap_or_default();
+        let (rows, text) = lines
+            .iter()
+            .rfind(|(_, text)| text.trim() == line)
             .unwrap_or_else(|| panic!("no screen line {line:?}\n{}", self.screen()));
         let col = text.chars().take_while(|c| *c == ' ').count();
-        (row as u16, col as u16)
+        (*rows.start(), col as u16)
     }
 
     /// Answer pastes only on [`Self::release_pastes`], as a slow clipboard owner would.
@@ -1197,18 +1222,47 @@ fn pane_text(core: &AppCore, pane: PaneId) -> String {
     };
     let mut out = String::new();
     for row in 0..frame.rows {
-        let mut line = String::new();
-        for col in 0..frame.cols {
-            match frame.cell(row, col).map(|c| c.text.as_str()) {
-                Some(text) if !text.is_empty() => line.push_str(text),
-                _ => line.push(' '),
-            }
-        }
-        out.push_str(line.trim_end());
+        out.push_str(row_text(frame, row).trim_end());
         out.push('\n');
     }
     out.truncate(out.trim_end().len());
     out
+}
+
+/// The pane's lines as the program printed them, each with the rows it covers: a row, then
+/// the rows the terminal soft-wrapped it onto. Blanks at the end of a row that wrapped are in
+/// the middle of the line and stay; those at the end of the line go.
+fn logical_lines(core: &AppCore, pane: PaneId) -> Vec<(std::ops::RangeInclusive<u16>, String)> {
+    let Some(frame) = core.frames.get(&pane) else {
+        return Vec::new();
+    };
+    let mut lines: Vec<(std::ops::RangeInclusive<u16>, String)> = Vec::new();
+    for row in 0..frame.rows {
+        let text = row_text(frame, row);
+        match lines.last_mut() {
+            Some((rows, line)) if frame.row_continues_previous(row) => {
+                *rows = *rows.start()..=row;
+                line.push_str(&text);
+            }
+            _ => lines.push((row..=row, text)),
+        }
+    }
+    for (_, line) in &mut lines {
+        line.truncate(line.trim_end().len());
+    }
+    lines
+}
+
+/// Row `row` of `frame` as text, every cell of it: a blank cell is a space.
+fn row_text(frame: &iskra_vt::Frame, row: u16) -> String {
+    let mut line = String::new();
+    for col in 0..frame.cols {
+        match frame.cell(row, col).map(|c| c.text.as_str()) {
+            Some(text) if !text.is_empty() => line.push_str(text),
+            _ => line.push(' '),
+        }
+    }
+    line
 }
 
 /// Whether `pane`'s cursor sits right after a `/bin/sh` prompt (`$ `, or `# ` as root).

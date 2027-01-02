@@ -687,6 +687,18 @@ pub(crate) mod tests {
     /// A stand-in for OpenSSH: the "remote" is this machine, the master is a sleeping process
     /// whose pid sits in the control path, and `-O forward -L a:b` symlinks `a` to `b` (connecting
     /// to a symlink reaches the socket it points at).
+    /// Whether the script is the first process of a session, which has no terminal. Without
+    /// `/proc` a process that leads its group stands for it: nothing but `setsid` makes this
+    /// one do that.
+    #[cfg(target_os = "linux")]
+    const LEADS_ITS_SESSION: &str = r#"[ "$(cut -d' ' -f6 "/proc/$$/stat")" = $$ ]"#;
+    #[cfg(not(target_os = "linux"))]
+    const LEADS_ITS_SESSION: &str = r#"[ "$(ps -o pgid= -p $$ | tr -d ' ')" = $$ ]"#;
+
+    fn fake_ssh() -> String {
+        FAKE_SSH.replace("LEADS_ITS_SESSION", LEADS_ITS_SESSION)
+    }
+
     const FAKE_SSH: &str = r#"#!/bin/sh
 echo "$*" >> "$(dirname "$0")/ssh.log"
 ctl=""; op=""; fwd=""; master=0
@@ -716,7 +728,7 @@ case "$op" in
   exit) kill "$(cat "$ctl")"; rm -f "$ctl" "$ctl.fwd"; exit 0 ;;
 esac
 if [ "$master" = 1 ]; then
-  [ "$(cut -d' ' -f6 "/proc/$$/stat")" = $$ ] &&
+  LEADS_ITS_SESSION &&
     echo "no terminal, askpass: $SSH_ASKPASS_REQUIRE" >> "$(dirname "$0")/ssh.log"
   nohup sleep 600 >/dev/null 2>&1 &
   echo $! > "$ctl"
@@ -753,7 +765,7 @@ exec sh -c "$*"
             let write_exe = |name: &str, body: &str| {
                 write_script(&dir.join(name), body);
             };
-            write_exe("ssh", FAKE_SSH);
+            write_exe("ssh", &fake_ssh());
             // The remote `iskra`: answers `ensure-server` for the test server.
             write_exe(
                 "remote-iskra",
@@ -823,7 +835,7 @@ exec sh -c "$*"
     fn programs_that_connect_at_once_share_one_master() {
         let fx = Fixture::new("race", PROTOCOL_VERSION);
         // Logging in takes a while.
-        let slow = FAKE_SSH.replace("  nohup sleep", "  sleep 0.5; nohup sleep");
+        let slow = fake_ssh().replace("  nohup sleep", "  sleep 0.5; nohup sleep");
         write_script(&fx.dir.join("ssh"), &slow);
         let opened = std::thread::scope(|s| {
             let open = || Tunnel::open(fx.target(), fx.local(), MasterMode::Batch).map(drop);

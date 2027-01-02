@@ -76,7 +76,7 @@ impl Pty {
     pub fn spawn(cfg: &PtySpawnConfig<'_>) -> io::Result<Self> {
         let mut master_fd: libc::c_int = -1;
         let mut slave_fd: libc::c_int = -1;
-        let ws = libc::winsize {
+        let mut ws = libc::winsize {
             ws_row: cfg.rows.max(1),
             ws_col: cfg.cols.max(1),
             ws_xpixel: cfg.pixel_w,
@@ -88,8 +88,9 @@ impl Pty {
                 &mut master_fd,
                 &mut slave_fd,
                 ptr::null_mut(),
-                ptr::null(),
-                &ws,
+                // Mutable on macOS, const on Linux; neither writes through them.
+                ptr::null_mut(),
+                &raw mut ws,
             )
         };
         if rc != 0 {
@@ -201,7 +202,7 @@ impl Pty {
                     }
                 }
 
-                libc::execvpe(prog_c.as_ptr(), argv_ptrs.as_ptr(), envp_ptrs.as_ptr());
+                exec_with_env(prog_c.as_ptr(), argv_ptrs.as_ptr(), envp_ptrs.as_ptr());
                 let line = not_run.line(io::Error::last_os_error().raw_os_error().unwrap_or(0));
                 libc::write(libc::STDERR_FILENO, line.as_ptr().cast(), line.len());
                 if exec_w >= 0 {
@@ -209,7 +210,7 @@ impl Pty {
                 }
                 for shell in &fallbacks {
                     let argv = [shell.as_ptr(), ptr::null()];
-                    libc::execvpe(shell.as_ptr(), argv.as_ptr(), envp_ptrs.as_ptr());
+                    exec_with_env(shell.as_ptr(), argv.as_ptr(), envp_ptrs.as_ptr());
                 }
                 libc::_exit(127);
             }
@@ -719,6 +720,39 @@ impl NotRun {
     }
 }
 
+/// `execvpe`: replace this process with `prog` (looked up on `PATH`), given `envp` as its whole
+/// environment. Returns only on failure. Called between `fork` and `exec`, so it must not
+/// allocate.
+///
+/// # Safety
+/// `prog` is a NUL-terminated string, and `argv` and `envp` are NULL-terminated arrays of such
+/// strings, all alive for the call.
+#[cfg(target_os = "linux")]
+unsafe fn exec_with_env(
+    prog: *const libc::c_char,
+    argv: *const *const libc::c_char,
+    envp: *const *const libc::c_char,
+) {
+    unsafe { libc::execvpe(prog, argv, envp) };
+}
+
+/// macOS has no `execvpe`: point `environ` at `envp` and let `execvp` hand it on. The child is
+/// about to be replaced, so nothing else sees the swap.
+///
+/// # Safety
+/// As above.
+#[cfg(target_os = "macos")]
+unsafe fn exec_with_env(
+    prog: *const libc::c_char,
+    argv: *const *const libc::c_char,
+    envp: *const *const libc::c_char,
+) {
+    unsafe {
+        *libc::_NSGetEnviron() = envp.cast_mut().cast();
+        libc::execvp(prog, argv);
+    }
+}
+
 /// A non-blocking, close-on-exec pipe as (read end, write end).
 fn exec_pipe() -> Option<(OwnedFd, OwnedFd)> {
     iskra_os::nonblocking_pipe().ok()
@@ -843,11 +877,14 @@ mod tests {
 
         signal(&pty, libc::SIGCONT);
         let mut quick_again = false;
-        crate::testing::wait_until("the program to read all of it", || {
+        // As often as the server tries: macOS takes 1 KiB at a time.
+        let deadline = Instant::now() + crate::testing::WAIT_TIMEOUT;
+        while pty.has_pending_writes() {
+            assert!(Instant::now() < deadline, "the program did not read it all");
+            std::thread::sleep(Duration::from_millis(1));
             pty.flush_writes().expect("write");
             quick_again |= later(&pty);
-            (!pty.has_pending_writes()).then_some(())
-        });
+        }
         assert!(quick_again, "a program that reads again is served quickly");
     }
 

@@ -9755,13 +9755,13 @@ pub struct ServerOptions {
 }
 
 impl ServerOptions {
-    /// `runtime_dir` from `$XDG_RUNTIME_DIR` and `home` from `$HOME`; no shell or config
+    /// `runtime_dir` from the environment and `home` from `$HOME`; no shell or config
     /// override, no log to look after, and neither sessions nor history saved.
     pub fn from_env() -> Self {
         Self {
             shell_override: None,
             config_path: None,
-            runtime_dir: std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from),
+            runtime_dir: iskra_nvim::runtime_dir_from_env(),
             home: std::env::var_os("HOME").map(PathBuf::from),
             stderr_log: None,
             saved_sessions: None,
@@ -10805,15 +10805,18 @@ mod tests {
         };
         // The focused right pane runs `cat -v` under a process named like a Nix `wrapProgram`
         // binary (`.cat-wrapped`); the tty echoes a key written to it as `^[[…`.
-        let wrapped = srv.dir().join(".cat-wrapped");
-        crate::testing::write_script(&wrapped, "#!/bin/sh\necho ready\ncat -v\n");
+        let wrapped = crate::testing::program_named(srv.dir(), ".cat-wrapped");
         let right = match rpc(ClientMsg::SplitPane {
             session: Some("pt".into()),
             pane: Some(left),
             axis: SplitAxis::Horizontal,
             ratio: 0.5,
             cwd: None,
-            command: Some(vec![wrapped.to_string_lossy().into_owned(), "-v".into()]),
+            command: Some(vec![
+                wrapped.to_string_lossy().into_owned(),
+                "-c".into(),
+                "echo ready; cat -v; :".into(),
+            ]),
             focus: true,
         }) {
             Some(ServerMsg::PaneCreated { pane, .. }) => pane,
@@ -10898,8 +10901,7 @@ mod tests {
         let mut ctl = srv.connect();
         for name in ["lazygit", "editor-with-a-long-name"] {
             for file in [name.to_string(), format!(".{name}-wrapped")] {
-                let program = srv.dir().join(&file);
-                crate::testing::write_script(&program, "#!/bin/sh\necho ready\ncat -v\n");
+                let program = crate::testing::program_named(srv.dir(), &file);
                 let session = file.trim_start_matches('.').to_string();
                 let created = rpc(
                     &mut ctl,
@@ -10908,7 +10910,11 @@ mod tests {
                         cols: 80,
                         rows: 24,
                         cwd: None,
-                        command: vec![program.display().to_string()],
+                        command: vec![
+                            program.display().to_string(),
+                            "-c".into(),
+                            "echo ready; cat -v; :".into(),
+                        ],
                         pinned: false,
                         hidden: true,
                     },
@@ -11357,7 +11363,9 @@ mod tests {
         srv.wait_capture_contains(pane1, "CD_DONE");
 
         let mut c2 = srv.connect();
-        wait_cwd(&mut c2, pane1, "/tmp");
+        // A link to `/private/tmp` on macOS.
+        let tmp = std::fs::canonicalize("/tmp").unwrap();
+        wait_cwd(&mut c2, pane1, tmp.to_str().unwrap());
         write_frame_blocking(
             &mut c2,
             &ClientMsg::SplitPane {
@@ -16263,7 +16271,11 @@ mod tests {
                 axis: SplitAxis::Horizontal,
                 ratio: 0.5,
                 cwd: None,
-                command: Some(vec!["sh".into(), "-c".into(), "pwd; sleep 5".into()]),
+                command: Some(vec![
+                    "sh".into(),
+                    "-c".into(),
+                    "basename \"$PWD\"; sleep 5".into(),
+                ]),
                 focus: false,
             },
         ) else {
@@ -16277,7 +16289,11 @@ mod tests {
                 session: Some("proj".to_string()),
                 name: Some("tab2".to_string()),
                 cwd: None,
-                command: Some(vec!["sh".into(), "-c".into(), "pwd; sleep 5".into()]),
+                command: Some(vec![
+                    "sh".into(),
+                    "-c".into(),
+                    "basename \"$PWD\"; sleep 5".into(),
+                ]),
                 focus: true,
             },
         ) else {
@@ -16303,8 +16319,10 @@ mod tests {
                 std::thread::sleep(Duration::from_millis(20));
             }
         };
-        wait_capture(&mut ctl, split_p, &dir_b_s);
-        wait_capture(&mut ctl, tab2_p, &dir_a_s);
+        // The directory's name and not its path, which wraps in a split pane once the temp dir
+        // is long enough.
+        wait_capture(&mut ctl, split_p, "proj-b");
+        wait_capture(&mut ctl, tab2_p, "proj-a");
 
         // Pin `Session.cwd` to `dir_b` via `SetSessionCwd`, and confirm a third tab starts in `dir_b`.
         assert!(matches!(
@@ -16323,13 +16341,17 @@ mod tests {
                 session: Some("proj".to_string()),
                 name: Some("tab3".to_string()),
                 cwd: None,
-                command: Some(vec!["sh".into(), "-c".into(), "pwd; sleep 5".into()]),
+                command: Some(vec![
+                    "sh".into(),
+                    "-c".into(),
+                    "basename \"$PWD\"; sleep 5".into(),
+                ]),
                 focus: true,
             },
         ) else {
             panic!("expected PaneCreated for tab3");
         };
-        wait_capture(&mut ctl, tab3_p, &dir_b_s);
+        wait_capture(&mut ctl, tab3_p, "proj-b");
 
         // With the session's directory gone, a tab starts where the focused pane is and says why.
         std::fs::remove_dir_all(&dir_b).unwrap();
@@ -16346,7 +16368,7 @@ mod tests {
                 command: Some(vec![
                     "sh".into(),
                     "-c".into(),
-                    "echo in:$(pwd); sleep 5".into(),
+                    "echo in:$(basename \"$PWD\"); sleep 5".into(),
                 ]),
                 focus: true,
             },
@@ -16354,7 +16376,7 @@ mod tests {
             panic!("expected PaneCreated for the tab without a directory");
         };
         wait_capture(&mut ctl, gone_p, "cannot go to");
-        wait_capture(&mut ctl, gone_p, &format!("in:{dir_a_s}"));
+        wait_capture(&mut ctl, gone_p, "in:proj-a");
 
         // Switch server policy to `new_tab_cwd = Pane`: now a new tab from `tab2_p` (in `dir_a`)
         // inherits `dir_a` even though `Session.cwd` is `dir_b`.
@@ -16380,13 +16402,17 @@ mod tests {
                 session: Some("proj".to_string()),
                 name: Some("tab4".to_string()),
                 cwd: None,
-                command: Some(vec!["sh".into(), "-c".into(), "pwd; sleep 5".into()]),
+                command: Some(vec![
+                    "sh".into(),
+                    "-c".into(),
+                    "basename \"$PWD\"; sleep 5".into(),
+                ]),
                 focus: true,
             },
         ) else {
             panic!("expected PaneCreated for tab4");
         };
-        wait_capture(&mut ctl, tab4_p, &dir_a_s);
+        wait_capture(&mut ctl, tab4_p, "proj-a");
 
         let _ = std::fs::remove_dir_all(&base);
     }
@@ -16791,9 +16817,9 @@ mod tests {
         type_line(&mut ctl, pane, "ready");
         layouts_until("ready");
 
-        // `cat` writes the line back in one go.
+        // `cat` writes the line back in one go. macOS keeps no more than 1024 bytes of a line.
         let report = "\x1b]7501;state=working:app=claude-code\x07";
-        type_line(&mut ctl, pane, &format!("{}FLOODED", report.repeat(90)));
+        type_line(&mut ctl, pane, &format!("{}FLOODED", report.repeat(20)));
         let layouts = layouts_until("FLOODED");
         assert!((1..=5).contains(&layouts), "{layouts} layouts");
         assert_eq!(

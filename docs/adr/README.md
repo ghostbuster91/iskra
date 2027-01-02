@@ -43,6 +43,7 @@ Decisions that shape `iskra`'s architecture, invariants, and empirical tradeoffs
 | [0038](0038-command-history.md) | iskra Keeps the History of Shell Commands, With Where They Ran and How They Ended | Accepted |
 | [0039](0039-iskra-open-is-routed-by-the-window.md) | `iskra open` Is Routed by the Window That Shows Its Pane | Accepted |
 | [0040](0040-os-crate.md) | `iskra-os`: One Crate for What Linux and macOS Answer Differently | Accepted |
+| [0041](0041-macos-appkit-shell.md) | macOS: an AppKit Shell Beside the Wayland One | Accepted |
 
 Numbers 0007–0009 are unused.
 

@@ -87,9 +87,15 @@ iskra-gui = [
     "iskra-version",
     "iskra-vt",
     "libc",
+    # AppKit, for the macOS shell only (ADR-0041).
+    "objc2",
+    "objc2-app-kit",
+    "objc2-core-foundation",
+    "objc2-foundation",
     "pollster",
     "raw-window-handle",
     "serde_json",
+    # Wayland and D-Bus, for the Linux shell only.
     "smithay-client-toolkit",
     "wayland-backend",
     "wgpu",
@@ -134,13 +140,14 @@ iskra-server = [
     "iskra-transfer",
     "cosmic-text",
     "mlua*",
+    "objc2*",
     "smithay-*",
     "wayland-*",
     "wgpu*",
     "xkbcommon*",
     "zbus*",
 ]
-iskra-cli = ["iskra-gui", "iskra-server", "iskra-vt", "wayland-*", "wgpu*"]
+iskra-cli = ["iskra-gui", "iskra-server", "iskra-vt", "objc2*", "wayland-*", "wgpu*"]
 # The wire contract sits on `iskra-os` and on nothing else of ours.
 iskra-proto = ["iskra-*", "!iskra-os", "mlua*"]
 

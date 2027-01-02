@@ -16,7 +16,8 @@ use crate::servers::ServerId;
 use crate::titlebar::ResizeEdge;
 
 /// Hands a worker thread's result to the thread that owns the GUI and wakes its event loop.
-/// Which loop that is (calloop under Wayland and in tests) is the host's business.
+/// Which loop that is (calloop under Wayland and in tests, the AppKit run loop on macOS) is the
+/// host's business.
 pub struct LoopSender<T>(Arc<dyn Fn(T) + Send + Sync>);
 
 impl<T> LoopSender<T> {

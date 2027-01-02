@@ -3469,6 +3469,14 @@ impl Terminal {
         };
         unsafe {
             ffi::ghostty_key_encoder_setopt_from_terminal(self.key_encoder, self.raw);
+            // On macOS the library takes Alt for an Option key that composed the text, and drops
+            // it, unless told otherwise. A window sends Alt only when it is meant as Alt.
+            let option_as_alt = ffi::GHOSTTY_OPTION_AS_ALT_TRUE;
+            ffi::ghostty_key_encoder_setopt(
+                self.key_encoder,
+                ffi::GHOSTTY_KEY_ENCODER_OPT_MACOS_OPTION_AS_ALT,
+                (&raw const option_as_alt).cast(),
+            );
             ffi::ghostty_key_event_set_action(self.key_event, action);
             ffi::ghostty_key_event_set_key(self.key_event, input.key as c_int);
             ffi::ghostty_key_event_set_mods(self.key_event, input.mods.0);

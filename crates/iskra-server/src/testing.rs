@@ -99,6 +99,11 @@ impl TestServer {
         Self::spawn(Some(config), shell.to_str().expect("UTF-8 temp dir"))
     }
 
+    /// Start a server whose panes run `shell`.
+    pub fn start_with_shell(shell: &Path) -> Self {
+        Self::spawn(None, shell.to_str().expect("UTF-8 temp dir"))
+    }
+
     /// Start a server whose config file ([`Self::config_path`]) holds `toml`.
     pub fn start_with_config(toml: &str) -> Self {
         Self::spawn(Some(("config.toml", toml)), "/bin/sh")
@@ -265,14 +270,17 @@ impl TestServer {
         stream
     }
 
-    /// Poll `CapturePane` until the pane's viewport contains `needle`; returns that capture.
+    /// Poll `CapturePane` until the pane's viewport contains `needle`; returns that capture. A
+    /// capture has one line per row, so `needle` (a long temp path) may go on in the next one.
     pub fn wait_capture_contains(&self, pane: PaneId, needle: &str) -> String {
         let mut ctl = self.connect();
         wait_until(&format!("pane {} to show {needle:?}", pane.0), || {
             write_frame_blocking(&mut ctl, &ClientMsg::CapturePane { pane, lines: None })
                 .expect("send CapturePane");
             match read_frame_blocking::<_, ServerMsg>(&mut ctl) {
-                Ok(Some(ServerMsg::CapturedText { text, .. })) if text.contains(needle) => {
+                Ok(Some(ServerMsg::CapturedText { text, .. }))
+                    if text.contains(needle) || text.replace('\n', "").contains(needle) =>
+                {
                     Some(text)
                 }
                 _ => None,
@@ -299,6 +307,26 @@ impl Drop for TestServer {
             std::panic::resume_unwind(panic);
         }
     }
+}
+
+/// A program called `name` in `dir`, for tests of what the server does with a pane's foreground
+/// program: `bash` under another name, to be run as `<path> -c '<commands>; :'` (the `:` keeps
+/// the shell there while its commands run, in place of becoming the last one).
+///
+/// A link and not a `#!` script, which is named after its interpreter on macOS (see
+/// `iskra_os::process_name`).
+pub fn program_named(dir: &Path, name: &str) -> PathBuf {
+    let bash = std::env::var_os("PATH")
+        .into_iter()
+        .flat_map(|path| std::env::split_paths(&path).collect::<Vec<_>>())
+        .map(|dir| dir.join("bash"))
+        .find(|candidate| candidate.is_file())
+        .unwrap_or_else(|| panic!("the tests need `bash` on PATH"));
+    let link = dir.join(name);
+    let _ = std::fs::remove_file(&link);
+    std::os::unix::fs::symlink(&bash, &link)
+        .unwrap_or_else(|e| panic!("link {} to {}: {e}", link.display(), bash.display()));
+    link
 }
 
 /// Call `probe` every 10 ms until it returns `Some`, panicking with `what` after
