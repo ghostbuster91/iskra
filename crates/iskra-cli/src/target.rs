@@ -4,6 +4,7 @@ use std::path::Path;
 
 use iskra_proto::{ClientMsg, LayoutSnapshot, PaneId, ServerMsg, TabId};
 
+use crate::agent::{find_pane, get_overview};
 use crate::{fail, fail_code, get_overview_or_fail, resolve_single_pane, rpc};
 
 pub(crate) fn env_session() -> Option<String> {
@@ -22,6 +23,44 @@ pub(crate) fn env_pane() -> Option<PaneId> {
 
 fn env_id(name: &str) -> Option<u64> {
     std::env::var(name).ok()?.parse().ok()
+}
+
+/// Whether what a command opens takes the focus, and with it the tab on screen.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum TakeFocus {
+    /// Only from the pane the command runs in: an agent in a tab nobody looks at, or in the pane
+    /// beside the one being typed in, leaves the user where they are.
+    #[default]
+    FromOwnPane,
+    /// `--focus`.
+    Always,
+    /// `-b`.
+    Never,
+}
+
+impl TakeFocus {
+    pub fn parse(flag: &str) -> Option<Self> {
+        match flag {
+            "-b" | "--background" => Some(Self::Never),
+            "--focus" => Some(Self::Always),
+            _ => None,
+        }
+    }
+
+    /// The answer as things stand now; ask right before opening, as the user moves meanwhile.
+    /// A command that runs in no pane, or in one that is gone, was started by the user.
+    pub fn now(self, socket: &Path) -> bool {
+        match self {
+            Self::Always => true,
+            Self::Never => false,
+            Self::FromOwnPane => env_pane().is_none_or(|own| {
+                get_overview(socket)
+                    .ok()
+                    .and_then(|ov| find_pane(&ov, own).map(|(_, p)| p.focused))
+                    .unwrap_or(true)
+            }),
+        }
+    }
 }
 
 /// The layout of `session`, or of the session the daemon falls back to.

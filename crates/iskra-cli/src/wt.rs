@@ -21,6 +21,7 @@ use crate::git::{
     is_ignored, is_merged, local_branch, merge_conflicts, merge_target, record_merge_target,
     retarget_merges, toplevel,
 };
+use crate::target::TakeFocus;
 use crate::{
     AgentLaunch, LayoutTab, env_session, is_agent_command, pane_option, rpc, spawn_layout_tab,
 };
@@ -693,10 +694,10 @@ pub fn wt_usage() {
 pub(crate) const WT_USAGE: &str = "Usage: iskra wt <subcommand> [options]\n\n\
          Subcommands:\n  \
            iskra wt add <branch> [--base B] [--name HANDLE] [--layout L] [--agent A]\n               \
-                         [--session S] [-b] [-p TEXT | -P FILE] [--no-hooks] [--no-file-ops]\n               \
+                         [--session S] [-b | --focus] [-p TEXT | -P FILE] [--no-hooks] [--no-file-ops]\n               \
                          [--headless] [--json] [--fork[=PANE]]\n  \
            iskra wt list [--json]                   List git worktrees with live iskra tab/agent status\n  \
-           iskra wt open <handle> [--layout L] [--agent A] [--session S] [-b]\n  \
+           iskra wt open <handle> [--layout L] [--agent A] [--session S] [-b | --focus]\n  \
            iskra wt close <handle>                  Close iskra tab, keep git worktree\n  \
            iskra wt remove <handle> [-f|--force] [--keep-branch]\n  \
            iskra wt merge [handle] [--rebase|--squash|--merge] [--into BASE] [--keep] [--dry-run]\n  \
@@ -733,7 +734,7 @@ fn cmd_wt_add(socket: &Path, cwd: &Path, args: &[String]) -> Result<(), crate::a
     let mut layout_name: Option<String> = None;
     let mut agent_override: Option<String> = None;
     let mut session_override: Option<String> = None;
-    let mut background = false;
+    let mut focus = TakeFocus::default();
     let mut prompt: Option<String> = None;
     let mut no_hooks = false;
     let mut no_file_ops = false;
@@ -785,7 +786,7 @@ fn cmd_wt_add(socket: &Path, cwd: &Path, args: &[String]) -> Result<(), crate::a
                         .clone(),
                 );
             }
-            "-b" | "--background" => background = true,
+            flag if let Some(f) = TakeFocus::parse(flag) => focus = f,
             "-p" | "--prompt" => {
                 i += 1;
                 prompt = Some(
@@ -847,8 +848,10 @@ fn cmd_wt_add(socket: &Path, cwd: &Path, args: &[String]) -> Result<(), crate::a
         if let Some(p) = prompt {
             fork_args.extend(["-p".to_string(), p]);
         }
-        if background {
-            fork_args.push("-b".to_string());
+        match focus {
+            TakeFocus::FromOwnPane => {}
+            TakeFocus::Always => fork_args.push("--focus".to_string()),
+            TakeFocus::Never => fork_args.push("-b".to_string()),
         }
         if as_json {
             fork_args.push("--json".to_string());
@@ -889,7 +892,7 @@ fn cmd_wt_add(socket: &Path, cwd: &Path, args: &[String]) -> Result<(), crate::a
                 agent: &agent,
                 prompt: prompt.as_deref(),
             },
-            !background,
+            focus,
         )?;
         created_tab = Some(tab);
         created_pane = Some(pane);
@@ -1187,7 +1190,7 @@ pub(crate) fn open_worktree_tab(
     layout_name: Option<&str>,
     session: Option<&str>,
     launch: &AgentLaunch,
-    focus: bool,
+    focus: TakeFocus,
 ) -> Result<LayoutTab, String> {
     let layout = worktree_layout(&wt.cfg, layout_name)?;
     let session_target = session.map(str::to_string).or_else(env_session);
@@ -1276,7 +1279,7 @@ fn cmd_wt_open(socket: &Path, cwd: &Path, args: &[String]) -> Result<(), String>
     let mut layout_name: Option<String> = None;
     let mut agent_override: Option<String> = None;
     let mut session_override: Option<String> = None;
-    let mut background = false;
+    let mut focus = TakeFocus::default();
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -1304,7 +1307,7 @@ fn cmd_wt_open(socket: &Path, cwd: &Path, args: &[String]) -> Result<(), String>
                         .clone(),
                 );
             }
-            "-b" | "--background" => background = true,
+            flag if let Some(f) = TakeFocus::parse(flag) => focus = f,
             other if !other.starts_with('-') && target.is_none() => {
                 target = Some(other.to_string())
             }
@@ -1320,6 +1323,13 @@ fn cmd_wt_open(socket: &Path, cwd: &Path, args: &[String]) -> Result<(), String>
 
     let overview = fetch_overview_best_effort(socket);
     if let Some(found) = find_tab_for_handle(&overview, &handle, Some(&wt.path)) {
+        if !focus.now(socket) {
+            println!(
+                "already open in {}:tab={} ({handle})",
+                found.session, found.id.0
+            );
+            return Ok(());
+        }
         match rpc(
             socket,
             ClientMsg::SelectTabById {
@@ -1354,7 +1364,7 @@ fn cmd_wt_open(socket: &Path, cwd: &Path, args: &[String]) -> Result<(), String>
             agent: &agent,
             prompt: None,
         },
-        !background,
+        focus,
     )?;
     println!(
         "opened `{handle}` tab={} pane={}",

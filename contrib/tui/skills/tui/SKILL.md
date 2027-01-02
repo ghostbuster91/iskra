@@ -17,8 +17,10 @@ send it data. Everything you need is on this page: don't read the helper's sourc
 or preview before opening, because `open` refuses a spec with problems and prints them.
 
 `open` runs with your Bash tool **in the background**. It opens the TUI in a split to the right of
-your pane (`--down` below it, `--popup` floating), focuses it, prints `pane=<id>` to stderr, and
-waits until it closes. `--feed FILE` makes the TUI apply every JSON patch line that FILE holds or
+your pane (`--down` below it, `--popup` floating), prints `pane=<id>` to stderr, and waits until it
+closes. The focus stays where the person has it, who may be typing in another pane, tab or session.
+Pass `--focus` only when they asked to be taken to the TUI. A popup always takes the keyboard of
+your session, whichever tab it shows, so use `--popup` only when they asked for one. `--feed FILE` makes the TUI apply every JSON patch line that FILE holds or
 that is appended to it later, so a script needs no pane id to update it. FILE's directory has to
 exist; the file itself does not, and whatever writes the feed can start in the same turn as `open`,
 before or after it.

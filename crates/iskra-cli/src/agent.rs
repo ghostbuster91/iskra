@@ -23,6 +23,7 @@ use crate::git::{
     merge_target, toplevel, uncommitted_patch,
 };
 use crate::inbox::request_rpc;
+use crate::target::TakeFocus;
 use crate::wt::{self, WtCreateOpts};
 use crate::{AgentLaunch, env_pane, pane_option, resolve_single_pane, rpc};
 
@@ -530,7 +531,7 @@ pub(crate) fn open_placed(
     placement: Placement,
     cwd: Option<String>,
     argv: Vec<String>,
-    focus: bool,
+    focus: TakeFocus,
 ) -> Result<Option<PaneId>, CliError> {
     let session = Some(session_name.to_string());
     let reply = match placement {
@@ -547,7 +548,7 @@ pub(crate) fn open_placed(
                 ratio: 0.5,
                 cwd,
                 command: Some(argv),
-                focus,
+                focus: focus.now(socket),
             },
         )?,
         Placement::Tab => rpc(
@@ -557,7 +558,7 @@ pub(crate) fn open_placed(
                 name: None,
                 cwd,
                 command: Some(argv),
-                focus,
+                focus: focus.now(socket),
             },
         )?,
         Placement::Popup => rpc(
@@ -585,15 +586,15 @@ pub(crate) fn pane_id_or_null(p: Option<PaneId>) -> String {
 }
 
 pub fn fork_usage() -> &'static str {
-    "usage: iskra fork [<pane>] [--right|--down|--tab|--popup] [-p PROMPT] [-b] [--json]\n       \
-     iskra fork [<pane>] --wt [BRANCH | --ask] [--or-new | --new] [--layout L] [--session S] [--no-carry] [-p PROMPT] [-b] [--json]"
+    "usage: iskra fork [<pane>] [--right|--down|--tab|--popup] [-p PROMPT] [-b | --focus] [--json]\n       \
+     iskra fork [<pane>] --wt [BRANCH | --ask] [--or-new | --new] [--layout L] [--session S] [--no-carry] [-p PROMPT] [-b | --focus] [--json]"
 }
 
 pub fn run_fork(socket: &Path, args: &[String]) -> Result<(), CliError> {
     let mut target: Option<String> = None;
     let mut placement = Placement::Right;
     let mut prompt: Option<String> = None;
-    let mut background = false;
+    let mut focus = TakeFocus::default();
     let mut as_json = false;
     let mut wt_mode = false;
     let mut branch: Option<String> = None;
@@ -611,7 +612,7 @@ pub fn run_fork(socket: &Path, args: &[String]) -> Result<(), CliError> {
                 placement = Placement::parse(flag).unwrap_or(Placement::Right);
             }
             "-p" | "--prompt" => prompt = Some(take_value(args, &mut i)?),
-            "-b" | "--background" => background = true,
+            flag if let Some(f) = TakeFocus::parse(flag) => focus = f,
             "--json" => as_json = true,
             "--wt" | "--worktree" => {
                 wt_mode = true;
@@ -655,7 +656,7 @@ pub fn run_fork(socket: &Path, args: &[String]) -> Result<(), CliError> {
                 layout: layout.as_deref(),
                 session: session.as_deref(),
                 prompt: prompt.as_deref(),
-                focus: !background,
+                focus,
                 agent: None,
             },
         )?;
@@ -696,7 +697,7 @@ pub fn run_fork(socket: &Path, args: &[String]) -> Result<(), CliError> {
                 session: session.as_deref(),
                 carry,
                 prompt: prompt.as_deref(),
-                focus: !background,
+                focus,
                 ask,
             },
         )?;
@@ -744,7 +745,7 @@ pub fn run_fork(socket: &Path, args: &[String]) -> Result<(), CliError> {
         placement,
         src.cwd().map(str::to_string),
         argv,
-        !background,
+        focus,
     )?;
     if as_json {
         println!(
@@ -777,7 +778,7 @@ pub struct ForkWtOpts<'a> {
     pub session: Option<&'a str>,
     pub carry: bool,
     pub prompt: Option<&'a str>,
-    pub focus: bool,
+    pub focus: TakeFocus,
 }
 
 pub struct ForkWtResult {
@@ -1178,7 +1179,7 @@ pub(crate) struct NewWtOpts<'a> {
     pub layout: Option<&'a str>,
     pub session: Option<&'a str>,
     pub prompt: Option<&'a str>,
-    pub focus: bool,
+    pub focus: TakeFocus,
     /// Agent command to start; `[worktree] default_agent` when `None`.
     pub agent: Option<&'a str>,
 }
@@ -1404,7 +1405,7 @@ fn diff_command(
 }
 
 pub fn review_usage() -> &'static str {
-    "usage: iskra review [<pane>] [--agent APP] [--scope worktree|staged|branch] [--right|--down|--tab|--popup] [-b] [--json]"
+    "usage: iskra review [<pane>] [--agent APP] [--scope worktree|staged|branch] [--right|--down|--tab|--popup] [-b | --focus] [--json]"
 }
 
 pub fn run_review(socket: &Path, args: &[String]) -> Result<(), CliError> {
@@ -1412,7 +1413,7 @@ pub fn run_review(socket: &Path, args: &[String]) -> Result<(), CliError> {
     let mut agent: Option<String> = None;
     let mut scope: Option<ReviewScope> = None;
     let mut placement = Placement::Right;
-    let mut background = false;
+    let mut focus = TakeFocus::default();
     let mut as_json = false;
     let mut i = 0;
     while i < args.len() {
@@ -1431,7 +1432,7 @@ pub fn run_review(socket: &Path, args: &[String]) -> Result<(), CliError> {
                     }
                 });
             }
-            "-b" | "--background" => background = true,
+            flag if let Some(f) = TakeFocus::parse(flag) => focus = f,
             "--json" => as_json = true,
             other if !other.starts_with('-') && target.is_none() => {
                 target = Some(other.to_string())
@@ -1495,7 +1496,7 @@ pub fn run_review(socket: &Path, args: &[String]) -> Result<(), CliError> {
         placement,
         Some(cwd),
         argv,
-        !background,
+        focus,
     )?;
     if as_json {
         println!(
@@ -1950,7 +1951,7 @@ review = ["sh", "{prompt}"]
                 layout: None,
                 session: None,
                 prompt: None,
-                focus: true,
+                focus: TakeFocus::Always,
                 agent: Some("cat"),
             },
         );
@@ -1964,7 +1965,7 @@ review = ["sh", "{prompt}"]
                 session: None,
                 carry: true,
                 prompt: None,
-                focus: true,
+                focus: TakeFocus::Always,
             },
         );
         for err in [new.err(), fork.err()] {
@@ -2000,7 +2001,7 @@ review = ["sh", "{prompt}"]
             layout: None,
             session: None,
             prompt: None,
-            focus: true,
+            focus: TakeFocus::Always,
             agent: Some("cat"),
         };
         let r = new_worktree_from_pane(server.socket(), &src, &opts)

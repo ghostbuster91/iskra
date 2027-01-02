@@ -424,6 +424,22 @@ iskra send work:@focused "run the tests" --enter    # the focused pane of sessio
 - It is looked up on every call, so a script that does several things to one pane should keep the
   ID: focus can move in between.
 
+**What a command opens takes the focus only from its own pane.** `split`, `new-tab`, `open`, `fork`,
+`review`, `handoff`, `layout-apply`, `wt add` and `wt open` focus what they open, and turn to its tab,
+when the pane they run in has the focus. An agent that starts something in another tab, another
+session or the pane beside yours leaves you where you are. `-b` never takes the focus, not even from
+the command's own pane; `--focus` always does:
+
+```bash
+iskra split -h -b -- cargo test --workspace         # from an agent: keep typing to it
+iskra new-tab --focus --name logs -- journalctl -f  # go there, wherever you are
+```
+
+- Run from outside iskra (a desktop shortcut) or by a key binding, they focus what they open.
+- In a script that opens several, the first takes the focus and the script's pane no longer has it,
+  so the rest do not. Give `--focus` to the one you want to end up in.
+- A popup always takes the keyboard of its session; `-b` and `--focus` change nothing there.
+
 **Serving methods with commands.** Each `--exec` belongs to the `--method` before it:
 
 - The command is split into words like `[editor] run` and runs without a shell. `{path}` becomes the
@@ -1014,8 +1030,8 @@ iskra-tui prompt                         # components, props, actions, layout an
 iskra-tui check spec.json                # the spec's problems, exit 1 if any
 iskra-tui preview spec.json --size 100x30 [--feed feed.jsonl]
                                          # the screen as text, drawn off-screen, after the feed's patches
-iskra-tui open spec.json [--feed feed.jsonl] [--down|--popup]
-                                         # split right of $ISKRA_PANE, focus it, print pane=<id> on stderr,
+iskra-tui open spec.json [--feed feed.jsonl] [--down|--popup] [--focus]
+                                         # split right of $ISKRA_PANE, print pane=<id> on stderr,
                                          # wait for it to close, print {"exitCode","result","state"}
 iskra-tui open - --feed feed.jsonl <<'EOF' … EOF
                                          # the same, with the spec on stdin: written and opened in one command
@@ -1026,6 +1042,7 @@ iskra pane call <pane> act '{"steps":[{"ref":"ok","action":"press","args":["ente
 ```
 
 - **On screen first:** the `tui` skill is written so that an agent's first command after loading it opens the TUI, and the data follows. The skill holds the component and layout reference itself, `open` refuses a spec with problems and prints them, and the spec can come on stdin, so nothing has to be read, checked or previewed before the pane appears.
+- **Your focus stays put:** the TUI opens beside the agent without taking the focus, also when you are in another tab or session. `--focus` goes to it; `--popup` always takes the keyboard.
 - **A progress dashboard with no spec to write:** `examples/progress.json` in the plugin is a template for a test run, a build, a benchmark or any job with steps. It draws a header, a meter, a trend line, a table, a Problems box and a Log box from state alone (`title`, `phase`, `detail`, `elapsed`, `bad`, `progress`, `summary`, `trend`, `trend_label`, `columns`, `rows`, `problems`, `log`), so opening it with `--feed` and appending `replace` patches is all it takes. `examples/cargo-test.ts FEED [cargo test arguments]` is such a feed for `cargo test`: it counts the tests first, turns libtest's output into patches a few times a second, reports the same progress to the sidebar with `iskra set-status --id tests`, and exits with cargo's code.
 - **Live data:** send JSON patches directly with `iskra pane call <pane> patch …` (works across `iskra remote` with zero polling), or pass `--feed feed.jsonl` so a separate shell script can append JSONL patch lines. Values you changed in the TUI are not overwritten.
 - **Real data only:** json-render's own prompt asks for "realistic sample data" to fill a screen. `iskra-tui prompt` drops that and tells the agent to show only data it read, measured or was given, with an empty state until live updates fill it.

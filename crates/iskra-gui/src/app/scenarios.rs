@@ -10281,6 +10281,86 @@ fn run_beside_window(h: &mut Harness, command: &mut std::process::Command) -> st
     child.wait_with_output().expect("what the command printed")
 }
 
+/// What an agent opens from a tab nobody looks at, or from another session, leaves the user where
+/// they are unless it says `--focus`.
+#[test]
+fn a_pane_opened_from_elsewhere_does_not_take_the_focus() {
+    let mut h = Harness::start("a_pane_opened_from_elsewhere_does_not_take_the_focus");
+    let server = Rc::clone(h.home_server());
+    h.edit_config("[editor]\nrun = [\"tail\", \"-f\"]\n");
+    let file = h.server_dir().join("notes.txt");
+    std::fs::write(&file, "some notes\n").expect("write a file");
+    let file = file.display().to_string();
+    let user = h.wait_until("the shell pane", |core, _| core.focused_pane);
+    let home = h.core().session_name.clone();
+    new_session_on(&server, "other");
+
+    let in_background = |h: &mut Harness, session: &str| {
+        let opened = h.cli_request(&ClientMsg::NewTab {
+            session: Some(session.to_string()),
+            cwd: None,
+            command: Some(vec!["cat".to_string()]),
+            focus: false,
+            name: None,
+        });
+        match opened {
+            ServerMsg::PaneCreated { pane, .. } => pane,
+            other => panic!("expected PaneCreated, got {other:?}"),
+        }
+    };
+    let focused_in = |h: &mut Harness, session: &str| {
+        let ServerMsg::OverviewUpdate(overview) = h.cli_request(&ClientMsg::GetOverview) else {
+            panic!("expected the overview");
+        };
+        let found = overview.iter().find(|s| s.name == session);
+        found.expect("the session").focused_pane
+    };
+    let run = |h: &mut Harness, session: &str, own: PaneId, args: &[&str]| {
+        let mut command = std::process::Command::new(workspace_cli());
+        command
+            .args(args)
+            .env("ISKRA_SOCKET", server.socket())
+            .env("ISKRA_CONFIG", server.config_path())
+            .env("ISKRA_SESSION", session)
+            .env("ISKRA_PANE", own.0.to_string())
+            .env_remove("ISKRA_TAB");
+        let out = run_beside_window(h, &mut command);
+        assert!(out.status.success(), "{args:?}: {out:?}");
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+
+    let commands: [&[&str]; 3] = [
+        &["split", "-h", "--", "cat"],
+        &["new-tab", "--", "cat"],
+        &["open", &file, "--right"],
+    ];
+    for session in [home.as_str(), "other"] {
+        let agent = in_background(&mut h, session);
+        let before = focused_in(&mut h, session);
+        for args in commands {
+            run(&mut h, session, agent, args);
+            assert_eq!(focused_in(&mut h, session), before, "{session}: {args:?}");
+        }
+    }
+    assert_eq!(h.core().focused_pane, Some(user));
+    assert_eq!(h.core().session_name, home);
+
+    // Asked for, it does; and so it does from the pane that has the focus, unless told not to.
+    let agent = in_background(&mut h, &home);
+    let taken = run(&mut h, &home, agent, &["split", "--focus", "--", "cat"]);
+    let taken = PaneId(taken.parse().expect("a pane id"));
+    h.wait_until("the pane asked for", |core, _| {
+        (core.focused_pane == Some(taken)).then_some(())
+    });
+    run(&mut h, &home, taken, &["split", "-b", "--", "cat"]);
+    assert_eq!(focused_in(&mut h, &home), taken);
+    let next = run(&mut h, &home, taken, &["split", "--", "cat"]);
+    let next = PaneId(next.parse().expect("a pane id"));
+    h.wait_until("the pane opened from the focused one", |core, _| {
+        (core.focused_pane == Some(next)).then_some(())
+    });
+}
+
 /// Several files opened at once (a file manager's selection) end up in one editor: the popup
 /// started for the first is not replaced by the second.
 #[test]

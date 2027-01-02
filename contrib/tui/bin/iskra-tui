@@ -9,8 +9,10 @@
 #   iskra-tui preview SPEC [--size COLSxROWS] [--feed FILE]
 #                                                     the TUI's screen as text, drawn off-screen,
 #                                                     after the patches FILE holds
-#   iskra-tui open SPEC|- [--feed FILE] [--down|--popup]
+#   iskra-tui open SPEC|- [--feed FILE] [--down|--popup] [--focus]
 #                                                     open it beside this pane, print the outcome;
+#                                                     the focus stays where it is without --focus
+#                                                     (a popup always takes it);
 #                                                     `-` reads the spec from stdin
 
 # The Nix package pins these to the store (still overridable).
@@ -30,7 +32,7 @@ die() {
 }
 
 usage() {
-  die_with 2 "usage: iskra-tui prompt | check SPEC | preview SPEC [--size COLSxROWS] [--feed FILE] | open SPEC|- [--feed FILE] [--down|--popup]"
+  die_with 2 "usage: iskra-tui prompt | check SPEC | preview SPEC [--size COLSxROWS] [--feed FILE] | open SPEC|- [--feed FILE] [--down|--popup] [--focus]"
 }
 
 # Absolute, so the pane the daemon starts finds the same Node.js the agent has on PATH.
@@ -89,6 +91,7 @@ open_tui() {
   shift
   feed_arg=""
   place_set=0
+  focus="-b"
   while [ $# -gt 0 ]; do
     case "$1" in
       --feed)
@@ -106,6 +109,7 @@ open_tui() {
         place="popup"
         place_set=1
         ;;
+      --focus) focus="--focus" ;;
       *) usage ;;
     esac
     shift
@@ -126,8 +130,8 @@ open_tui() {
   set -- "$node" "$app" show "$spec" "$out" --iskra "$ISKRA_BIN" --opened-by "$ISKRA_PANE"
   [ -n "$feed" ] && set -- "$@" --feed "$feed"
   case "$place" in
-    right) pane=$("$ISKRA_BIN" split -h --cwd "$PWD" -- "$@") ;;
-    down) pane=$("$ISKRA_BIN" split -v --cwd "$PWD" -- "$@") ;;
+    right) pane=$("$ISKRA_BIN" split -h "$focus" --cwd "$PWD" -- "$@") ;;
+    down) pane=$("$ISKRA_BIN" split -v "$focus" --cwd "$PWD" -- "$@") ;;
     popup) pane=$("$ISKRA_BIN" popup --cwd "$PWD" -- "$@") ;;
   esac
   [ -n "$pane" ] || die "couldn't open a pane for the TUI"

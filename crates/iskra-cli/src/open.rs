@@ -35,10 +35,11 @@ use iskra_proto::{
 use serde_json::{Value, json};
 
 use crate::lua_do::SocketScriptHost;
+use crate::target::TakeFocus;
 use crate::{env_pane, env_session, fail, fail_code, pane_option};
 
 pub(crate) const OPEN_USAGE: &str = "usage: iskra open <target>... [--pane ID] [--cwd DIR] [--line N] [--col N] \
-[--right|--down|--tab|--popup] [--ratio R] [--width W] [--height H] [-b] [--rule NAME] [--dry-run] [--json]\n       \
+[--right|--down|--tab|--popup] [--ratio R] [--width W] [--height H] [-b | --focus] [--rule NAME] [--dry-run] [--json]\n       \
 iskra open --list [--json]";
 
 /// How deep `iskra.open` may call itself from openers it runs.
@@ -69,6 +70,7 @@ pub(crate) fn run(socket: &Path, args: &[String]) {
     let mut open = OpenArgs::default();
     let mut json = false;
     let mut list = false;
+    let mut focus = TakeFocus::default();
     let mut targets: Vec<String> = Vec::new();
     let mut i = 0;
     let value = |i: &mut usize, flag: &str| -> String {
@@ -99,7 +101,7 @@ pub(crate) fn run(socket: &Path, args: &[String]) {
             "--json" => json = true,
             "--list" => list = true,
             "--dry-run" | "-n" => open.dry_run = true,
-            "-b" | "--background" => open.over.focus = Some(false),
+            flag if let Some(f) = TakeFocus::parse(flag) => focus = f,
             "--right" => set_target(&mut open.over, CommandTarget::Split(SplitAxis::Horizontal)),
             "--down" => set_target(&mut open.over, CommandTarget::Split(SplitAxis::Vertical)),
             "--tab" => set_target(&mut open.over, CommandTarget::Tab),
@@ -164,6 +166,12 @@ pub(crate) fn run(socket: &Path, args: &[String]) {
     if open.pane.is_none() {
         open.pane = env_pane();
     }
+    // Where the command may take the focus, the rule says whether it does.
+    open.over.focus = match focus {
+        TakeFocus::Always => Some(true),
+        TakeFocus::FromOwnPane if focus.now(socket) => None,
+        TakeFocus::FromOwnPane | TakeFocus::Never => Some(false),
+    };
     let mut opener = Opener::new(socket, config, runtime);
     if let [target] = targets.as_slice() {
         open.target = target.clone();

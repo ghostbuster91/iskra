@@ -77,7 +77,8 @@ _iskra_wt() {
         '(-l --layout)'{-l,--layout}'[layout from the config]:layout: '
         '(-a --agent)'{-a,--agent}'[agent to start]:agent: '
         '(-s --session)'{-s,--session}'[session to open the tab in]:session: '
-        '(-b --background)'{-b,--background}"[don't switch to the new tab]"
+        '(-b --background --focus)'{-b,--background}"[don't switch to the new tab]"
+        '(-b --background)--focus[switch to the new tab from wherever the focus is]'
       )
       case $words[1] in
         add)
@@ -199,7 +200,8 @@ _iskra_open() {
     '(-n --dry-run)'{-n,--dry-run}'[say where it would open, open nothing]' \
     '--json[print the result as JSON]' \
     '--list[list the open rules and defaults]' \
-    '(-b --background)'{-b,--background}'[leave the focus where it is]' \
+    '(-b --background --focus)'{-b,--background}'[leave the focus where it is]' \
+    '(-b --background)--focus[take the focus from wherever it is]' \
     "($placement)--right[open to the right of the source pane]" \
     "($placement)--down[open below the source pane]" \
     "($placement)--tab[open in a new tab]" \

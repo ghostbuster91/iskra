@@ -51,6 +51,7 @@ use crate::agent::{
     resolve_source_pane, source_root, take_value,
 };
 use crate::git::{current_branch, git_output, toplevel};
+use crate::target::TakeFocus;
 use crate::turn::kept_turns;
 use crate::{AgentLaunch, resolve_single_pane, rpc, wt};
 use serde_json::{Value, json};
@@ -508,7 +509,7 @@ pub fn delivery_text(
 
 pub fn handoff_usage() -> &'static str {
     "usage: iskra handoff [<pane>] [--to-agent APP | --to-pane P [--submit] | --wt [BRANCH] [--to-agent APP] | --ask]\n       \
-     [-p TASK] [--turns N] [--no-git] [--no-carry] [--right|--down|--tab|--popup] [-b] [--json]"
+     [-p TASK] [--turns N] [--no-git] [--no-carry] [--right|--down|--tab|--popup] [-b | --focus] [--json]"
 }
 
 /// Git summary for the brief: branch, diffstat and up to 12 changed files.
@@ -659,7 +660,7 @@ pub fn run_handoff(socket: &Path, args: &[String]) -> Result<(), CliError> {
     let mut submit = false;
     let mut ask = false;
     let mut placement = Placement::Right;
-    let mut background = false;
+    let mut focus = TakeFocus::default();
     let mut as_json = false;
     let mut i = 0;
     while i < args.len() {
@@ -692,7 +693,7 @@ pub fn run_handoff(socket: &Path, args: &[String]) -> Result<(), CliError> {
             "--no-carry" => carry = false,
             "--submit" => submit = true,
             "--ask" => ask = true,
-            "-b" | "--background" => background = true,
+            flag if let Some(f) = TakeFocus::parse(flag) => focus = f,
             "--json" => as_json = true,
             other if !other.starts_with('-') && target.is_none() => {
                 target = Some(other.to_string())
@@ -902,7 +903,7 @@ pub fn run_handoff(socket: &Path, args: &[String]) -> Result<(), CliError> {
             None,
             Some(&src.session_name),
             &AgentLaunch::Argv(&argv),
-            !background,
+            focus,
         )?;
         if as_json {
             println!(
@@ -941,7 +942,7 @@ pub fn run_handoff(socket: &Path, args: &[String]) -> Result<(), CliError> {
         placement,
         src_cwd.clone(),
         argv,
-        !background,
+        focus,
     )?;
     if as_json {
         println!(

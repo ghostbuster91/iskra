@@ -49,7 +49,7 @@ use iskra_proto::{
 };
 
 use args::Args;
-use target::{env_pane, env_session, env_tab, layout_or_fail, own_tab, tab_named};
+use target::{TakeFocus, env_pane, env_session, env_tab, layout_or_fail, own_tab, tab_named};
 
 pub(crate) fn find_sibling_binary(name: &str) -> PathBuf {
     if let Ok(exe) = std::env::current_exe()
@@ -446,8 +446,9 @@ pub(crate) fn spawn_layout_tab(
     cwd: &str,
     layout: &LayoutSpec,
     launch: &AgentLaunch,
-    focus_tab: bool,
+    focus: TakeFocus,
 ) -> Result<LayoutTab, String> {
+    let focus_tab = focus.now(socket);
     let first = layout.panes.first();
     let first_cmd = resolve_pane_command(first.and_then(|p| p.command.as_deref()), launch);
 
@@ -640,15 +641,15 @@ pub(crate) const USAGE: &str = "Usage:\n  \
            iskra set-agent-session [--pane ID] (--app A --id ID [--transcript P] [--cwd D] | --from-claude-hook | --clear [--id ID]) [--owner PID]  Report the agent conversation a pane runs; PID is the agent, which makes it come back after a reboot\n  \
            iskra resume                            Go on with the agent conversation this pane had before a reboot (zsh runs it by itself)\n  \
            iskra set-turn [--pane ID] (--begin [--app A] [--prompt T] | --end [--app A] (--text T | --stdin) | --abort | --from-claude-hook)  Report an agent turn (OSC 7502 side channel)\n  \
-           iskra open <target>... [--pane ID] [--cwd D] [--line N] [--col N] [--right|--down|--tab|--popup] [--ratio R] [--width W] [--height H] [-b] [--rule NAME] [--dry-run] [--json]  Open a file, directory or address as [open] rules say
+           iskra open <target>... [--pane ID] [--cwd D] [--line N] [--col N] [--right|--down|--tab|--popup] [--ratio R] [--width W] [--height H] [-b | --focus] [--rule NAME] [--dry-run] [--json]  Open a file, directory or address as [open] rules say
   \
            iskra open --list [--json]               List the [open] rules and defaults
   \
            iskra editor reveal (<path>[:line] [--line N] [--end-line M] [--flash] [--no-flash] [--force] [--pane ID] [--json] | --from-claude-hook [--pane ID] [--no-flash])  Reveal a file/range in a same-tab Neovim (follow mode)\n  \
-           iskra fork [pane] [--right|--down|--tab|--popup] [-p TEXT] [-b] [--json]  Fork a pane's agent conversation into a new pane\n  \
-           iskra fork [pane] --wt [BRANCH | --ask] [--or-new | --new] [--layout L] [--no-carry] [-p TEXT] [-b] [--json]  Fork it into a new git worktree tab (--or-new: fresh worktree + agent if the pane has none; --new: always fresh)\n  \
-           iskra review [pane] [--agent APP] [--scope worktree|staged|branch] [--right|--down|--tab|--popup] [-b] [--json]  Read-only review by another agent\n  \
-           iskra handoff [pane] [--to-agent APP | --to-pane P [--submit] | --wt [BRANCH]] [-p TASK] [--turns N] [--no-git] [--right|--down|--tab|--popup] [-b] [--json]  Hand the task to another agent with a brief\n  \
+           iskra fork [pane] [--right|--down|--tab|--popup] [-p TEXT] [-b | --focus] [--json]  Fork a pane's agent conversation into a new pane\n  \
+           iskra fork [pane] --wt [BRANCH | --ask] [--or-new | --new] [--layout L] [--no-carry] [-p TEXT] [-b | --focus] [--json]  Fork it into a new git worktree tab (--or-new: fresh worktree + agent if the pane has none; --new: always fresh)\n  \
+           iskra review [pane] [--agent APP] [--scope worktree|staged|branch] [--right|--down|--tab|--popup] [-b | --focus] [--json]  Read-only review by another agent\n  \
+           iskra handoff [pane] [--to-agent APP | --to-pane P [--submit] | --wt [BRANCH]] [-p TASK] [--turns N] [--no-git] [--right|--down|--tab|--popup] [-b | --focus] [--json]  Hand the task to another agent with a brief\n  \
            iskra attention [--json]                 List agents needing you: waiting, then error, stalled, then done (longest first)\n  \
            iskra inbox [--json]                     List everything waiting for you: attention agents, queued questions, and active mail\n  \
            iskra ask-human <question> [--option TEXT]... [--title T] [--app A] [--pane ID] [--allow-custom] [--timeout SEC] [--json]  Queue a question in the Inbox and wait for a verified human answer\n  \
@@ -667,12 +668,12 @@ pub(crate) const USAGE: &str = "Usage:\n  \
            iskra history import <file> [--json]     Take over a .zsh_history or a zsh-histdb database\n  \
            iskra history delete <command> [--json]  Delete every run of exactly this command\n  \
            iskra resize-session <session> <COLSxROWS>  Resize a session without a window (pinned ones too)\n  \
-           iskra new-tab [--session S] [--name N] [--cwd D] [-b] [--json] [-- cmd...]   Create a new tab\n  \
+           iskra new-tab [--session S] [--name N] [--cwd D] [-b | --focus] [--json] [-- cmd...]   Create a new tab\n  \
            iskra select-tab <slot|name> [--session S]  Switch to tab by 1-based slot or name\n  \
            iskra rename-tab <name>                  Rename this pane's tab (outside a pane: the active one)\n  \
            iskra close-tab [slot|name | --tab ID] [--session S]  Close a tab and all its panes (default: this pane's tab, outside a pane the active one)\n  \
            iskra move-tab <new_slot> [--tab ID] [--session S]  Move a tab (default: as for close-tab) to a different slot\n  \
-           iskra split [-h|-v] [--ratio R] [--pane ID | --session S] [--cwd D] [-b] [--json] [-- cmd...]  Split pane\n  \
+           iskra split [-h|-v] [--ratio R] [--pane ID | --session S] [--cwd D] [-b | --focus] [--json] [-- cmd...]  Split pane\n  \
            iskra swap <left|right|up|down|pane_id>  Swap active pane with a neighbor or any pane in its tab\n  \
            iskra equalize                           Give all panes in this pane's tab (outside a pane: the active one) equal space\n  \
            iskra zoom                               Toggle zoom on active pane\n  \
@@ -685,7 +686,7 @@ pub(crate) const USAGE: &str = "Usage:\n  \
            iskra send-keys <target> <key>...        Send named keys (Enter, C-c, Esc, Up, ...) or text\n  \
            iskra capture <target> [-n LINES | --last-output | --last-turn] [--json]  Capture viewport, scrollback tail, last OSC 133 output or last agent reply\n  \
            iskra turns <target> [--json]             List the agent replies a pane keeps, newest first (--json adds each reply's text)\n  \
-           iskra layout-apply <name> [--session S] [--name TAB] [--cwd D] [--agent A] [-p TEXT] [-b] [--json]\n  \
+           iskra layout-apply <name> [--session S] [--name TAB] [--cwd D] [--agent A] [-p TEXT] [-b | --focus] [--json]\n  \
            iskra wt <add|list|open|close|remove|merge|finish|path> ...  Native git worktree manager\n  \
            iskra skill print                        Print the agent skill (SKILL.md), e.g. for agents without the plugin\n  \
            iskra theme <name|reset|list> [--session S]  Switch active theme live (globally or per session), reset session override, or list themes\n  \
@@ -2039,7 +2040,7 @@ fn main() {
             let mut session = None;
             let mut name = None;
             let mut cwd = None;
-            let mut focus = true;
+            let mut focus = TakeFocus::default();
             let mut command = None;
             let mut as_json = false;
             let mut args = Args::new(&args);
@@ -2048,7 +2049,7 @@ fn main() {
                     "--session" | "-s" => session = Some(args.value(arg)),
                     "--name" => name = Some(args.value(arg)),
                     "--cwd" => cwd = Some(args.dir(arg)),
-                    "-b" | "--background" => focus = false,
+                    flag if let Some(f) = TakeFocus::parse(flag) => focus = f,
                     "--json" => as_json = true,
                     "--" => command = Some(args.rest()),
                     other => args.reject(other),
@@ -2061,7 +2062,7 @@ fn main() {
                     name,
                     cwd,
                     command,
-                    focus,
+                    focus: focus.now(&socket),
                 },
             ) {
                 Ok(ServerMsg::PaneCreated { session, tab, pane }) => {
@@ -2209,7 +2210,7 @@ fn main() {
             let mut cwd = None;
             let mut session = None;
             let mut pane = None;
-            let mut focus = true;
+            let mut focus = TakeFocus::default();
             let mut command = None;
             let mut as_json = false;
             let mut args = Args::new(&args);
@@ -2231,7 +2232,7 @@ fn main() {
                         );
                     }
                     "--cwd" => cwd = Some(args.dir(arg)),
-                    "-b" | "--background" => focus = false,
+                    flag if let Some(f) = TakeFocus::parse(flag) => focus = f,
                     "--json" => as_json = true,
                     "--" => command = Some(args.rest()),
                     other => args.reject(other),
@@ -2247,7 +2248,7 @@ fn main() {
                     ratio,
                     cwd,
                     command,
-                    focus,
+                    focus: focus.now(&socket),
                 },
             ) {
                 Ok(ServerMsg::PaneCreated { session, tab, pane }) if as_json => {
@@ -2712,7 +2713,7 @@ fn main() {
             let mut cwd = None;
             let mut agent = None;
             let mut prompt = None;
-            let mut focus = true;
+            let mut focus = TakeFocus::default();
             let mut flags = true;
             let mut as_json = false;
             let mut args = Args::new(&args);
@@ -2723,7 +2724,7 @@ fn main() {
                     "--cwd" if flags => cwd = Some(args.dir(arg)),
                     "--agent" | "-a" if flags => agent = Some(args.value(arg)),
                     "-p" | "--prompt" if flags => prompt = Some(args.value(arg)),
-                    "-b" | "--background" if flags => focus = false,
+                    flag if flags && let Some(f) = TakeFocus::parse(flag) => focus = f,
                     "--json" if flags => as_json = true,
                     "--" if flags => flags = false,
                     name if layout_name.is_none() && !(flags && name.starts_with('-')) => {
