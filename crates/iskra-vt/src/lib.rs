@@ -32,7 +32,7 @@ pub use osc7502::{MarkId, TurnFormat, TurnMessage};
 
 use std::cell::UnsafeCell;
 use std::collections::HashMap;
-use std::ffi::{c_char, c_int, c_void};
+use std::ffi::{c_int, c_void};
 use std::fmt;
 use std::hash::{Hash, Hasher};
 use std::marker::PhantomData;
@@ -1479,14 +1479,11 @@ extern "C" fn on_clipboard_write(
     _terminal: ffi::GhosttyTerminal,
     userdata: *mut c_void,
     write: *const ffi::GhosttyClipboardWrite,
-) -> c_int {
+) {
     if userdata.is_null() || write.is_null() {
-        return ffi::GHOSTTY_CLIPBOARD_WRITE_RESULT_SUCCESS;
+        return;
     }
     let w = unsafe { &*write };
-    if w.size < std::mem::size_of::<ffi::GhosttyClipboardWrite>() {
-        return ffi::GHOSTTY_CLIPBOARD_WRITE_RESULT_SUCCESS;
-    }
     let location = match w.location {
         ffi::GHOSTTY_CLIPBOARD_LOCATION_SELECTION => ClipboardLocation::Selection,
         ffi::GHOSTTY_CLIPBOARD_LOCATION_PRIMARY => ClipboardLocation::Primary,
@@ -1513,7 +1510,16 @@ extern "C" fn on_clipboard_write(
     state
         .events
         .push(TerminalEvent::ClipboardWrite { location, text });
-    ffi::GHOSTTY_CLIPBOARD_WRITE_RESULT_SUCCESS
+    // A write that is not answered here counts as denied. The GUI decides later what to do
+    // with it; to the program it was taken.
+    if let Some(reply) = w.reply {
+        let answer = ffi::GhosttyClipboardWriteReply {
+            size: std::mem::size_of::<ffi::GhosttyClipboardWriteReply>(),
+            result: ffi::GHOSTTY_CLIPBOARD_WRITE_RESULT_SUCCESS,
+            remember: false,
+        };
+        reply(write, &answer);
+    }
 }
 
 extern "C" fn on_desktop_notification(
@@ -1525,9 +1531,6 @@ extern "C" fn on_desktop_notification(
         return;
     }
     let n = unsafe { &*notif };
-    if n.size < std::mem::size_of::<ffi::GhosttyTerminalDesktopNotification>() {
-        return;
-    }
     let title = unsafe { ghostty_str_to_lossy(n.title) };
     let body = unsafe { ghostty_str_to_lossy(n.body) };
     let state = unsafe { &mut *(*(userdata as *const UnsafeCell<CallbackState>)).get() };
@@ -1545,9 +1548,6 @@ extern "C" fn on_progress_report(
         return;
     }
     let r = unsafe { &*report };
-    if r.size < std::mem::size_of::<ffi::GhosttyTerminalProgressReport>() {
-        return;
-    }
     let state_kind = match r.state {
         ffi::GHOSTTY_TERMINAL_PROGRESS_STATE_SET => ProgressState::Set,
         ffi::GHOSTTY_TERMINAL_PROGRESS_STATE_ERROR => ProgressState::Error,
@@ -1658,8 +1658,6 @@ pub struct Terminal {
     /// `true` if `CSI ? 2026 l` (synchronized output end) was seen since the last
     /// [`Terminal::take_saw_dec2026_end`] call.
     saw_dec2026_end: bool,
-    /// Mode 2048 (in-band size reports) as it stood after the last `vt_write`.
-    in_band_resize: bool,
     /// Reusable `GhosttyRenderStateColors` buffer (784 B) avoiding per-snapshot zero-init.
     cached_colors: ffi::GhosttyRenderStateColors,
     /// Where the scanner cut the chunk being written (reused buffer).
@@ -1879,7 +1877,6 @@ impl Terminal {
             callbacks,
             osc7501: osc7501::Osc7501Scanner::default(),
             saw_dec2026_end: false,
-            in_band_resize: false,
             image_files: image_files::ImageFiles::new(),
             cached_colors: ffi::GhosttyRenderStateColors::default(),
             cuts: Vec::new(),
@@ -1915,14 +1912,9 @@ impl Terminal {
     pub fn set_scrollback_lines(&mut self, max_lines: usize) {
         self.searched = None;
         // libghostty applies whichever limit is reached first, and its default one on bytes is
-        // 10 kB: a few hundred rows. NULL removes it, so the line limit is the one that counts.
-        // Only zero bytes turns scrollback off.
-        let no_bytes: usize = 0;
-        let max_bytes: *const usize = if max_lines == 0 {
-            &no_bytes
-        } else {
-            ptr::null()
-        };
+        // 10 kB: a few hundred rows. `usize::MAX` removes it, so the line limit is the one that
+        // counts. Only zero bytes turns scrollback off.
+        let max_bytes: usize = if max_lines == 0 { 0 } else { usize::MAX };
         unsafe {
             ffi::ghostty_terminal_set(
                 self.raw,
@@ -1932,7 +1924,7 @@ impl Terminal {
             ffi::ghostty_terminal_set(
                 self.raw,
                 ffi::GHOSTTY_TERMINAL_OPT_SCROLLBACK_MAX_BYTES,
-                max_bytes.cast(),
+                (&max_bytes as *const usize).cast(),
             );
         }
     }
@@ -2003,7 +1995,6 @@ impl Terminal {
         self.searched = None;
         self.parse(bytes);
         self.keep_size();
-        self.report_size_if_in_band_resize_was_set();
     }
 
     /// `CSI ? 3 h` with mode 40 set makes the library's grid 132 columns wide. The pane is as wide as
@@ -2024,54 +2015,17 @@ impl Terminal {
         }
     }
 
-    fn format_in_band_size_report(rows: u32, cols: u32, cell_h: u32, cell_w: u32) -> Vec<u8> {
-        format!(
-            "\x1b[48;{rows};{cols};{};{}t",
-            rows.saturating_mul(cell_h),
-            cols.saturating_mul(cell_w),
-        )
-        .into_bytes()
-    }
-
-    /// Reconcile `self.in_band_resize` with `libghostty-vt` after `parse` (e.g. after DECSTR
-    /// soft reset) and emit a size report if `libghostty-vt` enabled mode 2048 via a sequence the
-    /// pre-parse scanner did not recognize.
-    fn report_size_if_in_band_resize_was_set(&mut self) {
-        let on = self.mode_enabled(ffi::GHOSTTY_MODE_IN_BAND_RESIZE);
-        if on && !self.in_band_resize {
-            let cb = self.callbacks_mut();
-            let report = Self::format_in_band_size_report(
-                u32::from(cb.rows),
-                u32::from(cb.cols),
-                cb.cell_height_px,
-                cb.cell_width_px,
-            );
-            cb.pty_writes.push(report);
-        }
-        self.in_band_resize = on;
-    }
-
     fn parse(&mut self, bytes: &[u8]) {
-        // Single SIMD `memchr2` pass scanning OSC 7501/7502, OSC 133;D, ESC c, CSI ? 2026 l, and
-        // CSI ? 2048 h/l BEFORE `ghostty_terminal_vt_write` so capability probes (`OSC 7501;? ST`
-        // or `CSI ? 2048 h`) followed by a DA1 query (`CSI c`) in the same write emit their replies
-        // before DA1, and same-chunk off/on mode-2048 toggles are not lost.
+        // Single SIMD `memchr2` pass scanning OSC 7501/7502, OSC 133;D, ESC c and CSI ? 2026 l
+        // BEFORE `ghostty_terminal_vt_write`, so a capability probe (`OSC 7501;? ST`) followed by a
+        // DA1 query (`CSI c`) in the same write has its reply before DA1. The size report of mode
+        // 2048 is the library's own.
         {
             let cb = unsafe { &mut *self.callbacks.as_ref().get() };
-            let (rows, cols, cell_h, cell_w) = (
-                u32::from(cb.rows),
-                u32::from(cb.cols),
-                cb.cell_height_px,
-                cb.cell_width_px,
-            );
-            if self.osc7501.feed(
-                bytes,
-                &mut cb.events,
-                &mut cb.pty_writes,
-                &mut self.cuts,
-                &mut self.in_band_resize,
-                || Self::format_in_band_size_report(rows, cols, cell_h, cell_w),
-            ) {
+            if self
+                .osc7501
+                .feed(bytes, &mut cb.events, &mut cb.pty_writes, &mut self.cuts)
+            {
                 self.saw_dec2026_end = true;
             }
         }
@@ -2854,7 +2808,7 @@ impl Terminal {
 
     pub fn scroll_delta(&mut self, delta: isize) {
         let behavior = ffi::GhosttyTerminalScrollViewport {
-            tag: ffi::GHOSTTY_SCROLL_VIEWPORT_DELTA,
+            tag: ffi::GHOSTTY_TERMINAL_SCROLL_VIEWPORT_DELTA,
             value: ffi::GhosttyTerminalScrollViewportValue { delta },
         };
         unsafe {
@@ -2864,7 +2818,7 @@ impl Terminal {
 
     pub fn scroll_top(&mut self) {
         let behavior = ffi::GhosttyTerminalScrollViewport {
-            tag: ffi::GHOSTTY_SCROLL_VIEWPORT_TOP,
+            tag: ffi::GHOSTTY_TERMINAL_SCROLL_VIEWPORT_TOP,
             value: ffi::GhosttyTerminalScrollViewportValue { _padding: [0; 2] },
         };
         unsafe {
@@ -2874,7 +2828,7 @@ impl Terminal {
 
     pub fn scroll_bottom(&mut self) {
         let behavior = ffi::GhosttyTerminalScrollViewport {
-            tag: ffi::GHOSTTY_SCROLL_VIEWPORT_BOTTOM,
+            tag: ffi::GHOSTTY_TERMINAL_SCROLL_VIEWPORT_BOTTOM,
             value: ffi::GhosttyTerminalScrollViewportValue { _padding: [0; 2] },
         };
         unsafe {
@@ -2884,7 +2838,7 @@ impl Terminal {
 
     pub fn scroll_to_row(&mut self, row: u64) {
         let behavior = ffi::GhosttyTerminalScrollViewport {
-            tag: ffi::GHOSTTY_SCROLL_VIEWPORT_ROW,
+            tag: ffi::GHOSTTY_TERMINAL_SCROLL_VIEWPORT_ROW,
             value: ffi::GhosttyTerminalScrollViewportValue { row: row as usize },
         };
         unsafe {
@@ -2948,24 +2902,43 @@ impl Terminal {
             let mut end = self.row_grid_ref(sb.total.checked_sub(1)?)?;
             end.x = cols - 1;
             Some(ffi::GhosttySelection {
-                size: std::mem::size_of::<ffi::GhosttySelection>(),
                 start,
                 end,
                 rectangle: false,
             })
         };
-        let opts = ffi::GhosttyFormatterTerminalOptions {
-            size: std::mem::size_of::<ffi::GhosttyFormatterTerminalOptions>(),
-            emit: ffi::GHOSTTY_FORMATTER_FORMAT_PLAIN,
-            unwrap: false,
-            trim: true,
-            extra: ffi::GhosttyFormatterTerminalExtra::default(),
-            selection: selection.as_ref().map_or(ptr::null(), ptr::from_ref),
-        };
         let mut fmt: ffi::GhosttyFormatter = ptr::null_mut();
-        let res =
-            unsafe { ffi::ghostty_formatter_terminal_new(ptr::null(), &mut fmt, self.raw, opts) };
+        let res = unsafe { ffi::ghostty_formatter_terminal_new(ptr::null(), &mut fmt, self.raw) };
         if res != ffi::GHOSTTY_SUCCESS || fmt.is_null() {
+            return None;
+        }
+        // Plain text, one line per row, nothing about the terminal's state around it.
+        let (emit, unwrap, trim) = (ffi::GHOSTTY_FORMATTER_FORMAT_PLAIN, false, true);
+        let extras = ffi::GHOSTTY_FORMATTER_EXTRAS_NONE;
+        let options: [(c_int, *const c_void); 5] = [
+            (ffi::GHOSTTY_FORMATTER_OPT_EMIT, ptr::from_ref(&emit).cast()),
+            (
+                ffi::GHOSTTY_FORMATTER_OPT_UNWRAP,
+                ptr::from_ref(&unwrap).cast(),
+            ),
+            (ffi::GHOSTTY_FORMATTER_OPT_TRIM, ptr::from_ref(&trim).cast()),
+            (
+                ffi::GHOSTTY_FORMATTER_OPT_EXTRAS,
+                ptr::from_ref(&extras).cast(),
+            ),
+            (
+                ffi::GHOSTTY_FORMATTER_OPT_SELECTION,
+                selection
+                    .as_ref()
+                    .map_or(ptr::null(), |sel| ptr::from_ref(sel).cast()),
+            ),
+        ];
+        let configured = options.iter().all(|&(option, value)| {
+            let res = unsafe { ffi::ghostty_formatter_set(fmt, option, value) };
+            res == ffi::GHOSTTY_SUCCESS
+        });
+        if !configured {
+            unsafe { ffi::ghostty_formatter_free(fmt) };
             return None;
         }
         // Formatting is what takes the time, and asking for the size formats too. ASCII text fits
@@ -3468,11 +3441,11 @@ impl Terminal {
             KeyAction::Repeat => ffi::GHOSTTY_KEY_ACTION_REPEAT,
         };
         unsafe {
-            ffi::ghostty_key_encoder_setopt_from_terminal(self.key_encoder, self.raw);
+            ffi::ghostty_key_encoder_set_from_terminal(self.key_encoder, self.raw);
             // On macOS the library takes Alt for an Option key that composed the text, and drops
             // it, unless told otherwise. A window sends Alt only when it is meant as Alt.
             let option_as_alt = ffi::GHOSTTY_OPTION_AS_ALT_TRUE;
-            ffi::ghostty_key_encoder_setopt(
+            ffi::ghostty_key_encoder_set(
                 self.key_encoder,
                 ffi::GHOSTTY_KEY_ENCODER_OPT_MACOS_OPTION_AS_ALT,
                 (&raw const option_as_alt).cast(),
@@ -3486,14 +3459,14 @@ impl Terminal {
                 self.key_event,
                 input.unshifted_codepoint,
             );
-            match input.utf8 {
-                Some(s) if !s.is_empty() => ffi::ghostty_key_event_set_utf8(
-                    self.key_event,
-                    s.as_ptr() as *const c_char,
-                    s.len(),
-                ),
-                _ => ffi::ghostty_key_event_set_utf8(self.key_event, ptr::null(), 0),
-            }
+            let utf8 = match input.utf8 {
+                Some(s) if !s.is_empty() => ffi::GhosttyString {
+                    ptr: s.as_ptr(),
+                    len: s.len(),
+                },
+                _ => ffi::GhosttyString::default(),
+            };
+            ffi::ghostty_key_event_set_utf8(self.key_event, utf8);
         }
     }
 
@@ -3540,7 +3513,7 @@ impl Terminal {
             let res = ffi::ghostty_key_encoder_encode(
                 self.key_encoder,
                 self.key_event,
-                buf.as_mut_ptr() as *mut c_char,
+                buf.as_mut_ptr(),
                 buf.len(),
                 &mut written,
             );
@@ -3551,7 +3524,7 @@ impl Terminal {
                 let res2 = ffi::ghostty_key_encoder_encode(
                     self.key_encoder,
                     self.key_event,
-                    out.as_mut_ptr() as *mut c_char,
+                    out.as_mut_ptr(),
                     out.len(),
                     &mut written,
                 );
@@ -3575,14 +3548,8 @@ impl Terminal {
         };
         let mut buf = [0u8; 16];
         let mut written: usize = 0;
-        let res = unsafe {
-            ffi::ghostty_focus_encode(
-                event,
-                buf.as_mut_ptr() as *mut c_char,
-                buf.len(),
-                &mut written,
-            )
-        };
+        let res =
+            unsafe { ffi::ghostty_focus_encode(event, buf.as_mut_ptr(), buf.len(), &mut written) };
         if res == ffi::GHOSTTY_SUCCESS && written > 0 {
             Some(buf[..written].to_vec())
         } else {
@@ -3597,10 +3564,10 @@ impl Terminal {
         let mut written: usize = 0;
         let res = unsafe {
             ffi::ghostty_paste_encode(
-                input.as_mut_ptr() as *mut c_char,
+                input.as_mut_ptr(),
                 input.len(),
                 bracketed,
-                out.as_mut_ptr() as *mut c_char,
+                out.as_mut_ptr(),
                 out.len(),
                 &mut written,
             )
@@ -3613,10 +3580,10 @@ impl Terminal {
             let mut out2 = vec![0u8; written];
             let res2 = unsafe {
                 ffi::ghostty_paste_encode(
-                    input2.as_mut_ptr() as *mut c_char,
+                    input2.as_mut_ptr(),
                     input2.len(),
                     bracketed,
-                    out2.as_mut_ptr() as *mut c_char,
+                    out2.as_mut_ptr(),
                     out2.len(),
                     &mut written,
                 )
@@ -3678,7 +3645,7 @@ impl Terminal {
     pub fn encode_mouse_into(&mut self, input: &MouseInput, out: &mut Vec<u8>) {
         out.clear();
         unsafe {
-            ffi::ghostty_mouse_encoder_setopt_from_terminal(self.mouse_encoder, self.raw);
+            ffi::ghostty_mouse_encoder_set_from_terminal(self.mouse_encoder, self.raw);
 
             let (cw, ch, cols, rows) = {
                 let cb = self.callbacks_ref();
@@ -3700,12 +3667,12 @@ impl Terminal {
                 padding_right: 0,
                 padding_left: 0,
             };
-            ffi::ghostty_mouse_encoder_setopt(
+            ffi::ghostty_mouse_encoder_set(
                 self.mouse_encoder,
                 ffi::GHOSTTY_MOUSE_ENCODER_OPT_SIZE,
                 (&size as *const ffi::GhosttyMouseEncoderSize).cast(),
             );
-            ffi::ghostty_mouse_encoder_setopt(
+            ffi::ghostty_mouse_encoder_set(
                 self.mouse_encoder,
                 ffi::GHOSTTY_MOUSE_ENCODER_OPT_ANY_BUTTON_PRESSED,
                 (&input.any_button_pressed as *const bool).cast(),
@@ -3731,7 +3698,9 @@ impl Terminal {
                     };
                     ffi::ghostty_mouse_event_set_button(self.mouse_event, raw_btn);
                 }
-                None => ffi::ghostty_mouse_event_clear_button(self.mouse_event),
+                None => {
+                    ffi::ghostty_mouse_event_clear_button(self.mouse_event);
+                }
             }
 
             ffi::ghostty_mouse_event_set_mods(self.mouse_event, input.mods.0);
@@ -3748,7 +3717,7 @@ impl Terminal {
             let res = ffi::ghostty_mouse_encoder_encode(
                 self.mouse_encoder,
                 self.mouse_event,
-                buf.as_mut_ptr() as *mut c_char,
+                buf.as_mut_ptr(),
                 buf.len(),
                 &mut written,
             );
@@ -3899,7 +3868,11 @@ impl Terminal {
                 (&mut rows as *mut u16).cast(),
             );
 
-            ffi::ghostty_render_state_colors_get(self.render_state, &mut self.cached_colors);
+            ffi::ghostty_render_state_get(
+                self.render_state,
+                ffi::GHOSTTY_RENDER_STATE_DATA_COLORS,
+                (&mut self.cached_colors as *mut ffi::GhosttyRenderStateColors).cast(),
+            );
             let colors = &self.cached_colors;
             let default_fg: Rgb = colors.foreground.into();
             let default_bg: Rgb = colors.background.into();
@@ -3920,7 +3893,7 @@ impl Terminal {
             let cursor = if cursor_visible && cursor_in_viewport {
                 let mut cx: u16 = 0;
                 let mut cy: u16 = 0;
-                let mut cstyle: c_int = ffi::GHOSTTY_RENDER_STATE_CURSOR_VISUAL_STYLE_BLOCK;
+                let mut cstyle: c_int = ffi::GHOSTTY_CURSOR_STYLE_BLOCK;
                 ffi::ghostty_render_state_get(
                     self.render_state,
                     ffi::GHOSTTY_RENDER_STATE_DATA_CURSOR_VIEWPORT_X,
@@ -3937,13 +3910,9 @@ impl Terminal {
                     (&mut cstyle as *mut c_int).cast(),
                 );
                 let style = match cstyle {
-                    ffi::GHOSTTY_RENDER_STATE_CURSOR_VISUAL_STYLE_BAR => CursorStyle::Bar,
-                    ffi::GHOSTTY_RENDER_STATE_CURSOR_VISUAL_STYLE_UNDERLINE => {
-                        CursorStyle::Underline
-                    }
-                    ffi::GHOSTTY_RENDER_STATE_CURSOR_VISUAL_STYLE_BLOCK_HOLLOW => {
-                        CursorStyle::BlockHollow
-                    }
+                    ffi::GHOSTTY_CURSOR_STYLE_BAR => CursorStyle::Bar,
+                    ffi::GHOSTTY_CURSOR_STYLE_UNDERLINE => CursorStyle::Underline,
+                    ffi::GHOSTTY_CURSOR_STYLE_BLOCK_HOLLOW => CursorStyle::BlockHollow,
                     _ => CursorStyle::Block,
                 };
                 let color = if colors.cursor_has_value {
@@ -4318,11 +4287,11 @@ impl Terminal {
                                 let (mut fg, _) = resolve_style_color(style.fg_color, default_fg);
                                 let (mut bg, mut has_explicit_bg) =
                                     resolve_style_color(style.bg_color, default_bg);
-                                if style.inverse {
+                                if style.has(ffi::GHOSTTY_STYLE_FLAG_INVERSE) {
                                     std::mem::swap(&mut fg, &mut bg);
                                     has_explicit_bg = true;
                                 }
-                                let underline = match style.underline {
+                                let underline = match style.underline() {
                                     ffi::GHOSTTY_SGR_UNDERLINE_SINGLE => UnderlineStyle::Single,
                                     ffi::GHOSTTY_SGR_UNDERLINE_DOUBLE => UnderlineStyle::Double,
                                     ffi::GHOSTTY_SGR_UNDERLINE_CURLY => UnderlineStyle::Curly,
@@ -4341,11 +4310,11 @@ impl Terminal {
                                     flags: line_flag
                                         | Cell::pack_flags(
                                             has_explicit_bg,
-                                            style.bold,
-                                            style.italic,
-                                            style.faint,
-                                            style.invisible,
-                                            style.strikethrough,
+                                            style.has(ffi::GHOSTTY_STYLE_FLAG_BOLD),
+                                            style.has(ffi::GHOSTTY_STYLE_FLAG_ITALIC),
+                                            style.has(ffi::GHOSTTY_STYLE_FLAG_FAINT),
+                                            style.has(ffi::GHOSTTY_STYLE_FLAG_INVISIBLE),
+                                            style.has(ffi::GHOSTTY_STYLE_FLAG_STRIKETHROUGH),
                                             false,
                                             underline,
                                             CellWidth::Narrow,
@@ -4384,7 +4353,7 @@ impl Terminal {
 
                     ffi::ghostty_render_state_row_set(
                         self.row_iter,
-                        ffi::GHOSTTY_RENDER_STATE_ROW_OPTION_DIRTY,
+                        ffi::GHOSTTY_RENDER_STATE_ROW_OPT_DIRTY,
                         (&clean_bool as *const bool).cast(),
                     );
                 }
@@ -4395,7 +4364,7 @@ impl Terminal {
             let clean_dirty = ffi::GHOSTTY_RENDER_STATE_DIRTY_FALSE;
             ffi::ghostty_render_state_set(
                 self.render_state,
-                ffi::GHOSTTY_RENDER_STATE_OPTION_DIRTY,
+                ffi::GHOSTTY_RENDER_STATE_OPT_DIRTY,
                 (&clean_dirty as *const c_int).cast(),
             );
 

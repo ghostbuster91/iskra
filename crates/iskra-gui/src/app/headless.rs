@@ -772,12 +772,14 @@ impl Harness {
     pub fn run_line(&mut self, line: &str) {
         self.type_text(line);
         let last = line.lines().last().unwrap_or(line);
+        // Compared without whitespace: a long line wraps, and where it does depends on the
+        // length of the paths in it, so the break may fall anywhere in its end.
+        let solid =
+            |text: &str| -> String { text.chars().filter(|c| !c.is_whitespace()).collect() };
+        let last = solid(last);
         let end: String = last.chars().skip(last.chars().count().max(8) - 8).collect();
         self.wait_until("the line to be echoed", |core, _| {
-            screen_of(core)
-                .trim_end()
-                .ends_with(end.trim())
-                .then_some(())
+            solid(&screen_of(core)).ends_with(&end).then_some(())
         });
         self.type_in_program("\n");
         self.wait_prompt();

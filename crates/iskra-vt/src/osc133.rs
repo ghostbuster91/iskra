@@ -82,17 +82,8 @@ mod tests {
         let mut events = Vec::new();
         let mut pty_writes = Vec::new();
         let mut turn_marks = Vec::new();
-        let mut in_band = false;
-        let mut feed = |chunk: &[u8]| {
-            scanner.feed(
-                chunk,
-                &mut events,
-                &mut pty_writes,
-                &mut turn_marks,
-                &mut in_band,
-                Vec::new,
-            )
-        };
+        let mut feed =
+            |chunk: &[u8]| scanner.feed(chunk, &mut events, &mut pty_writes, &mut turn_marks);
 
         // Bare `133;D` with BEL.
         feed(b"\x1b]133;D\x07");

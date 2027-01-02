@@ -99,30 +99,6 @@
             ]
             ++ lib.optionals isLinux [
               pkgs.patchelf
-              pkgs.copyDesktopItems
-            ];
-
-            # The window's app_id is "iskra"; StartupWMClass ties it to this entry.
-            desktopItems = lib.optionals isLinux [
-              (pkgs.makeDesktopItem {
-                name = "iskra";
-                desktopName = "iskra";
-                genericName = "Terminal";
-                comment = "GPU terminal with a built-in persistent multiplexer";
-                exec = "iskra-gui";
-                icon = "utilities-terminal";
-                terminal = false;
-                categories = [
-                  "System"
-                  "TerminalEmulator"
-                ];
-                keywords = [
-                  "shell"
-                  "terminal"
-                  "multiplexer"
-                ];
-                startupWMClass = "iskra";
-              })
             ];
 
             inherit (libs) buildInputs;
@@ -203,6 +179,11 @@
               substituteInPlace "$agy/hooks/report.sh" \
                 --replace-fail 'ISKRA_BIN="''${ISKRA_BIN:-iskra}"' "ISKRA_BIN=\"\''${ISKRA_BIN:-$out/bin/iskra}\""
               substituteInPlace "$agy/hooks.json" --replace-fail './hooks/' "$agy/hooks/"
+            ''
+            + lib.optionalString isLinux ''
+              # The entry of application menus. The window's app_id is "iskra"; its StartupWMClass
+              # ties the window to it.
+              install -Dm644 contrib/linux/iskra.desktop "$out/share/applications/iskra.desktop"
             '';
 
             # iskra itself never depends on Node.js; an agent that needs it brings its own.

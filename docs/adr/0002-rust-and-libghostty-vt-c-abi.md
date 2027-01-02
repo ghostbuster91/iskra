@@ -27,5 +27,5 @@ Although `libghostty-vt` itself is Zig, roughly 80% of `iskra` is outside the VT
   - Zero mutexes around `Terminal` or split-tree state in `iskra-server`.
   - Clean offline Nix packaging (`nix flake check` builds release package, tests, `rustfmt`, and `clippy -D warnings`).
 - **Tradeoffs:**
-  - `crates/iskra-vt/src/ffi.rs` must be kept in sync when upgrading `libghostty-vt` versions (mitigated by `libghostty-vt`'s sized-struct ABI pattern and unit tests covering `Terminal`, `RenderState`, `KeyEncoder`, `XTVERSION`, and focus encoding).
+  - `crates/iskra-vt/src/ffi.rs` must be kept in sync when upgrading `libghostty-vt` versions. It follows the 1.x ABI (`libghostty-vt.so.1`, 1.1 or later), and `build.rs` refuses any other version through `pkg-config` (mitigated by `libghostty-vt`'s sized-struct ABI pattern and unit tests covering `Terminal`, `RenderState`, `KeyEncoder`, `XTVERSION`, and focus encoding).
   - If a single flooding pane ever starves other panes on the server event loop, we can bound per-tick reads per PTY or promote panes to isolated worker threads later without changing `iskra-proto`.

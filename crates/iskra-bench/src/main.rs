@@ -427,8 +427,10 @@ fn build_kitty_transmit(id: u32, width: u32, height: u32, rgba: &[u8], action: &
     out
 }
 
-/// Animation-style workload (notcurses `xray`/`view`): retransmit a 256x256 RGBA image under an
-/// existing placement, then run the server-side placement refresh + per-client chunk delivery.
+/// Animation-style workload (notcurses `xray`/`view`): send a 256x256 RGBA image again under the
+/// id of the one on screen, then run the server-side placement refresh + per-client chunk
+/// delivery. Each frame places itself: libghostty-vt 1.1 drops the placements of the image it
+/// replaces.
 fn bench_kitty_retransmit(iters: usize) -> BenchResult {
     let (w, h) = (256u32, 256u32);
     let mut term = Terminal::new(COLS, ROWS, CELL_W_PX, CELL_H_PX).expect("terminal init");
@@ -437,7 +439,7 @@ fn bench_kitty_retransmit(iters: usize) -> BenchResult {
             let rgba: Vec<u8> = (0..w * h * 4)
                 .map(|i| (i as u8).wrapping_mul(31).wrapping_add(k))
                 .collect();
-            build_kitty_transmit(1, w, h, &rgba, "t")
+            build_kitty_transmit(1, w, h, &rgba, "T")
         })
         .collect();
     term.vt_write(&build_kitty_transmit(

@@ -3451,17 +3451,21 @@ g = "run:where"
     });
 }
 
-/// The `iskra` CLI this workspace built, in `target/<profile>/` above the test binary's `deps/`,
-/// where `cargo build` and the Nix build leave it. Never one from `PATH`, which is some other
-/// build. Refuses one older than the CLI's or the wire contract's sources, which would test old
-/// code without saying so.
+/// The `iskra` CLI this workspace built, in `target/<profile>/` above the test binary, where
+/// `cargo build` and the Nix build leave it. The test binary is in `deps/` there, or since cargo
+/// 1.100 in `build/<crate>/<hash>/out/`. Never one from `PATH`, which is some other build.
+/// Refuses one older than the CLI's or the wire contract's sources, which would test old code
+/// without saying so.
 fn workspace_cli() -> std::path::PathBuf {
     let exe = std::env::current_exe().expect("the test binary's path");
-    let cli = exe
-        .parent()
-        .and_then(std::path::Path::parent)
-        .expect("a test binary in target/<profile>/deps")
-        .join("iskra");
+    let profile_dir = exe
+        .ancestors()
+        .skip(1)
+        .take(5)
+        .find(|dir| dir.join("iskra").is_file())
+        .or_else(|| exe.parent().and_then(std::path::Path::parent))
+        .expect("a test binary in target/<profile>/");
+    let cli = profile_dir.join("iskra");
     let built = std::fs::metadata(&cli)
         .and_then(|m| m.modified())
         .unwrap_or_else(|e| {
@@ -14041,7 +14045,8 @@ fn agy_reports_its_conversation_and_turns() {
 
     // Opened again, it is reported with the next prompt. What the first one said has to be gone
     // before, or it is taken for this one's, and the prompt is typed while the shell still reads.
-    h.type_text("clear\n");
+    // Not `clear`, which the Nix sandbox does not have.
+    h.type_text("printf '\\033[H\\033[2J'\n");
     h.wait_screen("a cleared screen", |s| !s.contains("agy conv-1 in work"));
     h.wait_prompt();
     h.type_text("agy --conversation conv-1\n");

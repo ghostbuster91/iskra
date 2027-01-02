@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=iskra
+GenericName=Terminal
+Comment=GPU terminal with a built-in persistent multiplexer
+Exec=iskra-gui
+Icon=utilities-terminal
+Terminal=false
+Categories=System;TerminalEmulator;
+Keywords=shell;multiplexer;tmux;
+StartupWMClass=iskra

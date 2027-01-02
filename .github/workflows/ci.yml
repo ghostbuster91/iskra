@@ -1,7 +1,8 @@
 # Tests every push and pull request with `nix flake check` (cargo test, fmt, clippy, the NixOS
 # module and zsh completion checks) on every system the flake supports: both Linux ones, and macOS
-# on Apple Silicon (where the NixOS module check does not apply). Builds from `main`
-# and from `v*` tags are pushed to the Cachix cache below; pull requests only pull from it.
+# on Apple Silicon (where the NixOS module check does not apply), and builds the Arch package in a
+# container (`packaging/arch/test.sh`). Builds from `main` and from `v*` tags are pushed to the
+# Cachix cache below; pull requests only pull from it.
 #
 # Setup: create the cache on cachix.org and add a write token as the `CACHIX_AUTH_TOKEN`
 # repository secret. Without the secret the workflow still runs, pulling only.
@@ -59,3 +60,15 @@ jobs:
       # that no check builds, so they reach the cache too.
       - name: Build packages
         run: nix build --print-build-logs --no-link .#iskra .#cli .#claude-plugin
+
+  # The package of `packaging/arch`, built by `makepkg` from this commit against the libraries
+  # Arch ships, with its tests, then installed and run.
+  arch:
+    name: arch package
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Build, test and install the package in an Arch container
+        run: packaging/arch/test.sh
