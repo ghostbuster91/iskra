@@ -431,7 +431,11 @@ fn copy_mode_o_opens_what_a_flash_jump_landed_on() {
     h.edit_config("[open]\ndefault_file = { use = \"yank\" }\n");
     let dir = dir_with_nested("open-under-cursor", "marker");
     std::fs::write(dir.join("zqfile.md"), "").expect("a file");
-    h.type_text(&format!("cd {} && clear && ls -1\n", dir.display()));
+    // Not `clear`, which the Nix sandbox does not have.
+    h.type_text(&format!(
+        "cd {} && printf '\\033[H\\033[2J' && ls -1\n",
+        dir.display()
+    ));
     h.wait_line("zqfile.md");
     h.wait_prompt();
 
