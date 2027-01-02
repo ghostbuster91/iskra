@@ -274,7 +274,7 @@ impl Workers {
                 }
                 let tx = self.events.clone();
                 let failed = url.clone();
-                links::open(links::URL_OPENER, &url, move |reason| {
+                links::open(iskra_os::DESKTOP_OPENER, &url, move |reason| {
                     tx.send(WorkerEvent::LinkFailed(failed, reason));
                 });
             }

@@ -911,7 +911,7 @@ impl Opener {
             Builtin::Desktop => {
                 let address = desktop_address(t)?;
                 let mut done = Done::new(t, name, "desktop");
-                done.argv = vec!["xdg-open".to_string(), address.clone()];
+                done.argv = vec![iskra_os::DESKTOP_OPENER.to_string(), address.clone()];
                 if r.args.dry_run {
                     done.dry_run = true;
                     return Ok(done);
@@ -1163,28 +1163,26 @@ fn normalize(path: &Path) -> PathBuf {
     out
 }
 
-/// Hand `address` to `xdg-open`; an opener that fails at once did not open it.
+/// Hand `address` to the desktop's opener; one that fails at once did not open it.
 fn open_on_desktop(address: &str) -> Result<(), String> {
-    let has_display = ["WAYLAND_DISPLAY", "DISPLAY"]
-        .iter()
-        .any(|v| std::env::var_os(v).is_some_and(|d| !d.is_empty()));
-    if !has_display {
+    let opener = iskra_os::DESKTOP_OPENER;
+    if !iskra_os::has_desktop() {
         return Err(format!(
             "no desktop to open {address} on (neither $WAYLAND_DISPLAY nor $DISPLAY is set)"
         ));
     }
-    let mut child = Command::new("xdg-open")
+    let mut child = Command::new(opener)
         .arg(address)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
-        .map_err(|e| format!("cannot run xdg-open: {e}"))?;
+        .map_err(|e| format!("cannot run {opener}: {e}"))?;
     let deadline = Instant::now() + Duration::from_secs(2);
     while Instant::now() < deadline {
         match child.try_wait() {
             Ok(Some(status)) if status.success() => return Ok(()),
-            Ok(Some(status)) => return Err(format!("xdg-open failed ({status})")),
+            Ok(Some(status)) => return Err(format!("{opener} failed ({status})")),
             Ok(None) => std::thread::sleep(Duration::from_millis(20)),
             Err(e) => return Err(e.to_string()),
         }

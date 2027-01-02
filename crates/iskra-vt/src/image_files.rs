@@ -9,11 +9,10 @@
 //! the library with the medium switched off and is answered with an error.
 
 use std::ffi::c_void;
-use std::fs::{File, OpenOptions};
-use std::os::fd::AsRawFd;
-use std::os::unix::fs::OpenOptionsExt;
+use std::path::Path;
 use std::ptr;
 
+use iskra_os::HeldFile;
 use memchr::memmem;
 
 use crate::kitty_graphics::KittyGraphicsOptions;
@@ -25,8 +24,6 @@ const INTRO: &[u8] = b"\x1b_G";
 const MAX_CONTROL_BYTES: usize = 1024;
 /// Longest command naming a file: a path of `PATH_MAX` bytes in base64, and its control data.
 const MAX_COMMAND_BYTES: usize = 8 * 1024;
-/// `O_PATH`: refer to a file without opening it, which never blocks and has no effect on it.
-const O_PATH: i32 = 0o10_000_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Medium {
@@ -110,8 +107,8 @@ fn medium_of(control: &[u8]) -> Option<Medium> {
 /// A file a command may load, and the command to load it with.
 struct Checked {
     command: Vec<u8>,
-    /// Keeps the descriptor in `command` open until the library has read it.
-    _file: Option<File>,
+    /// Keeps the path in `command` good until the library has read it.
+    _file: Option<HeldFile>,
 }
 
 /// Look at what the held `command` names. `None` unless it is a regular file.
@@ -121,26 +118,16 @@ fn check(command: &[u8], medium: Medium) -> Option<Checked> {
     let name = osc7501::decode_b64_text(payload, MAX_COMMAND_BYTES, MAX_COMMAND_BYTES)?;
     if medium == Medium::SharedMemory {
         // `shm_open` takes no descriptor, so this only looks at the object first.
-        let object = name.trim_start_matches('/');
-        let meta = std::fs::symlink_metadata(format!("/dev/shm/{object}")).ok()?;
-        return (!object.contains('/') && meta.is_file()).then(|| Checked {
+        return iskra_os::shm_open_returns(&name).then(|| Checked {
             command: command.to_vec(),
             _file: None,
         });
     }
-    let file = OpenOptions::new()
-        .read(true)
-        .custom_flags(O_PATH)
-        .open(&name)
-        .ok()?;
-    if !file.metadata().ok()?.is_file() {
-        return None;
-    }
+    let file = HeldFile::open(Path::new(&name))?;
     // Name the file that was checked, not a path that can lead elsewhere by now. The library
     // finds the real path (for its own checks, and to delete a temporary file) from what it opened.
     let mut command = command[..=control_len].to_vec();
-    let path = format!("/proc/self/fd/{}", file.as_raw_fd());
-    command.extend_from_slice(osc7501::encode_b64(path.as_bytes()).as_bytes());
+    command.extend_from_slice(osc7501::encode_b64(file.path().as_bytes()).as_bytes());
     Some(Checked {
         command,
         _file: Some(file),
@@ -304,7 +291,7 @@ impl Terminal {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::{Path, PathBuf};
+    use std::path::PathBuf;
     use std::time::Duration;
 
     struct Dir(PathBuf);

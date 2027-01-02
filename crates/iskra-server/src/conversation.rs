@@ -2,7 +2,6 @@
 
 use std::time::{Duration, Instant};
 
-use iskra_proto::process::ProcessStat;
 use iskra_proto::{WireAgentReport, WireAgentSession};
 
 /// How long a conversation outlives its agent when that one ended without a word. At logout agents
@@ -22,16 +21,14 @@ impl Owner {
     /// that is another one, as in tmux: the pane cannot tell how long the agent is there.
     pub(crate) fn in_pane(pid: u32, first: u32) -> Result<Option<Self>, String> {
         let gone = || format!("process {pid} not found");
-        let agent = ProcessStat::of(pid).ok_or_else(gone)?;
+        let agent = iskra_os::process_stat(pid).ok_or_else(gone)?;
         if agent.terminal == 0 {
             return Err(format!("process {pid} has no terminal"));
         }
-        // SAFETY: `geteuid` has no preconditions and never fails.
-        let user = unsafe { libc::geteuid() };
-        if effective_user(pid).ok_or_else(gone)? != user {
+        if iskra_os::process_user(pid).ok_or_else(gone)? != iskra_os::current_uid() {
             return Err(format!("process {pid} runs as another user"));
         }
-        let in_pane = ProcessStat::of(first).is_some_and(|f| f.terminal == agent.terminal);
+        let in_pane = iskra_os::process_stat(first).is_some_and(|f| f.terminal == agent.terminal);
         Ok(in_pane.then_some(Self {
             pid,
             started: agent.started,
@@ -39,16 +36,8 @@ impl Owner {
     }
 
     fn is_alive(self) -> bool {
-        ProcessStat::of(self.pid).is_some_and(|p| p.started == self.started)
+        iskra_os::process_stat(self.pid).is_some_and(|p| p.started == self.started)
     }
-}
-
-/// From `status` and not the owner of `/proc/<pid>`, which is root for a process that does not
-/// want to be dumped.
-fn effective_user(pid: u32) -> Option<u32> {
-    let status = std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
-    let ids = status.lines().find_map(|l| l.strip_prefix("Uid:"))?;
-    ids.split_ascii_whitespace().nth(1)?.parse().ok()
 }
 
 /// The conversation of one pane.
@@ -177,7 +166,7 @@ mod tests {
 
     fn this_process() -> Owner {
         let pid = std::process::id();
-        let started = ProcessStat::of(pid).expect("this process").started;
+        let started = iskra_os::process_stat(pid).expect("this process").started;
         Owner { pid, started }
     }
 

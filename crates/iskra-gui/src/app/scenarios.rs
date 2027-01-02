@@ -13822,17 +13822,18 @@ fn pi_is_back_in_its_conversation_after_a_restart() {
 
     // Simulate logout: SIGTERM hits Pi moments before the daemon stops. The extension must see the
     // signal before Pi's shutdown handler runs so it does not clear the conversation.
-    let pid = std::fs::read_to_string(&pid_file)
+    let pid: u32 = std::fs::read_to_string(&pid_file)
         .expect("read pi pid")
         .trim()
-        .to_string();
+        .parse()
+        .expect("a pid");
     let status = std::process::Command::new("kill")
-        .args(["-TERM", &pid])
+        .args(["-TERM", &pid.to_string()])
         .status()
         .expect("send SIGTERM to pi");
     assert!(status.success(), "kill -TERM {pid}: {status}");
     iskra_server::testing::wait_until("pi to exit on SIGTERM", || {
-        (!std::path::Path::new(&format!("/proc/{pid}")).exists()).then_some(())
+        iskra_os::process_stat(pid).is_none().then_some(())
     });
     assert_eq!(
         conversation(&server, pane).map(|s| s.id),

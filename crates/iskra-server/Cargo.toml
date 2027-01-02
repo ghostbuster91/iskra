@@ -9,6 +9,7 @@ license.workspace = true
 iskra-config.workspace = true
 iskra-history.workspace = true
 iskra-nvim.workspace = true
+iskra-os.workspace = true
 iskra-proto.workspace = true
 iskra-version.workspace = true
 iskra-vt.workspace = true

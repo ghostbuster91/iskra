@@ -4465,8 +4465,7 @@ fn is_this_host(host: &str) -> bool {
 
 /// The name of this machine, read anew: it can change while the daemon runs.
 pub fn host_name() -> Option<String> {
-    let name = std::fs::read_to_string("/proc/sys/kernel/hostname").ok()?;
-    Some(name.trim().to_string()).filter(|name| !name.is_empty())
+    iskra_os::hostname()
 }
 
 /// Some programs give the name with its domain and some without, so one that has none matches any.

@@ -2,7 +2,6 @@
 //! live under a name in `/tmp` that any local user can take first.
 
 use std::io;
-use std::os::fd::AsRawFd;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::os::unix::net::UnixStream;
 use std::path::Path;
@@ -11,43 +10,17 @@ use std::path::Path;
 /// everything that is typed, so that is a `PermissionDenied` error.
 pub fn connect_own(socket: &Path) -> io::Result<UnixStream> {
     let stream = UnixStream::connect(socket)?;
-    check_uid(credentials(&stream)?.uid)?;
+    check_uid(iskra_os::peer_cred(&stream)?.uid)?;
     Ok(stream)
 }
 
 /// Refuse the client on `stream` unless it is a process of this user.
 pub fn check_client(stream: &UnixStream) -> io::Result<()> {
-    check_uid(credentials(stream)?.uid)
-}
-
-/// The process on the other end of `stream`, from `SO_PEERCRED`.
-pub fn credentials(stream: &UnixStream) -> io::Result<libc::ucred> {
-    let mut cred = libc::ucred {
-        pid: 0,
-        uid: u32::MAX,
-        gid: u32::MAX,
-    };
-    let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
-    // SAFETY: `cred` and `len` are valid for writes and `len` holds `cred`'s size, as
-    // `getsockopt(SO_PEERCRED)` requires; the fd is open for the life of `stream`.
-    let rc = unsafe {
-        libc::getsockopt(
-            stream.as_raw_fd(),
-            libc::SOL_SOCKET,
-            libc::SO_PEERCRED,
-            (&raw mut cred).cast(),
-            &mut len,
-        )
-    };
-    if rc < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(cred)
+    check_uid(iskra_os::peer_cred(stream)?.uid)
 }
 
 fn check_uid(uid: u32) -> io::Result<()> {
-    // SAFETY: `geteuid` has no preconditions and never fails.
-    let euid = unsafe { libc::geteuid() };
+    let euid = iskra_os::current_uid();
     if uid == euid {
         return Ok(());
     }
@@ -71,8 +44,7 @@ pub fn private_dir(dir: &Path) -> io::Result<()> {
             if !meta.file_type().is_dir() {
                 return Err(denied(format!("{} is not a real directory", dir.display())));
             }
-            // SAFETY: `geteuid` has no preconditions and never fails.
-            let euid = unsafe { libc::geteuid() };
+            let euid = iskra_os::current_uid();
             if meta.uid() != euid {
                 return Err(denied(format!(
                     "{} is owned by uid {}, not {euid}",
@@ -111,7 +83,7 @@ mod tests {
         std::os::unix::fs::symlink(&dir, &link).unwrap();
         for refused in [link.as_path(), Path::new("/etc")] {
             // Root owns `/etc`, and may be running this test.
-            if refused == Path::new("/etc") && unsafe { libc::geteuid() } == 0 {
+            if refused == Path::new("/etc") && iskra_os::current_uid() == 0 {
                 continue;
             }
             let err = private_dir(refused).unwrap_err();

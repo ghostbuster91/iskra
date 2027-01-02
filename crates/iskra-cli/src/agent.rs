@@ -12,7 +12,6 @@ use iskra_config::Config;
 use iskra_config::agent_adapters::{
     AgentAdapter, canonical_app, expand_argv, known_apps, resolve_adapter,
 };
-use iskra_proto::process::ProcessStat;
 use iskra_proto::{
     ClientMsg, PaneId, PaneOverview, ServerMsg, SessionOverview, SplitAxis, WireAgentReport,
     WireAgentSession, WireReply, WireRequest, WireUiPromptKind, WireUiPromptResult,
@@ -185,8 +184,8 @@ pub fn set_agent_session_usage() -> &'static str {
 /// is the parent of that session's leader, however many shells are in between. `None` for a hook
 /// that shares the pane's terminal: the leader is the pane's shell then.
 fn hook_owner(hook: u32) -> Option<u32> {
-    let hook = ProcessStat::of(hook).filter(|p| p.terminal == 0)?;
-    Some(ProcessStat::of(hook.session)?.parent)
+    let hook = iskra_os::process_stat(hook).filter(|p| p.terminal == 0)?;
+    Some(iskra_os::process_stat(hook.session)?.parent)
 }
 
 /// `iskra set-agent-session`. With `--from-claude-hook` it is a hook: it reads the hook JSON

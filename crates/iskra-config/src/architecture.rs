@@ -92,13 +92,24 @@ fn members(root: &Table) -> BTreeMap<String, Member> {
                 .and_then(Value::as_str)
                 .expect("package.name")
                 .to_string();
-            let mut normal = dep_names(table(&manifest, &["dependencies"]));
-            normal.extend(dep_names(table(&manifest, &["build-dependencies"])));
-            assert!(
-                table(&manifest, &["target"]).is_none(),
-                "{name}: target-specific dependencies are not checked yet; teach architecture.rs"
-            );
-            let dev = dep_names(table(&manifest, &["dev-dependencies"]));
+            // The top-level tables and every `[target.'cfg(..)'.*]` one: a dependency one
+            // platform needs is on the same list as the rest.
+            let scopes: Vec<&Table> = std::iter::once(&manifest)
+                .chain(
+                    table(&manifest, &["target"])
+                        .into_iter()
+                        .flat_map(|targets| targets.values().filter_map(Value::as_table)),
+                )
+                .collect();
+            let names = |kind: &str| -> BTreeSet<String> {
+                scopes
+                    .iter()
+                    .flat_map(|scope| dep_names(table(scope, &[kind])))
+                    .collect()
+            };
+            let mut normal = names("dependencies");
+            normal.extend(names("build-dependencies"));
+            let dev = names("dev-dependencies");
             (name, Member { normal, dev })
         })
         .collect()
@@ -152,6 +163,19 @@ fn matches(pattern: &str, name: &str) -> bool {
     }
 }
 
+/// Whether `forbidden` names `name` and has no `!` entry that lets it through.
+fn is_forbidden(forbidden: &BTreeSet<String>, name: &str) -> bool {
+    let (allowed, named): (Vec<_>, Vec<_>) = forbidden
+        .iter()
+        .map(|p| {
+            p.strip_prefix('!')
+                .map_or((false, p.as_str()), |p| (true, p))
+        })
+        .filter(|(_, pattern)| matches(pattern, name))
+        .partition(|(allowed, _)| *allowed);
+    allowed.is_empty() && !named.is_empty()
+}
+
 /// The chain from `root` to the first crate in its tree that a pattern forbids.
 fn forbidden_path(graph: &Graph, root: &str, forbidden: &BTreeSet<String>) -> Option<Vec<String>> {
     let mut seen = BTreeSet::new();
@@ -161,7 +185,7 @@ fn forbidden_path(graph: &Graph, root: &str, forbidden: &BTreeSet<String>) -> Op
         if !seen.insert(last.clone()) {
             continue;
         }
-        if path.len() > 1 && forbidden.iter().any(|p| matches(p, last)) {
+        if path.len() > 1 && is_forbidden(forbidden, last) {
             return Some(path);
         }
         for dep in graph.get(last).into_iter().flatten() {
@@ -304,5 +328,20 @@ fn checker_finds_a_forbidden_crate_through_an_intermediate() {
         forbidden_path(&graph, "iskra-config", &forbidden),
         None,
         "the root itself never matches"
+    );
+    let forbidden = BTreeSet::from(["iskra-*".to_string(), "!iskra-config".to_string()]);
+    assert_eq!(
+        forbidden_path(&graph, "iskra-server", &forbidden),
+        None,
+        "let through by name"
+    );
+    let forbidden = BTreeSet::from(["*".to_string(), "!iskra-config".to_string()]);
+    assert_eq!(
+        forbidden_path(&graph, "iskra-config", &forbidden),
+        Some(vec![
+            "iskra-config".to_string(),
+            "wayland-client".to_string()
+        ]),
+        "and no other with it"
     );
 }

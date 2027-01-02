@@ -4,7 +4,7 @@
 //! daemon keeps its sessions on a socket the new client never opens (ADR-0016). This module
 //! scans the socket directory and asks each daemon only what every version can answer: the
 //! frozen `Hello`/`Welcome` exchange (unchanged since v1) and, from v31, `Inventory`. The pid comes
-//! from `SO_PEERCRED`, so it is known for any version.
+//! from the socket's peer credentials, so it is known for any version.
 
 use std::io;
 use std::os::unix::net::UnixStream;
@@ -107,8 +107,7 @@ fn socket_files(dir: &Path) -> Vec<(u32, PathBuf)> {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return Vec::new();
     };
-    // SAFETY: `geteuid` has no preconditions and never fails.
-    let euid = unsafe { libc::geteuid() };
+    let euid = iskra_os::current_uid();
     let mut found: Vec<(u32, PathBuf)> = entries
         .filter_map(Result::ok)
         .filter_map(|e| {
@@ -194,9 +193,10 @@ fn ask(
 
 /// The pid of the process listening on the other end, if it is one of this user's.
 fn peer_pid(stream: &UnixStream) -> Option<u32> {
-    crate::peer::check_client(stream).ok()?;
-    let pid = crate::peer::credentials(stream).ok()?.pid;
-    (pid > 0).then(|| pid.unsigned_abs())
+    let cred = iskra_os::peer_cred(stream).ok()?;
+    (cred.uid == iskra_os::current_uid())
+        .then_some(cred.pid)
+        .flatten()
 }
 
 /// Daemons other than the one at `current` that still hold sessions, worth telling the user about.

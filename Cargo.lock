@@ -895,6 +895,7 @@ dependencies = [
  "iskra-config",
  "iskra-lua",
  "iskra-nvim",
+ "iskra-os",
  "iskra-proto",
  "iskra-server",
  "iskra-transfer",
@@ -907,6 +908,7 @@ dependencies = [
 name = "iskra-config"
 version = "0.3.0"
 dependencies = [
+ "iskra-os",
  "iskra-proto",
  "serde_json",
 ]
@@ -926,6 +928,7 @@ dependencies = [
  "iskra-config",
  "iskra-fuzzy",
  "iskra-lua",
+ "iskra-os",
  "iskra-proto",
  "iskra-server",
  "iskra-transfer",
@@ -955,6 +958,7 @@ name = "iskra-lua"
 version = "0.3.0"
 dependencies = [
  "iskra-config",
+ "iskra-os",
  "iskra-proto",
  "mlua",
  "serde_json",
@@ -964,6 +968,14 @@ dependencies = [
 name = "iskra-nvim"
 version = "0.3.0"
 dependencies = [
+ "iskra-os",
+ "libc",
+]
+
+[[package]]
+name = "iskra-os"
+version = "0.3.0"
+dependencies = [
  "libc",
 ]
 
@@ -971,6 +983,7 @@ dependencies = [
 name = "iskra-proto"
 version = "0.3.0"
 dependencies = [
+ "iskra-os",
  "libc",
  "postcard",
  "serde",
@@ -985,6 +998,7 @@ dependencies = [
  "iskra-config",
  "iskra-history",
  "iskra-nvim",
+ "iskra-os",
  "iskra-proto",
  "iskra-version",
  "iskra-vt",
@@ -1006,6 +1020,7 @@ version = "0.3.0"
 name = "iskra-vt"
 version = "0.3.0"
 dependencies = [
+ "iskra-os",
  "memchr",
  "pkg-config",
  "png",

@@ -33,7 +33,6 @@ use iskra_proto::{
 };
 
 use super::{AppCore, PendingRequest};
-use crate::links::URL_OPENER;
 use crate::platform::PlatformEffect;
 use crate::servers::ServerId;
 
@@ -696,7 +695,7 @@ impl AppCore {
                 match desktop_address(&t) {
                     Ok(address) => {
                         if let Some(flow) = self.open_flows.get_mut(&id) {
-                            flow.argv = vec![URL_OPENER.to_string(), address.clone()];
+                            flow.argv = vec![iskra_os::DESKTOP_OPENER.to_string(), address.clone()];
                         }
                         self.effects.push(PlatformEffect::OpenUrl(address));
                         self.open_toast(id, "Opened URL");
@@ -1076,7 +1075,7 @@ fn dry_run(
                         t.path
                     ));
                 }
-                let argv = vec![URL_OPENER.to_string(), desktop_address(t)?];
+                let argv = vec![iskra_os::DESKTOP_OPENER.to_string(), desktop_address(t)?];
                 Ok(done(WireOpenAction::Desktop, None, argv))
             }
             Builtin::Yank => Ok(done(WireOpenAction::Yank, None, Vec::new())),

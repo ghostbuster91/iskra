@@ -11,7 +11,6 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use iskra_proto::log_line;
-use iskra_proto::process::{ProcessStat, children_of, name_of};
 
 /// Upper bound on buffered writes queued for a single PTY whose foreground process is not
 /// draining stdin. Prevents unbounded daemon memory growth from repeated large `Paste`/`SendText`.
@@ -537,34 +536,27 @@ impl Pty {
     }
 
     /// Best-effort current working directory of the foreground process group (or shell child)
-    /// via Linux `/proc/<pid>/cwd`, used to inherit CWD on split/new-tab when OSC 7 is absent.
+    /// as the OS reports it, used to inherit CWD on split/new-tab when OSC 7 is absent.
     /// Does not call `stat(2)`/`is_dir()` so stale NFS/FUSE mounts can never stall the event loop.
     pub fn current_cwd(&self) -> Option<String> {
         if let Some(cwd) = self.starting_cwd() {
             return Some(cwd);
         }
         let fg_pgrp = unsafe { libc::tcgetpgrp(self.master.as_raw_fd()) };
-        if fg_pgrp > 0
-            && let Ok(path) = std::fs::read_link(format!("/proc/{fg_pgrp}/cwd"))
-            && path.is_absolute()
-        {
-            return Some(path.to_string_lossy().into_owned());
-        }
-        if self.child_pid > 0
-            && let Ok(path) = std::fs::read_link(format!("/proc/{}/cwd", self.child_pid))
-            && path.is_absolute()
-        {
-            return Some(path.to_string_lossy().into_owned());
-        }
-        None
+        [fg_pgrp, self.child_pid]
+            .into_iter()
+            .filter_map(iskra_os::process_cwd)
+            .find(|path| path.is_absolute())
+            .map(|path| path.to_string_lossy().into_owned())
     }
 
-    /// Best-effort foreground process name via Linux `/proc/<fg_pgrp>/comm` (queried lazily for
+    /// Best-effort foreground process name as the OS reports it (queried lazily for
     /// layout/overview snapshots, never on the hot PTY/render path).
     pub fn foreground_process(&self) -> Option<String> {
-        self.foreground_leader()
-            .and_then(name_of)
-            .or_else(|| name_of(self.first_process()?))
+        self.foreground_pgid()
+            .into_iter()
+            .chain([self.child_pid])
+            .find_map(iskra_os::process_name)
     }
 
     fn foreground_leader(&self) -> Option<u32> {
@@ -595,12 +587,15 @@ impl Pty {
         let mut at = 0;
         while let Some(&pid) = found.get(at).filter(|_| at < MAX_LOOKED_AT) {
             at += 1;
-            if ProcessStat::of(pid).is_some_and(|p| p.group == group)
-                && name_of(pid).is_some_and(|name| wanted(&name))
+            if iskra_os::process_stat(pid).is_some_and(|p| p.group == group)
+                && i32::try_from(pid)
+                    .ok()
+                    .and_then(iskra_os::process_name)
+                    .is_some_and(|name| wanted(&name))
             {
                 return true;
             }
-            found.extend(children_of(pid));
+            found.extend(iskra_os::child_pids(pid));
         }
         false
     }
@@ -728,9 +723,7 @@ impl NotRun {
 
 /// A non-blocking, close-on-exec pipe as (read end, write end).
 fn exec_pipe() -> Option<(OwnedFd, OwnedFd)> {
-    let mut fds: [libc::c_int; 2] = [-1; 2];
-    let rc = unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC | libc::O_NONBLOCK) };
-    (rc == 0).then(|| unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) })
+    iskra_os::nonblocking_pipe().ok()
 }
 
 /// Enable `IUTF8`, `ECHOK`, and `IMAXBEL` on a newly opened PTY master so UTF-8 backspace and
@@ -866,11 +859,11 @@ mod tests {
         read_until(&mut pty, "the reason", |_, text| {
             text.contains("cannot run `/no/such/zsh -l`")
         });
-        let exe = format!("/proc/{}/exe", pty.child_pid());
+        let pid = u32::try_from(pty.child_pid()).expect("a pid");
         let this = std::env::current_exe().expect("this test");
         read_until(&mut pty, "a shell", |pty, text| {
             assert!(!pty.child_exited(), "{text:?}");
-            std::fs::read_link(&exe).is_ok_and(|exe| exe != this)
+            iskra_os::process_exe(pid).is_some_and(|exe| exe.path != this)
         });
     }
 

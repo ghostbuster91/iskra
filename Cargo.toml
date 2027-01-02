@@ -1,6 +1,7 @@
 [workspace]
 resolver = "3"
 members = [
+    "crates/iskra-os",
     "crates/iskra-proto",
     "crates/iskra-config",
     "crates/iskra-fuzzy",
@@ -24,6 +25,7 @@ publish = false
 license = "Apache-2.0"
 
 [workspace.dependencies]
+iskra-os = { path = "crates/iskra-os" }
 iskra-proto = { path = "crates/iskra-proto" }
 iskra-config = { path = "crates/iskra-config" }
 iskra-fuzzy = { path = "crates/iskra-fuzzy" }
@@ -41,11 +43,13 @@ iskra-gui = { path = "crates/iskra-gui" }
 # Every direct normal or build dependency of each workspace crate, internal or external. A new
 # dependency is added here first, where review sees it.
 [workspace.metadata.architecture.allowed-dependencies]
-iskra-proto = ["libc", "postcard", "serde", "serde_json"]
-iskra-config = ["iskra-proto", "serde_json"]
+# What differs between Linux and macOS below the GUI: peer credentials, process lookups, files.
+iskra-os = ["libc"]
+iskra-proto = ["iskra-os", "libc", "postcard", "serde", "serde_json"]
+iskra-config = ["iskra-os", "iskra-proto", "serde_json"]
 # Lua for `config.lua`, evaluated by the GUI and CLI only: the daemon never runs it (ADR-0022).
-iskra-lua = ["iskra-config", "iskra-proto", "mlua", "serde_json"]
-iskra-nvim = ["libc"]
+iskra-lua = ["iskra-config", "iskra-os", "iskra-proto", "mlua", "serde_json"]
+iskra-nvim = ["iskra-os", "libc"]
 # SQLite for the history of shell commands (ADR-0038).
 iskra-history = ["iskra-fuzzy", "rusqlite"]
 # The matcher the palette and the history share.
@@ -53,13 +57,14 @@ iskra-fuzzy = []
 # Files between machines (ADR-0032). The daemon never links it.
 iskra-transfer = []
 iskra-version = []
-iskra-vt = ["memchr", "pkg-config", "png"]
+iskra-vt = ["iskra-os", "memchr", "pkg-config", "png"]
 # `zstd` compresses Kitty image chunks for clients on a slow link (ADR-0028).
 iskra-server = [
     "calloop",
     "iskra-config",
     "iskra-history",
     "iskra-nvim",
+    "iskra-os",
     "iskra-proto",
     "iskra-version",
     "iskra-vt",
@@ -76,6 +81,7 @@ iskra-gui = [
     "iskra-config",
     "iskra-fuzzy",
     "iskra-lua",
+    "iskra-os",
     "iskra-proto",
     "iskra-transfer",
     "iskra-version",
@@ -95,6 +101,7 @@ iskra-cli = [
     "iskra-config",
     "iskra-lua",
     "iskra-nvim",
+    "iskra-os",
     "iskra-proto",
     "iskra-transfer",
     "iskra-version",
@@ -116,8 +123,9 @@ iskra-cli = ["iskra-server"]
 iskra-gui = ["iskra-server"]
 
 # Crates that may never appear anywhere in a crate's dependency tree (resolved through
-# Cargo.lock; a trailing `*` matches a prefix). The daemon stays headless: no Wayland, GPU, text
-# shaping or D-Bus, so a panic or a heavy dependency in GUI code can never reach it.
+# Cargo.lock; a trailing `*` matches a prefix, and a leading `!` lets a crate through that another
+# entry matches). The daemon stays headless: no Wayland, GPU, text shaping or D-Bus, so a panic or
+# a heavy dependency in GUI code can never reach it.
 [workspace.metadata.architecture.forbidden-transitive]
 iskra-server = [
     "iskra-cli",
@@ -133,7 +141,8 @@ iskra-server = [
     "zbus*",
 ]
 iskra-cli = ["iskra-gui", "iskra-server", "iskra-vt", "wayland-*", "wgpu*"]
-iskra-proto = ["iskra-*", "mlua*"]
+# The wire contract sits on `iskra-os` and on nothing else of ours.
+iskra-proto = ["iskra-*", "!iskra-os", "mlua*"]
 
 [workspace.lints.clippy]
 all = "warn"

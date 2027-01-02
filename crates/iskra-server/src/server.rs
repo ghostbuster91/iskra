@@ -424,12 +424,11 @@ impl Pane {
             return None;
         }
         let name = fg_name.unwrap_or_else(|| started_as.to_string());
-        // Between `fork` and `exec` the shell still has the name of the thread that forked it,
-        // this one: nothing runs yet.
+        // Between `fork` and `exec` the shell still has the name this thread gives a child it
+        // forks: nothing runs yet.
         let not_started = self.started_as_shell
             && foreground == self.pty.child_pid()
-            && std::fs::read_to_string("/proc/thread-self/comm")
-                .is_ok_and(|own| own.trim() == name);
+            && iskra_os::forked_child_name().is_some_and(|own| own == name);
         (!not_started).then_some(name)
     }
 }
@@ -442,7 +441,7 @@ const SHELL_NAMES: &[&str] = &[
 ];
 
 /// Whether the process named `comm` is a shell: the one the pane was started as, or a known one.
-/// The kernel keeps 15 bytes of a name, and a Nix `wrapProgram` binary shows up as
+/// Linux keeps 15 bytes of a name, macOS all of it, and a Nix `wrapProgram` binary shows up as
 /// `.zsh-wrapped` (or truncated to 15 bytes like `.elvish-wrapped` / `.nushell-wrappe`).
 fn is_shell_name(comm: &str, started_as: &str) -> bool {
     let name = comm.strip_prefix('.').unwrap_or(comm);
@@ -456,7 +455,7 @@ fn is_shell_name(comm: &str, started_as: &str) -> bool {
         })
         .unwrap_or(name);
     let started_prefix = &started_as[..started_as.floor_char_boundary(15)];
-    comm == started_prefix || SHELL_NAMES.contains(&name)
+    comm == started_as || comm == started_prefix || SHELL_NAMES.contains(&name)
 }
 
 struct Tab {

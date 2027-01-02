@@ -10,9 +10,6 @@ use iskra_proto::PaneId;
 /// What an address of a pane starts with.
 pub const PANE_LINK_PREFIX: &str = "iskra://pane/";
 
-/// The program that opens an address with the desktop's handler.
-pub const URL_OPENER: &str = "xdg-open";
-
 /// Whether `uri` has a scheme allowed to reach `xdg-open` (`[open]`'s `use = "desktop"`), and
 /// nothing in it that is not part of an address. `mailto:` has no `//`; the others do.
 pub fn is_openable_url(uri: &str) -> bool {
