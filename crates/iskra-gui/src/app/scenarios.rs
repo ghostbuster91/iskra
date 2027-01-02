@@ -14045,7 +14045,8 @@ fn agy_reports_its_conversation_and_turns() {
 
     // Opened again, it is reported with the next prompt. What the first one said has to be gone
     // before, or it is taken for this one's, and the prompt is typed while the shell still reads.
-    h.type_text("clear\n");
+    // Not `clear`, which the Nix sandbox does not have.
+    h.type_text("printf '\\033[H\\033[2J'\n");
     h.wait_screen("a cleared screen", |s| !s.contains("agy conv-1 in work"));
     h.wait_prompt();
     h.type_text("agy --conversation conv-1\n");
