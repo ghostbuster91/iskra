@@ -14,6 +14,10 @@ const RECENT: f64 = 30.0;
 /// After this long it adds half of that.
 const RECENT_HALF_MS: f64 = 7.0 * 24.0 * 3600.0 * 1000.0;
 
+/// How many scopes' texts are kept. A search in the window that finds nothing goes through a
+/// project, a directory, a session and everything, with every letter typed.
+const KEPT_SCOPES: usize = 4;
+
 /// Which runs to look at.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Scope {
@@ -82,19 +86,27 @@ impl History {
         let _snapshot = self.db.unchecked_transaction()?;
         // A newer daemon can have changed the database while this one has it open.
         if let Err(e) = check_format(&self.db) {
-            self.candidates = None;
+            self.candidates = Vec::new();
             return Err(e);
         }
         let version = self.version()?;
-        let candidates = match self.candidates.take() {
-            Some(last) if last.version == version && last.query.same_runs(query) => last,
-            _ => Candidates {
+        self.candidates.retain(|kept| kept.version == version);
+        let kept = self
+            .candidates
+            .iter()
+            .position(|c| c.query.same_runs(query));
+        let candidates = match kept {
+            Some(at) => self.candidates.remove(at),
+            None => Candidates {
                 query: query.clone(),
                 version,
                 list: self.candidates(query)?,
             },
         };
-        let candidates = self.candidates.insert(candidates);
+        // The one searched last is the first, and the last one makes room.
+        self.candidates.truncate(KEPT_SCOPES - 1);
+        self.candidates.insert(0, candidates);
+        let candidates = &self.candidates[0];
         let pattern = Pattern::new(&query.words);
         let mut found: Vec<(i32, &Candidate)> = candidates
             .list
@@ -134,7 +146,7 @@ impl History {
 
     /// Free the texts that [`Self::search`] keeps.
     pub fn forget(&mut self) {
-        self.candidates = None;
+        self.candidates = Vec::new();
     }
 
     /// Changes with every write to the database, by another daemon or by this one.

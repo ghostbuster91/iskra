@@ -76,15 +76,16 @@ agents = true                             # notify when an agent needs you
 command_finished_after = "10s"            # notify when a command this long finishes out of view; "off" never does
 
 [history]
-# read by the daemon; scope by the window
+# read by the daemon; scope and widen_scope by the window
 enabled = true                            # record the commands typed in zsh (workflows, "History of commands")
 # ignore = ["*--password*"]               # patterns of commands that are not recorded
 scope = "project"                         # where Ctrl+R in zsh searches first: "project", "directory", "session", "host", "all_hosts"
+widen_scope = true                        # nothing matches there: go on to the next of these that has a match, up to "host"
 
-[history.keys]                            # in that search
+[history.keys]                            # in that search; one key or an array of them
 # read by the window
-scope = "ctrl+r"                          # next scope
-prev_scope = "ctrl+shift+r"               # previous scope
+scope = ["ctrl+r", "tab"]                 # next scope
+prev_scope = ["ctrl+shift+r", "shift+tab"]  # previous scope
 failed = "alt+f"                          # only what failed
 every_run = "alt+e"                       # every run, or one row for the same text
 split = "alt+s"                           # a split where it ran, with the command on its prompt
@@ -123,7 +124,7 @@ of the machine it runs on:
 |---|---|
 | `[font]`, `[window]`, `[keys]`, `[sidebar]`, `[copy_mode]`, `[mouse]`, `[flash]`, `[shader]`, `[remote]` | yours |
 | `[notifications]`, `[agents.approvals]` | yours |
-| `[history] scope`, `[history.keys]`, `[terminal] confirm_close` | yours |
+| `[history] scope` and `widen_scope`, `[history.keys]`, `[terminal] confirm_close` | yours |
 | `[theme]` | yours; the host's panes get its colors from the window |
 | `[commands.*]` | yours; the command runs on the host |
 | `[open]`, `[editor]` for a click, a hint, `iskra.open(...)`, or `iskra open` in a pane of the session on screen | yours; the editor and what a rule runs start on the host (`source.host` keeps a rule to some hosts), and `use = "desktop"` refuses a file of the host |

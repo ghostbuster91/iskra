@@ -152,7 +152,7 @@ pub struct History {
     path: PathBuf,
     file: (u64, u64),
     /// Of the last search.
-    candidates: Option<search::Candidates>,
+    candidates: Vec<search::Candidates>,
     /// Something was deleted since the database was written anew.
     deleted: bool,
 }
@@ -190,7 +190,7 @@ impl History {
             db,
             path: path.to_path_buf(),
             file: file_at(path)?,
-            candidates: None,
+            candidates: Vec::new(),
             deleted: false,
         })
     }
@@ -558,6 +558,37 @@ mod tests {
             1
         );
         assert_eq!(count(&dir.db(), "places"), 3);
+    }
+
+    #[test]
+    fn searches_that_go_from_scope_to_scope_see_what_was_written_between_them() {
+        let dir = Dir::new();
+        let mut history = History::open(&dir.db()).expect("open");
+        let scopes = [
+            (Scope::Project("/src/app".to_string()), 1),
+            (Scope::Dir("/src".to_string()), 2),
+            (Scope::Session("work".to_string()), 2),
+            (Scope::Session("other".to_string()), 0),
+            (Scope::Everything, 2),
+        ];
+        let found = |history: &mut History| -> Vec<usize> {
+            let searches = scopes.iter().map(|(scope, _)| Query {
+                scope: scope.clone(),
+                ..every_run()
+            });
+            searches
+                .map(|query| history.search(&query, 0).expect("search").found.len())
+                .collect()
+        };
+        for times in 1..=2 {
+            history.start(&run("ls", Some("/src/app"))).expect("start");
+            history.start(&run("ls", None)).expect("start");
+            let want: Vec<usize> = scopes.iter().map(|(_, runs)| runs * times).collect();
+            assert_eq!(found(&mut history), want);
+            assert_eq!(found(&mut history), want, "from what was kept");
+        }
+        history.delete("ls").expect("delete");
+        assert_eq!(found(&mut history), [0; 5]);
     }
 
     #[test]

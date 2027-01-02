@@ -231,11 +231,13 @@ return {
     -- Record the commands typed in zsh. One typed with a space in front never is.
     enabled = true,
     -- ignore = { "*--password*", "export *_TOKEN=*" },
-    -- Where Ctrl+R in zsh searches first, and the keys in that search.
+    -- Where Ctrl+R in zsh searches first, whether it goes on to the next scope that has a match
+    -- (up to "host") when nothing matches there, and the keys in that search, one or several for each.
     scope = "project",
+    widen_scope = true,
     keys = {
-      scope = "ctrl+r",
-      prev_scope = "ctrl+shift+r",
+      scope = { "ctrl+r", "tab" },
+      prev_scope = { "ctrl+shift+r", "shift+tab" },
       failed = "alt+f",
       every_run = "alt+e",
       split = "alt+s",

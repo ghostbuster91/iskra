@@ -7020,7 +7020,7 @@ fn ctrl_r_searches_the_history_in_the_window() {
     h.edit_config("");
 
     // A key set to what another has by default takes it from that one: here from `prev_scope`.
-    h.edit_config("[history.keys]\nfailed = \"ctrl+shift+r\"\n");
+    h.edit_config("[history.keys]\nfailed = [\"ctrl+shift+r\", \"shift+tab\"]\n");
     h.key("ctrl+r");
     assert!(history_rows(&mut h).len() > 1);
     h.key("ctrl+shift+r");
@@ -7060,6 +7060,76 @@ fn ctrl_r_searches_the_history_in_the_window() {
             .iter()
             .any(|e| matches!(e, PlatformEffect::SetClipboard(text) if *text == left));
         (copied && core.modal.is_none()).then_some(())
+    });
+}
+
+/// Ctrl+R in a project where nothing matches shows what matches elsewhere.
+#[test]
+fn a_history_search_without_a_match_goes_on_to_the_next_scope() {
+    let home = TestHome::with(&[
+        (".zshrc", "PS1='$ '\nbindkey -e\n"),
+        ("repo/.git/HEAD", "ref: refs/heads/main\n"),
+    ]);
+    let mut h = Harness::start_with_zsh(
+        "a_history_search_without_a_match_goes_on_to_the_next_scope",
+        &home,
+        "",
+    );
+    let searched = |h: &mut Harness, scope: &str| {
+        h.wait_until(&format!("the search of {scope}"), |core, _| {
+            let labels = history_search(core)?.scope_labels();
+            let (label, _) = labels.iter().find(|(_, searched)| *searched)?;
+            label.starts_with(scope).then_some(())
+        });
+    };
+    h.run_line("echo elsewhere");
+    h.run_line(&format!("cd {}/repo", home.path().display()));
+    h.run_line("echo everything here");
+
+    // The project has what is on the line first, and then not any more.
+    h.type_text("eve");
+    h.key("ctrl+r");
+    wait_history(&mut h, &["echo everything here"]);
+    searched(&mut h, "project");
+    h.key("ctrl+u");
+    h.type_text("elsewhere");
+    wait_history(&mut h, &["echo elsewhere"]);
+    searched(&mut h, "session");
+
+    // Nothing anywhere: still the project, which is searched first for the next letters, too.
+    h.type_text("zzz");
+    wait_history(&mut h, &[]);
+    searched(&mut h, "project");
+    h.key("ctrl+u");
+    h.type_text("here");
+    wait_history(&mut h, &["echo everything here"]);
+    searched(&mut h, "project");
+
+    // A scope chosen with the key is shown, match or not.
+    h.key("ctrl+u");
+    h.type_text("elsewhere");
+    searched(&mut h, "session");
+    h.key("shift+tab");
+    wait_history(&mut h, &[]);
+    searched(&mut h, "directory");
+    h.key("tab");
+    wait_history(&mut h, &["echo elsewhere"]);
+    searched(&mut h, "session");
+
+    // Not with the setting off.
+    h.key("escape");
+    h.key("ctrl+u");
+    h.edit_config("[history]\nwiden_scope = false\n");
+    h.type_text("elsewhere");
+    h.key("ctrl+r");
+    wait_history(&mut h, &[]);
+    searched(&mut h, "project");
+    h.key("tab");
+    h.key("tab");
+    wait_history(&mut h, &["echo elsewhere"]);
+    h.key("enter");
+    h.wait_screen("the command on the line", |s| {
+        s.trim_end().ends_with("$ echo elsewhere")
     });
 }
 

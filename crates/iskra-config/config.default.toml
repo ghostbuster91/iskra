@@ -330,7 +330,7 @@ git_only = true
 # default_dir = "~/workspace"
 
 [history]
-# Read by the daemon; `scope` by the window.
+# Read by the daemon; `scope` and `widen_scope` by the window.
 # The daemon records the commands you type in zsh with where they ran, how long they took and how
 # they ended, in ~/.local/state/iskra/history.db. It needs `[terminal] shell_integration`. A
 # command typed with a space in front is never recorded.
@@ -340,13 +340,16 @@ enabled = true
 # ignore = ["*--password*", "export *_TOKEN=*"]
 # Where Ctrl+R in zsh searches first: "project", "directory", "session", "host" or "all_hosts".
 scope = "project"
+# When nothing matches there, go on to the next of these scopes that has a match, up to
+# "host": other hosts are searched only when you go to that scope yourself.
+widen_scope = true
 
 [history.keys]
 # Read by the window.
 # In that search, for the selected command and the list. `scope` goes to the next scope and
-# `prev_scope` back. `delete` takes two presses.
-scope = "ctrl+r"
-prev_scope = "ctrl+shift+r"
+# `prev_scope` back. `delete` takes two presses. Each takes one key or several.
+scope = ["ctrl+r", "tab"]
+prev_scope = ["ctrl+shift+r", "shift+tab"]
 failed = "alt+f"
 every_run = "alt+e"
 split = "alt+s"

@@ -184,10 +184,15 @@ letters can have others between them: `gco main` finds `git checkout main`, `'ma
 together. `Enter` puts the selected command on your prompt, where you can still change it; `Escape`
 leaves the line as it was. Nothing runs before you press `Enter` in the shell.
 
+When nothing matches there, the search goes on (`widen_scope`) to the next scope that has a match, up
+to this host; the header shows which one is listed. Other hosts are searched only when you go to that
+scope yourself. Each letter you type is searched for in the first scope again. A scope you go to with
+a key becomes the first one, and is shown even when it has no match.
+
 | Key | In the search |
 | --- | --- |
-| `Ctrl+R` | Next scope: project, directory, session, this host, all connected hosts |
-| `Ctrl+Shift+R` | Previous scope |
+| `Ctrl+R`, `Tab` | Next scope: project, directory, session, this host, all connected hosts |
+| `Ctrl+Shift+R`, `Shift+Tab` | Previous scope |
 | `Alt+F` | Only commands that failed |
 | `Alt+E` | Every run instead of one row for the same text |
 | `Alt+S` | Open a split in the directory it ran in, with the command on its prompt |
@@ -197,18 +202,20 @@ leaves the line as it was. Nothing runs before you press `Enter` in the shell.
 
 An entry of another host can be put on the prompt and copied. When such a host does not answer,
 `Enter` a second time takes what is listed. The search closes when the window goes to another
-session. The keys and the first scope can be set:
+session. The keys, the first scope and whether it goes on to others can be set:
 
 ```toml
 [history]
 scope = "session"     # "project" (default), "directory", "session", "host" or "all_hosts"
+widen_scope = false   # stay in it when nothing matches (default: true)
 
 [history.keys]
 failed = "ctrl+x"     # also: scope, prev_scope, every_run, split, output, copy, delete
+copy = ["alt+c", "ctrl+y"]   # or several keys; `[]` is none
 ```
 
-A key set to what another one has by default takes it from that one, which then has no key until
-it is given one: `failed = "ctrl+shift+r"` leaves `prev_scope` without. The config's warnings say so.
+A key set to what another one has by default takes it from that one, which keeps only its other keys,
+if it has any: `failed = "ctrl+shift+r"` leaves `prev_scope` with `Shift+Tab`. The config's warnings say so.
 
 `Ctrl+R` is bound only where zsh has its own default, so fzf, atuin and others keep it. To bind the search
 over them, or to another key, put this at the end of `.zshrc`. The widget is there only in iskra:
