@@ -14,13 +14,19 @@ APP=antigravity
 # The agy that runs this hook: the parent, or the one above it if `sh -c` stayed in between.
 agent_pid() {
   pid=$PPID
-  read -r comm 2>/dev/null < "/proc/$pid/comm" || comm=
-  case "$comm" in
-    sh | bash | dash | busybox)
-      while read -r key value; do
-        [ "$key" = PPid: ] && pid=$value && break
-      done < "/proc/$pid/status"
-      ;;
+  parent=
+  if read -r comm 2>/dev/null < "/proc/$pid/comm"; then
+    while read -r key value; do
+      [ "$key" = PPid: ] && parent=$value && break
+    done < "/proc/$pid/status"
+  else
+    # macOS has no `/proc`, and names a program by its path.
+    read -r parent comm <<EOF
+$(ps -o ppid= -o comm= -p "$pid" 2>/dev/null)
+EOF
+  fi
+  case "${comm##*/}" in
+    sh | bash | dash | busybox) pid=${parent:-$pid} ;;
   esac
   echo "$pid"
 }

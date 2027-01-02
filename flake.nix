@@ -434,11 +434,6 @@
             program = "${pkg}/bin/iskra-gui";
             meta.description = "iskra GPU terminal emulator";
           };
-          e2e-mutter = {
-            type = "app";
-            program = "${e2eMutterRunner}";
-            meta.description = "Keyboard smoke of iskra-gui under headless mutter, GNOME's compositor";
-          };
           bench = {
             type = "app";
             program = "${pkg}/bin/iskra-bench";
@@ -460,6 +455,11 @@
             type = "app";
             program = "${e2eWaylandRunner}";
             meta.description = "Smoke of iskra-gui under headless sway with lavapipe (Slice 9G)";
+          };
+          e2e-mutter = {
+            type = "app";
+            program = "${e2eMutterRunner}";
+            meta.description = "Keyboard smoke of iskra-gui under headless mutter, GNOME's compositor";
           };
         }
       );
