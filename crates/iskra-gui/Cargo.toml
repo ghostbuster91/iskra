@@ -33,7 +33,7 @@ smithay-client-toolkit = { version = "0.20", features = ["calloop"] }
 wayland-backend = { version = "0.3", features = ["client_system"] }
 zbus = "5.19"
 
-# The AppKit shell (`src/macos/`, ADR-0040).
+# The AppKit shell (`src/macos/`, ADR-0041).
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"
 # Only the classes the shell touches; the defaults bind every framework AppKit mentions.

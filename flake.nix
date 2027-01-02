@@ -18,7 +18,7 @@
       systems = [
         "x86_64-linux"
         "aarch64-linux"
-        # The AppKit shell (ADR-0040).
+        # The AppKit shell (ADR-0041).
         "aarch64-darwin"
       ];
       forAllSystems = f: nixpkgs.lib.genAttrs systems (system: f nixpkgs.legacyPackages.${system});

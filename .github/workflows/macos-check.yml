@@ -1,6 +1,6 @@
 # The check `main` gets from the CI workflow (`nix flake check`: cargo test, fmt, clippy and the
 # zsh completion check, then the packages users install), on macOS only and on every push to the
-# `macos` branch, where the AppKit shell is worked on (ADR-0040). CI itself runs on pull requests
+# `macos` branch, where the AppKit shell is worked on (ADR-0041). CI itself runs on pull requests
 # and on `main`. Nothing is pushed to the Cachix cache from here.
 name: macOS check
 

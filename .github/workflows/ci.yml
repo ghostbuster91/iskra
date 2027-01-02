@@ -32,7 +32,7 @@ jobs:
             runner: ubuntu-24.04
           - system: aarch64-linux
             runner: ubuntu-24.04-arm
-          # The AppKit shell and the daemon's macOS paths (ADR-0040).
+          # The AppKit shell and the daemon's macOS paths (ADR-0041).
           - system: aarch64-darwin
             runner: macos-latest
     runs-on: ${{ matrix.runner }}

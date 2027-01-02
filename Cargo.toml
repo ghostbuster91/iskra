@@ -87,7 +87,7 @@ iskra-gui = [
     "iskra-version",
     "iskra-vt",
     "libc",
-    # AppKit, for the macOS shell only (ADR-0040).
+    # AppKit, for the macOS shell only (ADR-0041).
     "objc2",
     "objc2-app-kit",
     "objc2-core-foundation",

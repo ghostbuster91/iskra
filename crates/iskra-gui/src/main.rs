@@ -2,7 +2,7 @@
 //!
 //! The GUI itself is `iskra_gui::app::AppCore`, which knows no window system. This binary puts a
 //! window around it: Wayland on Linux (`wayland/`, ADR-0003), AppKit on macOS (`macos/`,
-//! ADR-0040). What the two do alike is in `shell`.
+//! ADR-0041). What the two do alike is in `shell`.
 
 mod shell;
 

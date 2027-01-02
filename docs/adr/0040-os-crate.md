@@ -7,7 +7,7 @@
 
 The daemon and the CLI asked Linux directly. `/proc/<pid>/{cwd,comm,exe,stat,task}` for a pane's working directory, foreground program and children; `SO_PEERCRED` for who is on a socket; `pipe2` and `SOCK_CLOEXEC`. The same few calls were repeated in `iskra-proto`, `iskra-nvim`, `iskra-server`, `iskra-cli`, `iskra-vt` and (through `/proc/self`, to avoid a `libc` dependency) `iskra-config`.
 
-A port to macOS is in the works on the `macos` branch. macOS has none of these, so every new use of `/proc` on `main` was one more thing to port there.
+macOS has none of these, so every new use of `/proc` was one more thing in the way of a port ([ADR-0041](0041-macos-appkit-shell.md)).
 
 ## Decision
 
@@ -18,7 +18,6 @@ A port to macOS is in the works on the `macos` branch. macOS has none of these, 
 
 ## Consequences
 
-- iskra still runs on Linux only. What the port needs besides this crate, the window above all, is not here.
-- CI on `main` has no macOS runner, so nothing there compiles the macOS half. The `macos` branch does.
+- The macOS half is not compiled by a Linux `cargo build`. `nix flake check` on `aarch64-darwin` builds and tests it.
 - A replaced binary cannot be told from the original on macOS unless its file is gone, so `iskra daemons` may offer the companions of a newer build there.
 - macOS names a script run through its `#!` line after the interpreter, where Linux names it after the script.
