@@ -443,19 +443,19 @@ fn image_size(storage: ffi::GhosttyKittyGraphics, image_id: u32) -> Option<Image
         return None;
     }
     let (mut width, mut height, mut generation) = (0u32, 0u32, 0u64);
-    let mut data_ptr: *const u8 = std::ptr::null();
-    // DATA_PTR last: it fails while the payload is still arriving.
+    let mut pixels = ffi::GhosttyString::default();
+    // PIXELS last: it fails while the payload is still arriving.
     const KEYS: [i32; 4] = [
-        ffi::GHOSTTY_KITTY_IMAGE_DATA_WIDTH,
-        ffi::GHOSTTY_KITTY_IMAGE_DATA_HEIGHT,
-        ffi::GHOSTTY_KITTY_IMAGE_DATA_GENERATION,
-        ffi::GHOSTTY_KITTY_IMAGE_DATA_DATA_PTR,
+        ffi::GHOSTTY_KITTY_GRAPHICS_IMAGE_DATA_WIDTH,
+        ffi::GHOSTTY_KITTY_GRAPHICS_IMAGE_DATA_HEIGHT,
+        ffi::GHOSTTY_KITTY_GRAPHICS_IMAGE_DATA_GENERATION,
+        ffi::GHOSTTY_KITTY_GRAPHICS_IMAGE_DATA_PIXELS,
     ];
     let mut values: [*mut std::ffi::c_void; 4] = [
         (&mut width as *mut u32).cast(),
         (&mut height as *mut u32).cast(),
         (&mut generation as *mut u64).cast(),
-        (&mut data_ptr as *mut *const u8).cast(),
+        (&mut pixels as *mut ffi::GhosttyString).cast(),
     ];
     let res = unsafe {
         ffi::ghostty_kitty_graphics_image_get_multi(
@@ -466,7 +466,7 @@ fn image_size(storage: ffi::GhosttyKittyGraphics, image_id: u32) -> Option<Image
             std::ptr::null_mut(),
         )
     };
-    (res == ffi::GHOSTTY_SUCCESS && !data_ptr.is_null()).then_some(ImageSize {
+    (res == ffi::GHOSTTY_SUCCESS && !pixels.ptr.is_null()).then_some(ImageSize {
         width,
         height,
         generation,

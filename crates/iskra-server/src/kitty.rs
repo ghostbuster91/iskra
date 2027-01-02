@@ -538,8 +538,9 @@ mod tests {
         );
         assert!(out.is_empty(), "already delivered");
 
-        // Same id, new pixels: `a=t` keeps the existing placement.
-        term.vt_write(format!("\x1b_Ga=t,f=32,s=2,v=2,i=5,q=2;{B64_RGBA_2X2}\x1b\\").as_bytes());
+        // Same id, new pixels. libghostty-vt 1.1 drops the placements of an image that is sent
+        // again under its id, so the new one is placed again.
+        transmit(&mut term, 5);
         let placements = kitty
             .refresh(&mut term, false, false)
             .expect("generation bump");

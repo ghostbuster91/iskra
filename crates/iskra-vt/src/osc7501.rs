@@ -387,8 +387,7 @@ pub fn parse_payload(payload: &str) -> Option<ProgramStatusReport> {
 
 /// Zero-overhead streaming byte scanner for `OSC 7501`, `OSC 7502`, `OSC 133;A`, `;C` and `;D`,
 /// `ESC c` (RIS),
-/// `CSI 3 J` (erased scrollback), `CSI ? 2026 l` (synchronized output end), and `CSI ? 2048 h/l`
-/// (in-band resize reporting).
+/// `CSI 3 J` (erased scrollback) and `CSI ? 2026 l` (synchronized output end).
 /// All protocols share one SIMD `memchr2` pass over PTY output so non-escape bytes and unrelated
 /// escapes (`CSI`, `APC` / Kitty graphics) are skipped without per-byte state transitions.
 ///
@@ -407,7 +406,6 @@ pub(crate) struct Osc7501Scanner {
     dec_has_digit: bool,
     dec_param_overflow: bool,
     dec_has_2026: bool,
-    dec_has_2048: bool,
     /// Last up to 3 bytes from the previous `feed` chunk so `0x9D`/`0x9C` UTF-8 continuation bytes
     /// (e.g. `”` = `E2 80 9D`, `“` = `E2 80 9C`) are never mistaken for 8-bit C1 controls across
     /// chunk boundaries.
@@ -489,17 +487,12 @@ impl Osc7501Scanner {
         self.dec_has_digit = false;
         self.dec_param_overflow = false;
         self.dec_has_2026 = false;
-        self.dec_has_2048 = false;
     }
 
     #[inline]
     fn finish_dec_param(&mut self) {
-        if !self.dec_param_overflow && self.dec_has_digit {
-            if self.dec_param == 2026 {
-                self.dec_has_2026 = true;
-            } else if self.dec_param == 2048 {
-                self.dec_has_2048 = true;
-            }
+        if !self.dec_param_overflow && self.dec_has_digit && self.dec_param == 2026 {
+            self.dec_has_2026 = true;
         }
         self.dec_param = 0;
         self.dec_has_digit = false;
@@ -577,18 +570,12 @@ impl Osc7501Scanner {
 
     /// Scan `bytes` in a single pass. Returns `true` if `CSI ? 2026 l` (synchronized output end)
     /// was observed in this chunk.
-    ///
-    /// Also tracks `CSI ? 2048 h/l` (and `ESC c` reset) in `in_band_resize`, invoking
-    /// `make_size_report` on each off→on transition so a `\x1b[?2048h\x1b[c` startup probe
-    /// emits its initial size report *before* the DA1 reply produced by `libghostty-vt`.
     pub(crate) fn feed(
         &mut self,
         bytes: &[u8],
         out: &mut Vec<TerminalEvent>,
         pty_writes: &mut Vec<Vec<u8>>,
         cuts: &mut Vec<Cut>,
-        in_band_resize: &mut bool,
-        mut make_size_report: impl FnMut() -> Vec<u8>,
     ) -> bool {
         let mut saw_dec2026_end = false;
         let len = bytes.len();
@@ -634,8 +621,7 @@ impl Osc7501Scanner {
                                 }
                                 b'c' => {
                                     // ECMA-48 RIS (Reset to Initial State): aborts any open OSC 7502
-                                    // turn and clears DEC private modes including mode 2048.
-                                    *in_band_resize = false;
+                                    // turn.
                                     pos += 2;
                                     reset_at(pos, out, cuts);
                                 }
@@ -677,7 +663,6 @@ impl Osc7501Scanner {
                             self.seq_bytes = 2;
                         }
                         b'c' => {
-                            *in_band_resize = false;
                             reset_at(pos, out, cuts);
                             self.phase = Osc7501Phase::Ground;
                         }
@@ -734,19 +719,12 @@ impl Osc7501Scanner {
                         b';' => self.finish_dec_param(),
                         b'h' => {
                             self.finish_dec_param();
-                            if self.dec_has_2048 && !*in_band_resize {
-                                *in_band_resize = true;
-                                pty_writes.push(make_size_report());
-                            }
                             self.phase = Osc7501Phase::Ground;
                         }
                         b'l' => {
                             self.finish_dec_param();
                             if self.dec_has_2026 {
                                 saw_dec2026_end = true;
-                            }
-                            if self.dec_has_2048 {
-                                *in_band_resize = false;
                             }
                             self.phase = Osc7501Phase::Ground;
                         }
@@ -934,7 +912,6 @@ impl Osc7501Scanner {
                         self.reset();
                         self.phase = Osc7501Phase::CsiStart;
                     } else if b == b'c' {
-                        *in_band_resize = false;
                         reset_at(pos, out, cuts);
                         self.reset();
                     } else if b == 0x1b {
@@ -1148,25 +1125,9 @@ mod tests {
         let mut events = Vec::new();
         let mut pty_writes = Vec::new();
 
-        let mut in_band = false;
-
         // Probe split across chunks.
-        scanner.feed(
-            b"\x1b]75",
-            &mut events,
-            &mut pty_writes,
-            &mut Vec::new(),
-            &mut in_band,
-            Vec::new,
-        );
-        scanner.feed(
-            b"01;?\x1b\\",
-            &mut events,
-            &mut pty_writes,
-            &mut Vec::new(),
-            &mut in_band,
-            Vec::new,
-        );
+        scanner.feed(b"\x1b]75", &mut events, &mut pty_writes, &mut Vec::new());
+        scanner.feed(b"01;?\x1b\\", &mut events, &mut pty_writes, &mut Vec::new());
         assert!(events.is_empty());
         assert_eq!(pty_writes, vec![PROBE_RESPONSE.to_vec()]);
 
@@ -1174,14 +1135,7 @@ mod tests {
         let mut huge = Vec::from(&b"\x1b]7501;state=working:ext="[..]);
         huge.extend(std::iter::repeat_n(b'a', 4100));
         huge.extend_from_slice(b"\x1b\\");
-        scanner.feed(
-            &huge,
-            &mut events,
-            &mut pty_writes,
-            &mut Vec::new(),
-            &mut in_band,
-            Vec::new,
-        );
+        scanner.feed(&huge, &mut events, &mut pty_writes, &mut Vec::new());
         assert!(events.is_empty());
 
         // Subsequent valid sequence parses cleanly.
@@ -1190,8 +1144,6 @@ mod tests {
             &mut events,
             &mut pty_writes,
             &mut Vec::new(),
-            &mut in_band,
-            Vec::new,
         );
         assert_eq!(
             events,

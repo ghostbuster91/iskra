@@ -84,7 +84,7 @@ nix develop          # or: direnv allow
 cargo build --release --workspace
 ```
 
-The binaries land in `target/release/`. Run them from the dev shell, which provides the `LD_LIBRARY_PATH` the GUI needs. Nix is the primary supported build environment; building without Nix requires Rust (edition 2024), `pkg-config`, `libghostty-vt`, and development libraries for SQLite, zstd, Wayland, `xkbcommon`, Vulkan, Fontconfig, FreeType, and HarfBuzz.
+The binaries land in `target/release/`. Run them from the dev shell, which provides the `LD_LIBRARY_PATH` the GUI needs. Nix is the primary supported build environment; building without Nix requires Rust (edition 2024), `pkg-config`, `libghostty-vt` 1.1 or a later 1.x (the build refuses any other), and development libraries for SQLite, zstd, Wayland, `xkbcommon`, Vulkan, Fontconfig, FreeType, and HarfBuzz.
 
 ## Integrations
 

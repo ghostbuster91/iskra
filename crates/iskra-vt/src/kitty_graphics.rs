@@ -448,24 +448,22 @@ impl Terminal {
             return None;
         }
         let (mut width, mut height, mut format) = (0u32, 0u32, 0i32);
-        let (mut len, mut generation) = (0usize, 0u64);
-        let mut data_ptr: *const u8 = ptr::null();
-        // DATA_PTR last: it is the only key that may legitimately fail (pending payload).
-        const KEYS: [i32; 6] = [
-            ffi::GHOSTTY_KITTY_IMAGE_DATA_WIDTH,
-            ffi::GHOSTTY_KITTY_IMAGE_DATA_HEIGHT,
-            ffi::GHOSTTY_KITTY_IMAGE_DATA_FORMAT,
-            ffi::GHOSTTY_KITTY_IMAGE_DATA_DATA_LEN,
-            ffi::GHOSTTY_KITTY_IMAGE_DATA_GENERATION,
-            ffi::GHOSTTY_KITTY_IMAGE_DATA_DATA_PTR,
+        let mut generation = 0u64;
+        let mut pixels = ffi::GhosttyString::default();
+        // PIXELS last: it is the only key that may legitimately fail (pending payload).
+        const KEYS: [i32; 5] = [
+            ffi::GHOSTTY_KITTY_GRAPHICS_IMAGE_DATA_WIDTH,
+            ffi::GHOSTTY_KITTY_GRAPHICS_IMAGE_DATA_HEIGHT,
+            ffi::GHOSTTY_KITTY_GRAPHICS_IMAGE_DATA_FORMAT,
+            ffi::GHOSTTY_KITTY_GRAPHICS_IMAGE_DATA_GENERATION,
+            ffi::GHOSTTY_KITTY_GRAPHICS_IMAGE_DATA_PIXELS,
         ];
-        let mut values: [*mut c_void; 6] = [
+        let mut values: [*mut c_void; 5] = [
             (&mut width as *mut u32).cast(),
             (&mut height as *mut u32).cast(),
             (&mut format as *mut i32).cast(),
-            (&mut len as *mut usize).cast(),
             (&mut generation as *mut u64).cast(),
-            (&mut data_ptr as *mut *const u8).cast(),
+            (&mut pixels as *mut ffi::GhosttyString).cast(),
         ];
         let res = unsafe {
             ffi::ghostty_kitty_graphics_image_get_multi(
@@ -476,6 +474,7 @@ impl Terminal {
                 ptr::null_mut(),
             )
         };
+        let (data_ptr, len) = (pixels.ptr, pixels.len);
         if res != ffi::GHOSTTY_SUCCESS || data_ptr.is_null() {
             return None;
         }
@@ -500,7 +499,7 @@ impl Terminal {
 
 fn image_generation(image: ffi::GhosttyKittyGraphicsImage) -> u64 {
     let mut generation: u64 = 0;
-    let keys = [ffi::GHOSTTY_KITTY_IMAGE_DATA_GENERATION];
+    let keys = [ffi::GHOSTTY_KITTY_GRAPHICS_IMAGE_DATA_GENERATION];
     let mut values: [*mut c_void; 1] = [(&mut generation as *mut u64).cast()];
     unsafe {
         ffi::ghostty_kitty_graphics_image_get_multi(
