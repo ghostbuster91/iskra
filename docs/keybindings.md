@@ -51,7 +51,7 @@ Keys other than the letters `a` to `z` and digits go by these names, in `leader`
 | `h` / `j` / `k` / `l` | Focus Pane Left / Down / Up / Right |
 | `;` | Focus the Last Pane, in any tab or session (again to come back) |
 | `H` / `J` / `K` / `L`, `Ctrl`/`Alt`+arrows | Resize Pane |
-| `S` | Swap Pane With… (label every pane in the tab, press one or click it; swaps immediately with 2 panes) |
+| `S` | Swap / Arrange Panes (label every pane in the tab: press a label, click a pane, or `Enter` with 2 panes to swap; drag any pane onto another pane's center to swap, onto an edge to re-split beside it, or to a tab edge to dock full-span) |
 | `=`, `E` | Equalize Pane Sizes in the Tab |
 | `c` | New Tab |
 | `n` / `p` | Next / Previous Tab |

@@ -13,9 +13,9 @@ use std::time::Instant;
 use bytemuck::{Pod, Zeroable};
 use iskra_config::{ChromeColors, ClickModifier, Config, ThemePalette};
 use iskra_proto::{
-    LayoutSnapshot, PaneId, PanePlacement, TabId, WireAgentState, WireBlockedKind, WireCommandTime,
-    WireImageLayer, WireMailDelivery, WirePickOption, WirePlacement, WireProgressState,
-    WireScrollbar,
+    Direction, LayoutSnapshot, PaneId, PanePlacement, TabId, WireAgentState, WireBlockedKind,
+    WireCommandTime, WireImageLayer, WireMailDelivery, WirePickOption, WirePlacement,
+    WireProgressState, WireScrollbar,
 };
 use iskra_vt::{
     Cell, CellWidth, CursorStyle, Frame, ROW_DECOR_BG, ROW_DECOR_LINE, Rgb, UnderlineStyle,
@@ -37,7 +37,7 @@ use crate::inbox::{
 };
 use crate::palette::{ModalBounds, ModalHitbox, ModalKind, TextField, UiModal};
 use crate::pane_geom::{Area, PaneGeom};
-use crate::pane_pick::PanePick;
+use crate::pane_pick::{DropTarget, PanePick, drop_preview_area, tab_bounds};
 use crate::selection::{Selection, SelectionMode};
 use crate::sidebar::{
     SidebarHitbox, SidebarRow, SidebarState, agent_status_elapsed, agent_status_glyph,
@@ -3054,53 +3054,140 @@ impl GpuRenderer {
                     }
                 }
 
-                // 2a. "Swap with…" picker: veil each target pane and badge it with its label;
-                // the source pane gets a `SWAP` badge instead.
+                // 2a. Pane swap / drag-docking picker: either show jump labels on every pane,
+                // or—while actively dragging—show the dragged pane and live drop-zone preview.
                 if let Some(pick) = chrome.pane_pick {
                     let mut pick_glyphs = Vec::new();
-                    for p in &tiled {
-                        let Area {
-                            x: ox,
-                            y: oy,
-                            w: pw,
-                            h: ph,
-                        } = geom.area(p);
-                        let (text_label, bg, fg) = if p.pane == pick.source {
-                            (" SWAP ".to_string(), colors.leader_bg, colors.leader_fg)
-                        } else if let Some(label) = pick.label_for(p.pane) {
-                            self.instances.push(Instance::solid(
-                                ox,
-                                oy,
-                                pw,
-                                ph,
-                                colors.flash_dim_veil,
-                            ));
-                            (
-                                format!("  {label}  "),
-                                colors.flash_label_bg,
-                                colors.flash_label_fg,
-                            )
-                        } else {
-                            continue;
-                        };
-                        let tw = text_label.chars().count() as f32 * m.width;
-                        let bw = tw.min(pw);
-                        let bh = (m.height * 3.0).min(ph);
-                        let bx = ox + ((pw - bw) * 0.5).floor();
-                        let by = oy + ((ph - bh) * 0.5).floor();
-                        self.instances.push(Instance::rounded(bx, by, bw, bh, bg));
+                    let draw_pill = |instances: &mut Vec<Instance>,
+                                     pick_glyphs: &mut Vec<PositionedGlyph>,
+                                     text: &mut TextEngine,
+                                     rect: Area,
+                                     label: &str,
+                                     bg: [f32; 4],
+                                     fg: [f32; 4]| {
+                        let tw = label.chars().count() as f32 * m.width;
+                        let bw = tw.min(rect.w);
+                        let bh = (m.height * 3.0).min(rect.h);
+                        let bx = rect.x + ((rect.w - bw) * 0.5).floor();
+                        let by = rect.y + ((rect.h - bh) * 0.5).floor();
+                        instances.push(Instance::rounded(bx, by, bw, bh, bg));
                         let start = pick_glyphs.len();
                         text.shape_label(
-                            &text_label,
+                            label,
                             (bx, by + ((bh - m.height) * 0.5).floor()),
                             true,
                             fg,
-                            &mut pick_glyphs,
+                            pick_glyphs,
                         );
                         for g in &pick_glyphs[start..] {
-                            if g.x >= ox - 2.0 && g.x + g.entry.width as f32 <= ox + pw + 2.0 {
-                                self.instances.push(Instance::glyph(g));
+                            if g.x >= rect.x - 2.0
+                                && g.x + g.entry.width as f32 <= rect.x + rect.w + 2.0
+                            {
+                                instances.push(Instance::glyph(g));
                             }
+                        }
+                    };
+
+                    if let Some(drag) = pick.drag.filter(|d| d.active) {
+                        let pane_areas: Vec<(PaneId, Area)> =
+                            tiled.iter().map(|p| (p.pane, geom.area(p))).collect();
+                        for &(pid, area) in &pane_areas {
+                            self.instances.push(Instance::solid(
+                                area.x,
+                                area.y,
+                                area.w,
+                                area.h,
+                                colors.flash_dim_veil,
+                            ));
+                            if pid == drag.pane {
+                                Self::emit_border(
+                                    &mut self.instances,
+                                    area.x,
+                                    area.y,
+                                    area.w,
+                                    area.h,
+                                    2.0,
+                                    colors.leader_bg,
+                                );
+                                draw_pill(
+                                    &mut self.instances,
+                                    &mut pick_glyphs,
+                                    text,
+                                    area,
+                                    " MOVING ",
+                                    colors.leader_bg,
+                                    colors.leader_fg,
+                                );
+                            }
+                        }
+                        if let Some(drop) = drag.drop
+                            && let Some(tab_area) = tab_bounds(&pane_areas)
+                            && let Some(preview) = drop_preview_area(drop, &pane_areas, tab_area)
+                        {
+                            let (accent, fg) = match drop {
+                                DropTarget::Swap(_) => {
+                                    (colors.flash_label_bg, colors.flash_label_fg)
+                                }
+                                DropTarget::Beside { .. } | DropTarget::Edge(_) => {
+                                    (colors.session_bg, colors.session_fg)
+                                }
+                            };
+                            self.instances.push(Instance::solid(
+                                preview.x,
+                                preview.y,
+                                preview.w,
+                                preview.h,
+                                [accent[0], accent[1], accent[2], 0.24],
+                            ));
+                            Self::emit_border(
+                                &mut self.instances,
+                                preview.x,
+                                preview.y,
+                                preview.w,
+                                preview.h,
+                                3.0,
+                                accent,
+                            );
+                            draw_pill(
+                                &mut self.instances,
+                                &mut pick_glyphs,
+                                text,
+                                preview,
+                                drop.badge_label(),
+                                accent,
+                                fg,
+                            );
+                        }
+                    } else {
+                        for p in &tiled {
+                            let area = geom.area(p);
+                            let (text_label, bg, fg) = if p.pane == pick.source {
+                                (" SWAP ".to_string(), colors.leader_bg, colors.leader_fg)
+                            } else if let Some(label) = pick.label_for(p.pane) {
+                                self.instances.push(Instance::solid(
+                                    area.x,
+                                    area.y,
+                                    area.w,
+                                    area.h,
+                                    colors.flash_dim_veil,
+                                ));
+                                (
+                                    format!("  {label}  "),
+                                    colors.flash_label_bg,
+                                    colors.flash_label_fg,
+                                )
+                            } else {
+                                continue;
+                            };
+                            draw_pill(
+                                &mut self.instances,
+                                &mut pick_glyphs,
+                                text,
+                                area,
+                                &text_label,
+                                bg,
+                                fg,
+                            );
                         }
                     }
                 }
@@ -3503,27 +3590,80 @@ impl GpuRenderer {
                         &mut bar_glyphs,
                     );
                 } else if let Some(pick) = chrome.pane_pick {
-                    let badge = " SWAP PANE ";
+                    let side_word = |side: Direction| match side {
+                        Direction::Left => "left of",
+                        Direction::Right => "right of",
+                        Direction::Up => "above",
+                        Direction::Down => "below",
+                    };
+                    let (badge, badge_bg, badge_fg, prompt) =
+                        if let Some(drag) = pick.drag.filter(|d| d.active) {
+                            let (bg, fg, prompt) = match drag.drop {
+                                Some(DropTarget::Swap(t)) => (
+                                    colors.flash_label_bg,
+                                    colors.flash_label_fg,
+                                    format!(
+                                        "swap pane {} with pane {}  [release: swap · Esc: cancel]",
+                                        drag.pane.0, t.0
+                                    ),
+                                ),
+                                Some(DropTarget::Beside { target, side }) => (
+                                    colors.session_bg,
+                                    colors.session_fg,
+                                    format!(
+                                        "split pane {} {} pane {}  [release: dock · Esc: cancel]",
+                                        drag.pane.0,
+                                        side_word(side),
+                                        target.0
+                                    ),
+                                ),
+                                Some(DropTarget::Edge(side)) => (
+                                    colors.session_bg,
+                                    colors.session_fg,
+                                    format!(
+                                        "dock pane {} to {} edge  [release: dock · Esc: cancel]",
+                                        drag.pane.0,
+                                        match side {
+                                            Direction::Left => "left",
+                                            Direction::Right => "right",
+                                            Direction::Up => "top",
+                                            Direction::Down => "bottom",
+                                        }
+                                    ),
+                                ),
+                                None => (
+                                    colors.leader_bg,
+                                    colors.leader_fg,
+                                    format!(
+                                        "drag pane {} onto another pane  [release / Esc: cancel]",
+                                        drag.pane.0
+                                    ),
+                                ),
+                            };
+                            (" MOVE PANE ", bg, fg, prompt)
+                        } else {
+                            let hint = if pick.targets.len() == 1 {
+                                "Enter / label / click: swap · drag: move/split · Esc: cancel"
+                            } else {
+                                "label / click: swap · drag: move/split · Esc: cancel"
+                            };
+                            (
+                                " SWAP PANE ",
+                                colors.flash_label_bg,
+                                colors.flash_label_fg,
+                                format!("pane {}  [{hint}]", pick.source.0),
+                            )
+                        };
                     let badge_w = badge.chars().count() as f32 * m.width;
                     self.instances.push(Instance::solid(
                         cursor_x,
                         bar_y + 3.0,
                         badge_w,
                         bar_h - 6.0,
-                        colors.flash_label_bg,
+                        badge_bg,
                     ));
-                    text.shape_label(
-                        badge,
-                        (cursor_x, text_y),
-                        true,
-                        colors.flash_label_fg,
-                        &mut bar_glyphs,
-                    );
+                    text.shape_label(badge, (cursor_x, text_y), true, badge_fg, &mut bar_glyphs);
                     cursor_x += badge_w + 10.0;
-                    let prompt = format!(
-                        "pane {} with…  [label / click: swap · Esc: cancel]",
-                        pick.source.0
-                    );
                     text.shape_label(
                         &prompt,
                         (cursor_x, text_y),

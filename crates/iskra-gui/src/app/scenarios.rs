@@ -5082,6 +5082,186 @@ fn a_pane_is_swapped_with_the_one_whose_label_is_pressed_or_clicked() {
 }
 
 #[test]
+fn panes_can_be_dragged_to_swap_split_and_dock_in_swap_mode() {
+    let mut h = Harness::start("panes_can_be_dragged_to_swap_split_and_dock_in_swap_mode");
+    let (a, b) = split_in_two(&mut h);
+
+    let area_of = |core: &super::AppCore, pane: PaneId| -> crate::pane_geom::Area {
+        let geom = core.pane_geom().expect("pane geom");
+        let p = core
+            .layout
+            .as_ref()
+            .expect("layout")
+            .panes
+            .iter()
+            .find(|p| p.pane == pane)
+            .expect("pane placement");
+        geom.area(p)
+    };
+    let center = |r: crate::pane_geom::Area| (r.x + r.w * 0.5, r.y + r.h * 0.5);
+
+    // 1. With 2 panes, Ctrl+b S opens the picker (so drag-docking works) and Enter swaps them.
+    h.key("ctrl+b");
+    h.key("S");
+    h.wait_until("two-pane picker open", |core, _| {
+        core.pane_pick.as_ref().map(|_| ())
+    });
+    let a_before = area_of(h.core(), a);
+    let b_before = area_of(h.core(), b);
+    assert!(a_before.x < b_before.x);
+
+    h.key("enter");
+    h.wait_until("Enter swapped the two panes", |core, _| {
+        let ra = area_of(core, a);
+        let rb = area_of(core, b);
+        (rb.x < ra.x && core.pane_pick.is_none()).then_some(())
+    });
+
+    // 2. Drag the right pane (`a`) onto the bottom edge of the left pane (`b`) to reorient `b / a`.
+    h.key("ctrl+b");
+    h.key("S");
+    h.wait_until("picker reopened", |core, _| {
+        core.pane_pick.as_ref().map(|_| ())
+    });
+    let ra = area_of(h.core(), a);
+    let rb = area_of(h.core(), b);
+    let effects_before = h.effects().len();
+    h.drag_scene_px(center(ra), (rb.x + rb.w * 0.5, rb.y + rb.h - 10.0));
+    let drag_cursors: Vec<CursorIcon> = h.effects()[effects_before..]
+        .iter()
+        .filter_map(|e| match e {
+            PlatformEffect::SetCursor(icon) => Some(*icon),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        drag_cursors.contains(&CursorIcon::Grab) && drag_cursors.contains(&CursorIcon::Grabbing),
+        "expected Grab and Grabbing cursors during drag, got {drag_cursors:?}"
+    );
+    assert_eq!(drag_cursors.last().copied(), Some(CursorIcon::Text));
+    h.wait_until("reoriented into top/bottom split", |core, _| {
+        let ra = area_of(core, a);
+        let rb = area_of(core, b);
+        (core.pane_pick.is_none()
+            && (ra.x - rb.x).abs() < 2.0
+            && (ra.w - rb.w).abs() < 2.0
+            && rb.y < ra.y)
+            .then_some(())
+    });
+
+    // 3. Split a 3rd pane (`c`) below `a`, so we have 3 stacked panes (`b / a / c`),
+    // then drag a non-focused pane (`b`) onto the center of `a` to swap them.
+    h.key("ctrl+b");
+    h.key("\"");
+    let c = h.wait_until("third pane created", |core, _| {
+        let layout = core.layout.as_ref()?;
+        let focused = core.focused_pane?;
+        (layout.panes.len() == 3 && focused != a && focused != b).then_some(focused)
+    });
+    assert_eq!(h.core().focused_pane, Some(c));
+
+    h.key("ctrl+b");
+    h.key("S");
+    h.wait_until("picker open with 3 panes", |core, _| {
+        core.pane_pick.as_ref().map(|_| ())
+    });
+    let rb = area_of(h.core(), b);
+    let ra = area_of(h.core(), a);
+    assert!(rb.y < ra.y);
+    h.drag_scene_px(center(rb), center(ra));
+    h.wait_until(
+        "center drag swapped non-focused panes b and a",
+        |core, _| {
+            let ra = area_of(core, a);
+            let rb = area_of(core, b);
+            (core.pane_pick.is_none() && ra.y < rb.y).then_some(())
+        },
+    );
+
+    // 4. Drag `c` to the outer left edge of the tab so it spans the full height on the left.
+    h.key("ctrl+b");
+    h.key("S");
+    h.wait_until("picker open for edge dock", |core, _| {
+        core.pane_pick.as_ref().map(|_| ())
+    });
+    let rc = area_of(h.core(), c);
+    let ra = area_of(h.core(), a);
+    h.drag_scene_px(center(rc), (ra.x + 4.0, ra.y + ra.h * 0.5));
+    h.wait_until("edge drag docked c across full left edge", |core, _| {
+        let rc = area_of(core, c);
+        let ra = area_of(core, a);
+        let rb = area_of(core, b);
+        (core.pane_pick.is_none() && rc.x < ra.x && rc.h > ra.h + 10.0 && rc.h > rb.h + 10.0)
+            .then_some(())
+    });
+
+    // 5. Dragging a pane onto itself cancels without changing layout.
+    let before: Vec<_> = h
+        .core()
+        .layout
+        .as_ref()
+        .expect("layout")
+        .panes
+        .iter()
+        .map(|p| (p.pane, p.area))
+        .collect();
+    h.key("ctrl+b");
+    h.key("S");
+    h.wait_until("picker open for self-drop", |core, _| {
+        core.pane_pick.as_ref().map(|_| ())
+    });
+    let rc = area_of(h.core(), c);
+    h.drag_scene_px(center(rc), (rc.x + rc.w * 0.5 + 20.0, rc.y + rc.h * 0.5));
+    assert!(h.core().pane_pick.is_none());
+    let after: Vec<_> = h
+        .core()
+        .layout
+        .as_ref()
+        .expect("layout")
+        .panes
+        .iter()
+        .map(|p| (p.pane, p.area))
+        .collect();
+    assert_eq!(before, after);
+}
+
+#[test]
+fn opening_swap_picker_while_holding_mouse_releases_the_button_in_the_program() {
+    let mut h = Harness::start(
+        "opening_swap_picker_while_holding_mouse_releases_the_button_in_the_program",
+    );
+    let (_left, _right) = split_in_two(&mut h);
+    h.type_text("printf '\\033[?1002h\\033[?1006h'; echo ready; cat -v\n");
+    h.wait_line("ready");
+
+    // Press left button inside the mouse-tracking program, then open Ctrl+b S before releasing.
+    h.pointer(3, 3, PointerKind::Motion);
+    h.pointer(3, 3, PointerKind::Press(PointerButton::Left));
+    h.wait_screen("press delivered to program", |s| s.contains("^[[<0;4;4M"));
+    assert!(h.core().mouse_captured_pane.is_some());
+    assert_ne!(h.core().pointer_buttons_down, 0);
+
+    h.key("ctrl+b");
+    h.key("S");
+    h.wait_until("picker open", |core, _| core.pane_pick.as_ref().map(|_| ()));
+    // `S` is Shift+s, so the SGR release carries Shift (bit 4).
+    h.wait_screen("release delivered on picker open", |s| {
+        s.contains("^[[<4;4;4m")
+    });
+    assert!(h.core().mouse_captured_pane.is_none());
+    assert_eq!(h.core().pointer_buttons_down, 0);
+
+    // Releasing the button and cancelling leaves no stuck drag on subsequent motion.
+    h.pointer(3, 3, PointerKind::Release(PointerButton::Left));
+    h.key("escape");
+    assert!(h.core().pane_pick.is_none());
+    h.pointer(5, 5, PointerKind::Motion);
+    h.type_text("end\n");
+    h.wait_screen("trailing text", |s| s.contains("end"));
+    assert!(!h.screen().contains("^[[<32;"), "{}", h.screen());
+}
+
+#[test]
 fn a_binding_takes_every_spelling_of_a_key_and_a_misspelled_one_is_reported() {
     let mut h =
         Harness::start("a_binding_takes_every_spelling_of_a_key_and_a_misspelled_one_is_reported");

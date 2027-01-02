@@ -31,9 +31,9 @@ use iskra_proto::{
     WireAgentReport, WireAgentSession, WireAgentState, WireAgentStatus, WireBlockSource,
     WireBlockedKind, WireEditorCandidate, WireEvent, WireEventKind, WireHistoryEntry, WireHostOp,
     WireInboxSnapshot, WireJumpStop, WireMailDelivery, WireMailKind, WireMailMessage, WireNote,
-    WireOpenAnswer, WireOpenAsk, WireOpenOutcome, WirePaneRpcResult, WirePassthrough, WireReply,
-    WireRequest, WireRunOutput, WireSessionCwd, WireTurnMeta, WireTurnOp, WireUiPromptKind,
-    WireUiPromptResult, WireViewport, check_pane_env,
+    WireOpenAnswer, WireOpenAsk, WireOpenOutcome, WirePanePlace, WirePaneRpcResult,
+    WirePassthrough, WireReply, WireRequest, WireRunOutput, WireSessionCwd, WireTurnMeta,
+    WireTurnOp, WireUiPromptKind, WireUiPromptResult, WireViewport, check_pane_env,
 };
 use iskra_vt::{
     DirtyFrame, ExtractMode, Key, KeyAction, KeyInput, KittyGraphicsOptions, MarkId, Mods,
@@ -3635,6 +3635,63 @@ impl ServerState {
                 };
                 let tab_id = tab.id;
                 if tab.tree.swap(a, b) {
+                    self.apply_tab_layout_sizes(sid, tab_idx);
+                    self.emit_layout_changed(sid, tab_id);
+                    if is_active_tab {
+                        self.broadcast_layout_and_frames(sid, true);
+                    } else {
+                        self.broadcast_overview_if_needed();
+                    }
+                }
+                self.send_to_client(client_id, &ServerMsg::Ok);
+            }
+            ClientMsg::MovePane { pane, place } => {
+                let located = self.panes.get(&pane).map(|p| p.session_id).and_then(|sid| {
+                    self.sessions
+                        .get(&sid)?
+                        .tabs
+                        .iter()
+                        .position(|t| {
+                            if !t.tree.contains(pane) {
+                                return false;
+                            }
+                            match place {
+                                WirePanePlace::Beside { target, .. } => {
+                                    target != pane && t.tree.contains(target)
+                                }
+                                WirePanePlace::Edge { .. } => t.tree.pane_count() >= 2,
+                            }
+                        })
+                        .map(|idx| (sid, idx))
+                });
+                let Some((sid, tab_idx)) = located else {
+                    self.send_to_client(
+                        client_id,
+                        &ServerMsg::Error {
+                            message: format!("cannot move pane {} to {place:?}", pane.0),
+                        },
+                    );
+                    return true;
+                };
+                let is_active_tab = self
+                    .sessions
+                    .get(&sid)
+                    .is_some_and(|s| s.active_tab_idx == tab_idx);
+                let Some(tab) = self
+                    .sessions
+                    .get_mut(&sid)
+                    .and_then(|s| s.tabs.get_mut(tab_idx))
+                else {
+                    return true;
+                };
+                let tab_id = tab.id;
+                let moved = match place {
+                    WirePanePlace::Beside { target, side } => {
+                        tab.tree.move_beside(pane, target, side)
+                    }
+                    WirePanePlace::Edge { side } => tab.tree.move_to_edge(pane, side),
+                };
+                if moved {
                     self.apply_tab_layout_sizes(sid, tab_idx);
                     self.emit_layout_changed(sid, tab_id);
                     if is_active_tab {
@@ -11579,6 +11636,65 @@ mod tests {
             rpc(ClientMsg::SwapPanes {
                 a: pane1,
                 b: PaneId(9999),
+            }),
+            ServerMsg::Error { .. }
+        ));
+
+        // MovePane: dock pane1 underneath pane2 (`3 | (2 / 1)`), then span pane1 along the bottom.
+        assert_eq!(
+            rpc(ClientMsg::MovePane {
+                pane: pane1,
+                place: WirePanePlace::Beside {
+                    target: pane2,
+                    side: iskra_proto::Direction::Down,
+                },
+            }),
+            ServerMsg::Ok
+        );
+        let rects = match rpc(ClientMsg::GetLayout {
+            session: Some("sw".to_string()),
+        }) {
+            ServerMsg::LayoutUpdate(l) => l
+                .panes
+                .iter()
+                .map(|p| (p.pane, p.area.x, p.area.y, p.area.w, p.area.h))
+                .collect::<Vec<_>>(),
+            other => panic!("expected LayoutUpdate, got {other:?}"),
+        };
+        assert_eq!(rects.len(), 3);
+        let p2 = rects.iter().find(|r| r.0 == pane2).unwrap();
+        let p1 = rects.iter().find(|r| r.0 == pane1).unwrap();
+        assert_eq!(p1.1, p2.1);
+        assert_eq!(p1.2, p2.2 + p2.4);
+
+        assert_eq!(
+            rpc(ClientMsg::MovePane {
+                pane: pane1,
+                place: WirePanePlace::Edge {
+                    side: iskra_proto::Direction::Down,
+                },
+            }),
+            ServerMsg::Ok
+        );
+        let after_edge = match rpc(ClientMsg::GetLayout {
+            session: Some("sw".to_string()),
+        }) {
+            ServerMsg::LayoutUpdate(l) => l.panes,
+            other => panic!("expected LayoutUpdate, got {other:?}"),
+        };
+        let bottom = after_edge.iter().find(|p| p.pane == pane1).unwrap();
+        assert_eq!(bottom.area.x, 0);
+        assert_eq!(bottom.area.w, 1200);
+        assert_eq!(bottom.area.y, 400);
+
+        // Moving onto self or an unknown pane is refused.
+        assert!(matches!(
+            rpc(ClientMsg::MovePane {
+                pane: pane1,
+                place: WirePanePlace::Beside {
+                    target: pane1,
+                    side: iskra_proto::Direction::Left,
+                },
             }),
             ServerMsg::Error { .. }
         ));

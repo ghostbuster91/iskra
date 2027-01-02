@@ -134,6 +134,7 @@ impl ClientMsg {
             Self::SendKeys { .. } => "SendKeys",
             Self::Wheel { .. } => "Wheel",
             Self::AnswerOpenAsk { .. } => "AnswerOpenAsk",
+            Self::MovePane { .. } => "MovePane",
         }
     }
 

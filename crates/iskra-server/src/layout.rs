@@ -93,27 +93,84 @@ impl SplitNode {
 
     /// Replace `Leaf(target)` with `Split { axis, ratio, first: Leaf(target), second: Leaf(new_pane) }`.
     pub fn split(&mut self, target: PaneId, new_pane: PaneId, axis: SplitAxis, ratio: f32) -> bool {
+        let side = match axis {
+            SplitAxis::Horizontal => Direction::Right,
+            SplitAxis::Vertical => Direction::Down,
+        };
+        self.split_beside(target, new_pane, side, ratio)
+    }
+
+    /// Replace `Leaf(target)` with a split putting `new_pane` on `side` of `target`.
+    pub fn split_beside(
+        &mut self,
+        target: PaneId,
+        new_pane: PaneId,
+        side: Direction,
+        ratio: f32,
+    ) -> bool {
         match self {
             Self::Leaf(id) if *id == target => {
-                let ratio = if ratio.is_finite() {
-                    ratio.clamp(MIN_RATIO, MAX_RATIO)
-                } else {
-                    0.5
+                let (axis, first, second) = match side {
+                    Direction::Left => (
+                        SplitAxis::Horizontal,
+                        Self::Leaf(new_pane),
+                        Self::Leaf(target),
+                    ),
+                    Direction::Right => (
+                        SplitAxis::Horizontal,
+                        Self::Leaf(target),
+                        Self::Leaf(new_pane),
+                    ),
+                    Direction::Up => (
+                        SplitAxis::Vertical,
+                        Self::Leaf(new_pane),
+                        Self::Leaf(target),
+                    ),
+                    Direction::Down => (
+                        SplitAxis::Vertical,
+                        Self::Leaf(target),
+                        Self::Leaf(new_pane),
+                    ),
                 };
-                *self = Self::Split {
-                    axis,
-                    ratio,
-                    first: Box::new(Self::Leaf(target)),
-                    second: Box::new(Self::Leaf(new_pane)),
-                };
+                *self = Self::split_of(axis, ratio, first, second);
                 true
             }
             Self::Leaf(_) => false,
             Self::Split { first, second, .. } => {
-                first.split(target, new_pane, axis, ratio)
-                    || second.split(target, new_pane, axis, ratio)
+                first.split_beside(target, new_pane, side, ratio)
+                    || second.split_beside(target, new_pane, side, ratio)
             }
         }
+    }
+
+    /// Remove `pane` from its current slot and split `target` so `pane` sits on `side` of it.
+    pub fn move_beside(&mut self, pane: PaneId, target: PaneId, side: Direction) -> bool {
+        if pane == target || !self.contains(pane) || !self.contains(target) {
+            return false;
+        }
+        if !matches!(self.remove(pane), RemoveOutcome::Removed { .. }) {
+            return false;
+        }
+        self.split_beside(target, pane, side, 0.5)
+    }
+
+    /// Remove `pane` from its current slot and wrap the surviving tree so `pane` spans `side`.
+    pub fn move_to_edge(&mut self, pane: PaneId, side: Direction) -> bool {
+        if !self.contains(pane) || self.pane_count() < 2 {
+            return false;
+        }
+        if !matches!(self.remove(pane), RemoveOutcome::Removed { .. }) {
+            return false;
+        }
+        let rest = std::mem::replace(self, Self::Leaf(pane));
+        let (axis, first, second) = match side {
+            Direction::Left => (SplitAxis::Horizontal, Self::Leaf(pane), rest),
+            Direction::Right => (SplitAxis::Horizontal, rest, Self::Leaf(pane)),
+            Direction::Up => (SplitAxis::Vertical, Self::Leaf(pane), rest),
+            Direction::Down => (SplitAxis::Vertical, rest, Self::Leaf(pane)),
+        };
+        *self = Self::split_of(axis, 0.5, first, second);
+        true
     }
 
     /// Swap the tree positions of two leaves `a` and `b` in place.
@@ -521,5 +578,66 @@ mod tests {
             centered_popup_rect(px(0, 0, 1000, 800), 100, 5),
             px(10, 320, 980, 160)
         );
+    }
+
+    #[test]
+    fn move_beside_reorients_and_regroups_splits() {
+        let bounds = px(0, 0, 1200, 800);
+
+        // 2-pane horizontal `1 | 2` -> dock 2 above 1 -> `2 / 1`.
+        let mut two = SplitNode::leaf(PaneId(1));
+        assert!(two.split(PaneId(1), PaneId(2), SplitAxis::Horizontal, 0.5));
+        assert!(two.move_beside(PaneId(2), PaneId(1), Direction::Up));
+        assert_eq!(
+            two.compute_rects(bounds),
+            vec![
+                (PaneId(2), px(0, 0, 1200, 400)),
+                (PaneId(1), px(0, 400, 1200, 400)),
+            ]
+        );
+
+        // 3 columns `1 | 2 | 3` -> dock 3 below 2 -> `1 | (2 / 3)`.
+        let mut three = SplitNode::leaf(PaneId(1));
+        assert!(three.split(PaneId(1), PaneId(2), SplitAxis::Horizontal, 0.5));
+        assert!(three.split(PaneId(2), PaneId(3), SplitAxis::Horizontal, 0.5));
+        assert!(three.move_beside(PaneId(3), PaneId(2), Direction::Down));
+        assert_eq!(
+            three.compute_rects(bounds),
+            vec![
+                (PaneId(1), px(0, 0, 600, 800)),
+                (PaneId(2), px(600, 0, 600, 400)),
+                (PaneId(3), px(600, 400, 600, 400)),
+            ]
+        );
+
+        // Invalid moves leave the tree untouched.
+        assert!(!three.move_beside(PaneId(1), PaneId(1), Direction::Left));
+        assert!(!three.move_beside(PaneId(1), PaneId(99), Direction::Left));
+        assert!(!three.move_beside(PaneId(99), PaneId(1), Direction::Left));
+    }
+
+    #[test]
+    fn move_to_edge_wraps_remaining_tree_full_span() {
+        let bounds = px(0, 0, 1200, 800);
+        // 2x2 grid `(1 | 2) / (3 | 4)` -> dock 4 to Left edge -> `4 | ((1 | 2) / 3)`.
+        let mut tree = SplitNode::leaf(PaneId(1));
+        assert!(tree.split(PaneId(1), PaneId(3), SplitAxis::Vertical, 0.5));
+        assert!(tree.split(PaneId(1), PaneId(2), SplitAxis::Horizontal, 0.5));
+        assert!(tree.split(PaneId(3), PaneId(4), SplitAxis::Horizontal, 0.5));
+
+        assert!(tree.move_to_edge(PaneId(4), Direction::Left));
+        assert_eq!(
+            tree.compute_rects(bounds),
+            vec![
+                (PaneId(4), px(0, 0, 600, 800)),
+                (PaneId(1), px(600, 0, 300, 400)),
+                (PaneId(2), px(900, 0, 300, 400)),
+                (PaneId(3), px(600, 400, 600, 400)),
+            ]
+        );
+
+        // Single-pane tree or missing pane cannot move to an edge.
+        assert!(!SplitNode::leaf(PaneId(1)).move_to_edge(PaneId(1), Direction::Down));
+        assert!(!tree.move_to_edge(PaneId(99), Direction::Down));
     }
 }

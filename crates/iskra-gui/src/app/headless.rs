@@ -951,6 +951,36 @@ impl Harness {
         self.pump();
     }
 
+    /// Press the left button at scene pixels `from`, move through `to`, and release.
+    pub fn drag_scene_px(&mut self, from: (f32, f32), to: (f32, f32)) {
+        let _ = writeln!(
+            self.transcript,
+            "drag scene ({}, {}) -> ({}, {}) px",
+            from.0, from.1, to.0, to.1
+        );
+        let to_logical = |core: &AppCore, (px, py): (f32, f32)| -> (f64, f64) {
+            let scale = f64::from(core.scale.factor());
+            (
+                f64::from(px) / scale,
+                (f64::from(py) + f64::from(core.decorations().titlebar_h)) / scale,
+            )
+        };
+        let (x0, y0) = to_logical(&self.state.core, from);
+        let (x1, y1) = to_logical(&self.state.core, to);
+        let mid = ((x0 + x1) * 0.5, (y0 + y1) * 0.5);
+        for (x, y, kind) in [
+            (x0, y0, PointerKind::Motion),
+            (x0, y0, PointerKind::Press(PointerButton::Left)),
+            (mid.0, mid.1, PointerKind::Motion),
+            (x1, y1, PointerKind::Motion),
+            (x1, y1, PointerKind::Release(PointerButton::Left)),
+        ] {
+            self.state.core.on_pointer(&PointerInput { x, y, kind });
+            self.run_effects();
+        }
+        self.pump();
+    }
+
     /// Hold `mods`, with the pointer over a cell of the focused pane, until the next click.
     pub fn hover(&mut self, row: u16, col: u16, mods: InputMods) {
         let _ = writeln!(self.transcript, "hover row {row} col {col} {mods:?}");

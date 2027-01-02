@@ -32,7 +32,7 @@ use serde::{Deserialize, Serialize};
 
 /// Wire protocol version. Bump on any change to the encoding of `ClientMsg`/`ServerMsg` (outside
 /// the frozen prefix described on [`ClientMsg`]); the socket filename embeds it.
-pub const PROTOCOL_VERSION: u32 = 79;
+pub const PROTOCOL_VERSION: u32 = 80;
 
 /// Reason a program is in the `Waiting`/`blocked` state (OSC 7501 `kind=` parameter).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -2321,6 +2321,21 @@ pub enum ClientMsg {
         id: OpenAskId,
         answer: WireOpenAnswer,
     },
+    /// Move `pane` to a new position in its tab's split tree (collapsing its old split and
+    /// re-inserting it beside another pane or along an outer edge of the tab).
+    MovePane {
+        pane: PaneId,
+        place: WirePanePlace,
+    },
+}
+
+/// Where [`ClientMsg::MovePane`] places `pane` in its tab's split tree.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum WirePanePlace {
+    /// Split `target` so `pane` sits on `side` of it (`Left`/`Up` = first, `Right`/`Down` = second).
+    Beside { target: PaneId, side: Direction },
+    /// Wrap the whole tab's remaining tree so `pane` spans the full `side` edge of the tab.
+    Edge { side: Direction },
 }
 
 /// What `iskra connect-host` / `disconnect-host` ask a window to do with a host.
@@ -3884,5 +3899,30 @@ mod tests {
             "pane.capabilities_changed",
             "pane"
         ));
+    }
+
+    #[test]
+    fn roundtrips_move_pane_wire_messages() {
+        let beside = ClientMsg::MovePane {
+            pane: PaneId(3),
+            place: WirePanePlace::Beside {
+                target: PaneId(1),
+                side: Direction::Down,
+            },
+        };
+        let edge = ClientMsg::MovePane {
+            pane: PaneId(2),
+            place: WirePanePlace::Edge {
+                side: Direction::Left,
+            },
+        };
+        let mut wire = Vec::new();
+        encode_frame(&beside, &mut wire).unwrap();
+        encode_frame(&edge, &mut wire).unwrap();
+        let mut reader = FrameReader::new();
+        let mut slice = wire.as_slice();
+        reader.read_available(&mut slice).unwrap();
+        assert_eq!(reader.next_message::<ClientMsg>().unwrap(), Some(beside));
+        assert_eq!(reader.next_message::<ClientMsg>().unwrap(), Some(edge));
     }
 }

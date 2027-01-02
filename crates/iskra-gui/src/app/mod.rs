@@ -27,9 +27,9 @@ use iskra_proto::{
     QuestionId, RequestId, ServerMsg, SessionOverview, SplitAxis, TabId, TabOverview,
     WireAgentState, WireAgentStatus, WireBlockSource, WireBlockedKind, WireCommandTime, WireEvent,
     WireEventKind, WireHostOp, WireImageEncoding, WireJumpStop, WireKeyAction, WireKeyEvent,
-    WireMailKind, WireMouseAction, WireMouseButton, WireMouseEvent, WireNote, WirePassthrough,
-    WirePlacement, WireProgressState, WireReply, WireRequest, WireScrollbar, WireTurnMeta,
-    WireUiPromptResult, WireViewport,
+    WireMailKind, WireMouseAction, WireMouseButton, WireMouseEvent, WireNote, WirePanePlace,
+    WirePassthrough, WirePlacement, WireProgressState, WireReply, WireRequest, WireScrollbar,
+    WireTurnMeta, WireUiPromptResult, WireViewport,
 };
 use iskra_vt::{CELL_FLAG_HAS_EXPLICIT_BG, CursorStyle, Frame, Key, Rgb};
 
@@ -62,8 +62,8 @@ use crate::palette::{
     CloseTarget, ModalBounds, ModalHitbox, ModalKind, ModalOrigin, ModalOutcome, PaletteAction,
     UiModal,
 };
-use crate::pane_geom::{PaneGeom, local_viewport};
-use crate::pane_pick::{PanePick, PickUnavailable};
+use crate::pane_geom::{Area, PaneGeom, local_viewport};
+use crate::pane_pick::{self, DropTarget, PanePick, PickUnavailable};
 use crate::pasted::Pasted;
 use crate::platform::{
     CursorIcon, LoopSender, PasteTarget, PlatformEffect, Scale, WindowInfo, WindowOp,
@@ -1900,7 +1900,9 @@ impl AppCore {
     pub fn handle_decoration_pointer(&mut self, ev: &PointerInput, x: f32, y: f32) -> bool {
         let deco = self.decorations();
         let hit = deco.hit(x, y);
-        let dragging = self.mouse_drag.is_some() || self.mouse_captured_pane.is_some();
+        let dragging = self.mouse_drag.is_some()
+            || self.mouse_captured_pane.is_some()
+            || self.pane_pick.as_ref().is_some_and(|p| p.drag.is_some());
         let hover = if ev.kind == PointerKind::Leave || dragging {
             None
         } else {
@@ -2031,14 +2033,26 @@ impl AppCore {
             },
             DecorationHit::Button(_) | DecorationHit::Titlebar => CursorIcon::Default,
             DecorationHit::Content => {
-                if !self.panes_covered()
-                    && self.pane_pick.is_none()
-                    && self.pane_hit_at_physical(x, scene_y).is_some()
-                {
-                    if self.hovered_link.is_some() {
-                        CursorIcon::Pointer
+                if !self.panes_covered() {
+                    if let Some(pick) = self.pane_pick.as_ref() {
+                        if pick.is_dragging() {
+                            CursorIcon::Grabbing
+                        } else if self
+                            .pane_at_physical(x, scene_y)
+                            .is_some_and(|p| pick.is_draggable(p))
+                        {
+                            CursorIcon::Grab
+                        } else {
+                            CursorIcon::Default
+                        }
+                    } else if self.pane_hit_at_physical(x, scene_y).is_some() {
+                        if self.hovered_link.is_some() {
+                            CursorIcon::Pointer
+                        } else {
+                            CursorIcon::Text
+                        }
                     } else {
-                        CursorIcon::Text
+                        CursorIcon::Default
                     }
                 } else {
                     CursorIcon::Default
@@ -3482,6 +3496,19 @@ impl AppCore {
         self.pane_hit_at_physical(px, py).map(|(pid, ..)| pid)
     }
 
+    fn tiled_pane_areas(&self) -> Option<(Vec<(PaneId, Area)>, Area)> {
+        let geom = self.pane_geom()?;
+        let layout = self.layout.as_ref()?;
+        let panes: Vec<(PaneId, Area)> = layout
+            .panes
+            .iter()
+            .filter(|p| !p.floating)
+            .map(|p| (p.pane, geom.area(p)))
+            .collect();
+        let tab_area = pane_pick::tab_bounds(&panes)?;
+        Some((panes, tab_area))
+    }
+
     pub fn has_floating_popup(&self) -> bool {
         self.layout
             .as_ref()
@@ -3951,6 +3978,7 @@ impl AppCore {
                     self.sidebar.focus_pane();
                     self.sync_overview_subscription();
                 }
+                let had_pane_pick = self.pane_pick.is_some();
                 self.pane_pick = self
                     .pane_pick
                     .as_ref()
@@ -3959,6 +3987,9 @@ impl AppCore {
                 let focused = layout.panes.iter().find(|p| p.pane == layout.focused_pane);
                 self.show_pane_title(focused.map_or("", |p| &p.title));
                 self.layout = Some(layout);
+                if had_pane_pick && self.pane_pick.is_none() {
+                    self.update_pointer_cursor();
+                }
                 // Panes came or went: a window-wide flash session labels the ones shown now.
                 if let Some(host) = self
                     .copy_mode
@@ -6825,8 +6856,7 @@ impl AppCore {
         }
     }
 
-    /// Open the "swap with…" picker for the focused pane; with exactly one other pane in the
-    /// tab, swap right away.
+    /// Open the pane swap / drag-docking picker for the active tab.
     pub fn start_pane_pick(&mut self) {
         let (Some(layout), Some(source)) = (self.layout.as_ref(), self.focused_pane) else {
             return;
@@ -6836,14 +6866,11 @@ impl AppCore {
             return;
         }
         match PanePick::new(layout, source) {
-            Ok(pick) if pick.targets.len() == 1 => {
-                let target = pick.targets[0].0;
-                self.swap_panes(source, target);
-            }
             Ok(pick) => {
+                self.release_held_buttons(translate_mods(&self.modifiers).0);
                 self.copy_mode = None;
-                self.mouse_drag = None;
                 self.pane_pick = Some(pick);
+                self.update_pointer_cursor();
                 self.request_redraw();
             }
             Err(why) => {
@@ -6860,6 +6887,10 @@ impl AppCore {
         self.send(&ClientMsg::SwapPanes { a, b });
     }
 
+    pub fn move_pane(&mut self, pane: PaneId, place: WirePanePlace) {
+        self.send(&ClientMsg::MovePane { pane, place });
+    }
+
     /// Finish the picker on `target` (or cancel with `None`).
     pub fn finish_pane_pick(&mut self, target: Option<PaneId>) {
         if let Some(pick) = self.pane_pick.take()
@@ -6867,6 +6898,25 @@ impl AppCore {
         {
             self.swap_panes(pick.source, target);
         }
+        self.update_pointer_cursor();
+        self.request_redraw();
+    }
+
+    /// Finish a drag inside the picker, applying `drop` (or cancelling with `None`).
+    fn finish_pane_drag(&mut self, dragged: PaneId, drop: Option<DropTarget>) {
+        self.pane_pick = None;
+        if let Some(drop) = drop {
+            match drop {
+                DropTarget::Swap(target) => self.swap_panes(dragged, target),
+                DropTarget::Beside { target, side } => {
+                    self.move_pane(dragged, WirePanePlace::Beside { target, side });
+                }
+                DropTarget::Edge(side) => {
+                    self.move_pane(dragged, WirePanePlace::Edge { side });
+                }
+            }
+        }
+        self.update_pointer_cursor();
         self.request_redraw();
     }
 
@@ -6884,6 +6934,8 @@ impl AppCore {
                 // Ignore modified chords (Ctrl/Alt/Logo) so e.g. Alt+a cancels rather than swapping.
                 let target = if self.modifiers.ctrl || self.modifiers.alt || self.modifiers.logo {
                     None
+                } else if event.key == Key::Enter {
+                    self.pane_pick.as_ref().and_then(PanePick::only_target)
                 } else {
                     event
                         .utf8
@@ -8382,6 +8434,11 @@ impl AppCore {
         self.mouse_captured_pane = None;
         self.mouse_drag = None;
         self.pressed_path = None;
+        if let Some(ref mut pick) = self.pane_pick
+            && pick.drag.take().is_some()
+        {
+            self.request_redraw();
+        }
     }
 
     /// One pointer event. Positions arrive in logical surface coordinates.
@@ -8471,13 +8528,23 @@ impl AppCore {
                     self.rename_tab = None;
                     self.request_redraw();
                 }
-                if let Some(pick) = self.pane_pick.as_ref() {
-                    // Left click on a labelled pane picks it; any other click cancels.
-                    let target = (button == PointerButton::Left)
+                if self.pane_pick.is_some() {
+                    // Left press on any tiled pane starts a click-or-drag; any other click cancels.
+                    let hit = (button == PointerButton::Left)
                         .then(|| self.pane_at_physical(px, py))
                         .flatten()
-                        .filter(|p| pick.is_target(*p));
-                    self.finish_pane_pick(target);
+                        .filter(|p| {
+                            self.pane_pick
+                                .as_ref()
+                                .is_some_and(|pk| pk.is_draggable(*p))
+                        });
+                    if let Some(pane) = hit
+                        && let Some(ref mut pick) = self.pane_pick
+                    {
+                        pick.begin_drag(pane, (px, py));
+                    } else {
+                        self.finish_pane_pick(None);
+                    }
                     return;
                 }
                 let popup_open = self.has_live_session() && self.has_floating_popup();
@@ -8648,6 +8715,25 @@ impl AppCore {
                 if self.panes_covered() || !self.has_live_session() {
                     return;
                 }
+                if self.pane_pick.is_some() {
+                    if self.pane_pick.as_ref().is_some_and(|p| p.drag.is_some())
+                        && let Some((panes, tab_area)) = self.tiled_pane_areas()
+                    {
+                        let threshold = 6.0 * scale;
+                        let edge_band = 16.0 * scale;
+                        let (became_active, changed) =
+                            self.pane_pick.as_mut().map_or((false, false), |pick| {
+                                pick.update_drag((px, py), &panes, tab_area, threshold, edge_band)
+                            });
+                        if became_active {
+                            self.update_pointer_cursor();
+                        }
+                        if changed {
+                            self.request_redraw();
+                        }
+                    }
+                    return;
+                }
                 self.refresh_hovered_link();
                 if let Some(pane) = self.mouse_captured_pane {
                     if let Some((lx, ly, _, _)) = self.cell_in_pane_clamped(pane, px, py) {
@@ -8725,6 +8811,29 @@ impl AppCore {
                     self.pointer_buttons_down = 0;
                     return;
                 }
+                if self.pane_pick.is_some() {
+                    if button == PointerButton::Left {
+                        if self.pane_pick.as_ref().is_some_and(PanePick::is_dragging)
+                            && let Some((panes, tab_area)) = self.tiled_pane_areas()
+                            && let Some(ref mut pick) = self.pane_pick
+                        {
+                            pick.update_drag((px, py), &panes, tab_area, 6.0 * scale, 16.0 * scale);
+                        }
+                        if let Some(drag) = self.pane_pick.as_mut().and_then(|p| p.drag.take()) {
+                            if drag.active {
+                                self.finish_pane_drag(drag.pane, drag.drop);
+                            } else {
+                                let target = self
+                                    .pane_pick
+                                    .as_ref()
+                                    .filter(|p| p.is_target(drag.pane))
+                                    .map(|_| drag.pane);
+                                self.finish_pane_pick(target);
+                            }
+                        }
+                    }
+                    return;
+                }
                 if self.release_in_program(button, px, py, mods_bits) {
                     // The program's, not a click or a selection of the window's own.
                 } else if button == PointerButton::Left
@@ -8756,7 +8865,7 @@ impl AppCore {
                 vertical,
                 horizontal,
             } => {
-                if self.show_overlay {
+                if self.show_overlay || self.pane_pick.is_some() {
                     return;
                 }
                 let v_steps = self.scroll_steps.1.add(vertical);
