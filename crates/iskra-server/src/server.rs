@@ -9857,7 +9857,7 @@ pub fn run_server_with_options(
             .mode(0o600)
             .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
         let f = opts.open(&lock_path)?;
-        let euid = unsafe { libc::geteuid() };
+        let euid = iskra_os::current_uid();
         let meta = f.metadata()?;
         if !meta.file_type().is_file() || meta.uid() != euid {
             return Err(io::Error::new(

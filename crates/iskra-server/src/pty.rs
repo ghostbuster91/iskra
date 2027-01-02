@@ -545,6 +545,7 @@ impl Pty {
         let fg_pgrp = unsafe { libc::tcgetpgrp(self.master.as_raw_fd()) };
         [fg_pgrp, self.child_pid]
             .into_iter()
+            .filter_map(|pid| u32::try_from(pid).ok())
             .filter_map(iskra_os::process_cwd)
             .find(|path| path.is_absolute())
             .map(|path| path.to_string_lossy().into_owned())
@@ -553,9 +554,9 @@ impl Pty {
     /// Best-effort foreground process name as the OS reports it (queried lazily for
     /// layout/overview snapshots, never on the hot PTY/render path).
     pub fn foreground_process(&self) -> Option<String> {
-        self.foreground_pgid()
+        [self.foreground_leader(), self.first_process()]
             .into_iter()
-            .chain([self.child_pid])
+            .flatten()
             .find_map(iskra_os::process_name)
     }
 
@@ -588,10 +589,7 @@ impl Pty {
         while let Some(&pid) = found.get(at).filter(|_| at < MAX_LOOKED_AT) {
             at += 1;
             if iskra_os::process_stat(pid).is_some_and(|p| p.group == group)
-                && i32::try_from(pid)
-                    .ok()
-                    .and_then(iskra_os::process_name)
-                    .is_some_and(|name| wanted(&name))
+                && iskra_os::process_name(pid).is_some_and(|name| wanted(&name))
             {
                 return true;
             }

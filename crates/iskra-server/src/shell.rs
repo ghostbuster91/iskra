@@ -101,8 +101,7 @@ fn ensure_private_dir(dir: &Path) -> io::Result<()> {
         other => return other,
     }
     let meta = std::fs::symlink_metadata(dir)?;
-    // SAFETY: `geteuid` has no preconditions and never fails.
-    let euid = unsafe { libc::geteuid() };
+    let euid = iskra_os::current_uid();
     if meta.file_type().is_dir() && meta.uid() == euid && meta.mode() & 0o022 == 0 {
         Ok(())
     } else {

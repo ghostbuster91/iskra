@@ -247,11 +247,11 @@ mod imp {
         })
     }
 
-    pub fn process_cwd(pid: i32) -> Option<PathBuf> {
+    pub fn process_cwd(pid: u32) -> Option<PathBuf> {
         std::fs::read_link(format!("/proc/{pid}/cwd")).ok()
     }
 
-    pub fn process_name(pid: i32) -> Option<String> {
+    pub fn process_name(pid: u32) -> Option<String> {
         let comm = std::fs::read_to_string(format!("/proc/{pid}/comm")).ok()?;
         let comm = comm.trim();
         (!comm.is_empty()).then(|| comm.to_string())
@@ -422,7 +422,8 @@ mod imp {
         (end > 0).then(|| PathBuf::from(std::ffi::OsString::from_vec(buf[..end].to_vec())))
     }
 
-    pub fn process_cwd(pid: i32) -> Option<PathBuf> {
+    pub fn process_cwd(pid: u32) -> Option<PathBuf> {
+        let pid = libc::pid_t::try_from(pid).ok()?;
         // SAFETY: `proc_vnodepathinfo` is plain data; all-zero is a valid value.
         let mut info: libc::proc_vnodepathinfo = unsafe { std::mem::zeroed() };
         let size = std::mem::size_of::<libc::proc_vnodepathinfo>() as libc::c_int;
@@ -451,7 +452,8 @@ mod imp {
     /// The kernel's own name for a process is its binary's, whatever it was started as:
     /// `sleep` from a multi-call binary is `coreutils`, and a program installed as a symlink
     /// to a versioned file is that version. What it was started as is in its arguments.
-    pub fn process_name(pid: i32) -> Option<String> {
+    pub fn process_name(pid: u32) -> Option<String> {
+        let pid = libc::pid_t::try_from(pid).ok()?;
         argv0(pid)
             .and_then(|argv0| invoked_name(&argv0))
             .or_else(|| executable_name(pid))
@@ -541,8 +543,7 @@ mod imp {
 
     /// Threads have no names of their own here: a child gets its parent's.
     pub fn forked_child_name() -> Option<String> {
-        // SAFETY: `getpid` has no preconditions and never fails.
-        process_name(unsafe { libc::getpid() })
+        process_name(std::process::id())
     }
 
     pub fn process_exe(pid: u32) -> Option<ProcessExe> {
@@ -723,16 +724,19 @@ pub fn peer_cred(stream: &UnixStream) -> io::Result<PeerCred> {
     imp::peer_cred(stream)
 }
 
+// No process has the pid 0, which some of the calls below take to mean the caller or the kernel:
+// every question about it goes unanswered, on both systems.
+
 /// Working directory of `pid`. Never stats the result, so a stale network mount cannot stall
 /// the caller.
-pub fn process_cwd(pid: i32) -> Option<PathBuf> {
+pub fn process_cwd(pid: u32) -> Option<PathBuf> {
     (pid > 0).then(|| imp::process_cwd(pid)).flatten()
 }
 
 /// Short name of the program `pid` runs, as it was started: `comm` on Linux, the last part of
 /// `argv[0]` on macOS. They agree except for a script run through its `#!` line, which is named
 /// after the script on Linux and after its interpreter on macOS.
-pub fn process_name(pid: i32) -> Option<String> {
+pub fn process_name(pid: u32) -> Option<String> {
     (pid > 0).then(|| imp::process_name(pid)).flatten()
 }
 
@@ -745,21 +749,24 @@ pub fn forked_child_name() -> Option<String> {
 /// Where `pid` is among the other processes. `None` when there is no such process, or only its
 /// exit status is left.
 pub fn process_stat(pid: u32) -> Option<ProcessStat> {
-    imp::process_stat(pid)
+    (pid > 0).then(|| imp::process_stat(pid)).flatten()
 }
 
 /// The effective user id `pid` runs as.
 pub fn process_user(pid: u32) -> Option<u32> {
-    imp::process_user(pid)
+    (pid > 0).then(|| imp::process_user(pid)).flatten()
 }
 
 /// The binary `pid` runs.
 pub fn process_exe(pid: u32) -> Option<ProcessExe> {
-    imp::process_exe(pid)
+    (pid > 0).then(|| imp::process_exe(pid)).flatten()
 }
 
 /// Direct children of `pid`.
 pub fn child_pids(pid: u32) -> Vec<u32> {
+    if pid == 0 {
+        return Vec::new();
+    }
     imp::child_pids(pid)
 }
 
@@ -823,7 +830,7 @@ mod tests {
     fn this_process_is_described_and_a_socket_pair_names_it_as_its_own_peer() {
         let me = std::process::id();
         assert_eq!(
-            process_cwd(me as i32).unwrap(),
+            process_cwd(me).unwrap(),
             std::env::current_dir().unwrap().canonicalize().unwrap()
         );
         let exe = process_exe(me).unwrap();
@@ -832,7 +839,7 @@ mod tests {
             exe.path.canonicalize().unwrap(),
             std::env::current_exe().unwrap().canonicalize().unwrap()
         );
-        assert!(!process_name(me as i32).unwrap().is_empty());
+        assert!(!process_name(me).unwrap().is_empty());
         assert!(hostname().is_some());
 
         let (a, _b) = UnixStream::pair().unwrap();
@@ -851,10 +858,10 @@ mod tests {
         // `spawn` can return a moment before the kernel renames the child at `exec`: until then
         // it has the name of the thread that forked it.
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        let mut name = process_name(child.id() as i32);
+        let mut name = process_name(child.id());
         while name.as_deref() != Some("sleep") && std::time::Instant::now() < deadline {
             std::thread::yield_now();
-            name = process_name(child.id() as i32);
+            name = process_name(child.id());
         }
         assert_eq!(
             name.as_deref(),
@@ -864,9 +871,13 @@ mod tests {
         child.kill().unwrap();
         child.wait().unwrap();
         assert!(!child_pids(std::process::id()).contains(&child.id()));
-        assert_eq!(process_cwd(child.id() as i32), None);
+        assert_eq!(process_cwd(child.id()), None);
         assert_eq!(process_cwd(0), None);
-        assert_eq!(process_name(-1), None);
+        assert_eq!(process_name(0), None);
+        assert_eq!(process_stat(0), None);
+        assert_eq!(process_user(0), None);
+        assert_eq!(process_exe(0), None);
+        assert!(child_pids(0).is_empty());
     }
 
     #[test]
@@ -880,7 +891,7 @@ mod tests {
                 unsafe { libc::pause() };
             }
         }
-        let name = process_name(pid);
+        let name = process_name(pid.unsigned_abs());
         // SAFETY: `pid` is our child; it is killed and reaped here and nowhere else.
         unsafe {
             libc::kill(pid, libc::SIGKILL);

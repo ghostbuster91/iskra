@@ -148,7 +148,7 @@ fn under_user_manager(cgroup: &str) -> bool {
 
 /// Login name of the effective UID via thread-safe `getpwuid_r`.
 fn current_username() -> Option<OsString> {
-    let uid = unsafe { libc::geteuid() };
+    let uid = iskra_os::current_uid();
     let mut cap = 1024usize;
     loop {
         let mut buf = vec![0u8; cap];

@@ -575,6 +575,7 @@ pub fn resolve_source_cwd(
     fg_pgid
         .into_iter()
         .chain([child_pid])
+        .filter_map(|pid| u32::try_from(pid).ok())
         .filter_map(iskra_os::process_cwd)
         .find(|p| p.is_dir())
 }
@@ -583,6 +584,7 @@ pub fn resolve_source_cwd(
 pub fn foreground_comm(fg_pgid: i32, child_pid: i32) -> Option<String> {
     [fg_pgid, child_pid]
         .into_iter()
+        .filter_map(|pid| u32::try_from(pid).ok())
         .find_map(iskra_os::process_name)
 }
 
