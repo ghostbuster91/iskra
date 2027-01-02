@@ -1923,8 +1923,8 @@ mod tests {
     #[test]
     fn osc8_hyperlink_hint_routes_through_server_resolution_and_selects_locally() {
         let mut frame = frame_from_lines(&["see [issue #7] here"], 30);
-        for c in 4..=13 {
-            frame.cells[c].set_has_hyperlink(true);
+        for cell in &mut frame.cells[4..=13] {
+            cell.set_has_hyperlink(true);
         }
         frame.refresh_row_metadata();
         let sb = WireScrollbar {

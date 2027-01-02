@@ -3451,17 +3451,21 @@ g = "run:where"
     });
 }
 
-/// The `iskra` CLI this workspace built, in `target/<profile>/` above the test binary's `deps/`,
-/// where `cargo build` and the Nix build leave it. Never one from `PATH`, which is some other
-/// build. Refuses one older than the CLI's or the wire contract's sources, which would test old
-/// code without saying so.
+/// The `iskra` CLI this workspace built, in `target/<profile>/` above the test binary, where
+/// `cargo build` and the Nix build leave it. The test binary is in `deps/` there, or since cargo
+/// 1.100 in `build/<crate>/<hash>/out/`. Never one from `PATH`, which is some other build.
+/// Refuses one older than the CLI's or the wire contract's sources, which would test old code
+/// without saying so.
 fn workspace_cli() -> std::path::PathBuf {
     let exe = std::env::current_exe().expect("the test binary's path");
-    let cli = exe
-        .parent()
-        .and_then(std::path::Path::parent)
-        .expect("a test binary in target/<profile>/deps")
-        .join("iskra");
+    let profile_dir = exe
+        .ancestors()
+        .skip(1)
+        .take(5)
+        .find(|dir| dir.join("iskra").is_file())
+        .or_else(|| exe.parent().and_then(std::path::Path::parent))
+        .expect("a test binary in target/<profile>/");
+    let cli = profile_dir.join("iskra");
     let built = std::fs::metadata(&cli)
         .and_then(|m| m.modified())
         .unwrap_or_else(|e| {

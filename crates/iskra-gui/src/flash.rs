@@ -1765,12 +1765,12 @@ mod tests {
             60,
         );
         // Mark `[PR #42]` (cols 5..=12) as OSC 8 hyperlink.
-        for c in 5..=12 {
-            frame.cells[c].set_has_hyperlink(true);
+        for cell in &mut frame.cells[5..=12] {
+            cell.set_has_hyperlink(true);
         }
         // Mark `https://short.link` (cols 17..=34) as OSC 8 hyperlink too (must deduplicate with Url hint).
-        for c in 17..=34 {
-            frame.cells[c].set_has_hyperlink(true);
+        for cell in &mut frame.cells[17..=34] {
+            cell.set_has_hyperlink(true);
         }
         // Mark blank spaces on row 1 (cols 0..=3) as OSC 8 hyperlink (must be ignored by hints).
         for c in 0..4 {
