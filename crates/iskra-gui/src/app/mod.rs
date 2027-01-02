@@ -45,7 +45,7 @@ use crate::agent_send;
 use crate::client::{ServerClient, apply_wire_update};
 use crate::copymode::{CopyCommand, CopyMode, VisualSelection};
 use crate::custom_shader::{self, CustomShader, ShaderCursor, ShaderScene, ShaderTarget};
-use crate::flash::{self, FlashMode, FlashTarget, FlashView, HintAction, HintKind};
+use crate::flash::{self, FlashTarget, FlashView, HintAction, HintKind};
 use crate::focus_history::FocusHistory;
 use crate::history_search::{HistoryCommand, Question, SearchFrom};
 use crate::images::ImageAssembler;
@@ -5829,6 +5829,11 @@ impl AppCore {
                     self.apply_hint_text(pane, pane, HintAction::Open, text);
                 }
             }
+            CopyCommand::NothingToOpen => self.show_toast(
+                "Nothing to open",
+                "No path or link under the cursor",
+                Duration::from_millis(1200),
+            ),
             CopyCommand::HintHyperlink {
                 row,
                 col,
@@ -5846,8 +5851,8 @@ impl AppCore {
                     },
                 });
             }
-            CopyCommand::PickInPane { target, mode } => {
-                self.pick_in_other_pane(pane, target, mode);
+            CopyCommand::PickInPane { target, action } => {
+                self.pick_in_other_pane(pane, target, action);
             }
         }
     }
@@ -5899,17 +5904,22 @@ impl AppCore {
     /// Carry out a flash or hint pick in `target.pane`, made from a session started in `origin`.
     /// A flash jump and hint `SELECT` move focus and Copy Mode to that pane; the other hint
     /// actions leave focus where it is.
-    fn pick_in_other_pane(&mut self, origin: PaneId, target: FlashTarget, mode: FlashMode) {
+    fn pick_in_other_pane(
+        &mut self,
+        origin: PaneId,
+        target: FlashTarget,
+        action: Option<HintAction>,
+    ) {
         let pane = target.pane;
-        let action = match mode {
-            FlashMode::Hints { action } if action != HintAction::Select => action,
-            FlashMode::Search | FlashMode::Hints { .. } => {
+        let action = match action {
+            Some(action) if action != HintAction::Select => action,
+            jump_or_select => {
                 self.mouse_drag = None;
                 self.copy_mode = self.frames.get(&pane).map(|frame| {
                     let row = self.pane_scrollbar(pane, frame).offset + u64::from(target.row);
                     let mut cm = CopyMode::enter_at(pane, (row, target.start_col));
                     cm.came_from = Some(origin);
-                    if mode != FlashMode::Search {
+                    if jump_or_select.is_some() {
                         cm.visual = Some(VisualSelection::new(
                             (row, target.start_col),
                             SelectionMode::Char,
@@ -5997,6 +6007,13 @@ impl AppCore {
         }
         let key = event.named_key();
         if is_modifier_key(key) {
+            return;
+        }
+        // The key of a hint's label, held a little long, must not also choose the action.
+        if action == WireKeyAction::Repeat
+            && let Some(flash) = self.copy_mode.as_ref().and_then(|cm| cm.flash.as_ref())
+            && flash.picked.is_some()
+        {
             return;
         }
         let Some((pane, cmd)) = self.copy_mode.as_mut().and_then(|cm| {
@@ -7370,7 +7387,7 @@ impl AppCore {
                         } else {
                             scope
                         };
-                        if !cm.start_hints(frame, sb, used_scope, &peers, HintAction::Yank) {
+                        if !cm.start_hints(frame, sb, used_scope, &peers) {
                             let body = if used_scope == iskra_config::FlashScope::Window {
                                 "No targets in this window"
                             } else {
@@ -7382,14 +7399,7 @@ impl AppCore {
                             self.request_redraw();
                         }
                     } else {
-                        let cm = CopyMode::enter_with_hints(
-                            pane,
-                            frame,
-                            sb,
-                            scope,
-                            &peers,
-                            HintAction::Yank,
-                        );
+                        let cm = CopyMode::enter_with_hints(pane, frame, sb, scope, &peers);
                         if cm.flash.as_ref().is_some_and(|fl| fl.targets.is_empty()) {
                             let body = if cm.flash_spans_window() {
                                 "No targets in this window"

@@ -26,7 +26,7 @@ use wgpu::util::DeviceExt;
 use crate::box_drawing::light_stroke;
 use crate::copymode::CopyMode;
 use crate::custom_shader::{Globals, ShaderTarget};
-use crate::flash::FlashMode;
+use crate::flash::{FlashMode, FlashTarget, HintAction};
 use crate::history_search::{
     HistorySearch, cells_of, cut_chars_to_cells, cut_to_cells, wrap_to_cells,
 };
@@ -2049,9 +2049,7 @@ impl GpuRenderer {
             let max_c = (vis_cols - 1) as u16;
             let crisp_fg = pack_rgba(colors.tab_active_fg);
             for target in flash.targets.iter().filter(|t| t.pane == pane_id) {
-                if let Some(pfx) = flash.label_prefix
-                    && !target.label.starts_with(pfx)
-                {
+                if !flash.is_lit(target) {
                     continue;
                 }
                 // One strip per row: a hint token that a soft wrap carried over runs to the
@@ -2099,13 +2097,15 @@ impl GpuRenderer {
 
             // Draw jump label badges on top of everything, clamped strictly within this pane.
             let mut badge_glyphs = Vec::new();
-            for target in flash.targets.iter().filter(|t| t.pane == pane_id) {
+            let labeled = flash
+                .targets
+                .iter()
+                .filter(|t| t.pane == pane_id && flash.picked.is_none());
+            for target in labeled {
                 if target.label.is_empty() || (target.row as usize) >= vis_rows {
                     continue;
                 }
-                if let Some(pfx) = flash.label_prefix
-                    && !target.label.starts_with(pfx)
-                {
+                if !flash.is_lit(target) {
                     continue;
                 }
                 let (shown_lbl, badge_bg) = if let Some(pfx) = flash.label_prefix {
@@ -2135,6 +2135,44 @@ impl GpuRenderer {
                     colors.flash_label_fg,
                     &mut badge_glyphs,
                 );
+            }
+            // The picked hint's label gave way to the keys of the actions, next to its text.
+            if let Some(picked) = flash.picked.as_ref().filter(|t| t.pane == pane_id) {
+                let menu = HintMenu::beside(picked, vis_rows, vis_cols);
+                let mx = origin_x + menu.col as f32 * m.width;
+                let my = origin_y + menu.row as f32 * m.height;
+                let mw = (menu.cols as f32 * m.width).min(pw);
+                instances.push(Instance::solid(mx, my, mw, m.height, colors.overlay_bg));
+                for (at, action) in &menu.entries {
+                    let kx = mx + *at as f32 * m.width;
+                    if kx + m.width > mx + mw {
+                        break;
+                    }
+                    instances.push(Instance::rounded(
+                        kx - 2.0,
+                        my,
+                        m.width + 4.0,
+                        m.height,
+                        colors.flash_label_bg,
+                    ));
+                    text.shape_label(
+                        action.key().encode_utf8(&mut [0; 4]),
+                        (kx, my),
+                        true,
+                        colors.flash_label_fg,
+                        &mut badge_glyphs,
+                    );
+                    if menu.named {
+                        text.shape_label(
+                            action.label(),
+                            (kx + 2.0 * m.width, my),
+                            false,
+                            colors.overlay_body_fg,
+                            &mut badge_glyphs,
+                        );
+                    }
+                }
+                Self::emit_border(instances, mx, my, mw, m.height, 1.0, colors.active_border);
             }
             for g in &badge_glyphs {
                 if g.x >= origin_x - 2.0 && g.x + g.entry.width as f32 <= origin_x + pw + 2.0 {
@@ -3513,18 +3551,29 @@ impl GpuRenderer {
                                 )
                             }
                             FlashMode::Hints { action } => {
-                                let pfx_info = fl
-                                    .label_prefix
-                                    .map(|c| format!("prefix `{c}` · "))
-                                    .unwrap_or_default();
+                                let prompt = if fl.picked.is_some() {
+                                    let keys = HintAction::ALL
+                                        .map(|a| format!("{}: {}", a.key(), a.label()));
+                                    format!(
+                                        "[{} · Backspace: labels · Esc: cancel]",
+                                        keys.join(" · ")
+                                    )
+                                } else {
+                                    let pfx_info = fl
+                                        .label_prefix
+                                        .map(|c| format!("prefix `{c}` · "))
+                                        .unwrap_or_default();
+                                    let pick = action.map_or("pick", HintAction::label);
+                                    format!(
+                                        "{pfx_info}{} target(s)  [label: {pick} · Esc: cancel]",
+                                        fl.targets.len()
+                                    )
+                                };
                                 (
-                                    format!(" HINTS · {} ", action.label()),
+                                    " HINTS ".to_string(),
                                     colors.flash_label_bg,
                                     colors.flash_label_fg,
-                                    format!(
-                                        "{pfx_info}{} target(s)  [label: pick · Tab: YANK/PASTE/OPEN/SEND/SELECT · Esc: cancel]",
-                                        fl.targets.len()
-                                    ),
+                                    prompt,
                                 )
                             }
                         }
@@ -3582,7 +3631,7 @@ impl GpuRenderer {
                             colors.copy_cursor_bg,
                             colors.copy_cursor_fg,
                             format!(
-                                "L {}/{} C {}{search_tag}{notes_tag}   [s:flash · S:hints · /:search · v/V/^V:sel · y:yank · p:paste · Y/O:out · a:send · c:note · q:exit]",
+                                "L {}/{} C {}{search_tag}{notes_tag}   [s:flash · S:hints · /:search · v/V/^V:sel · y:yank · p:paste · o:open · Y/O:out · a:send · c:note · q:exit]",
                                 cm.cursor.0 + 1,
                                 total,
                                 cm.cursor.1 + 1
@@ -5655,9 +5704,82 @@ fn group_thousands(n: u64) -> String {
     out
 }
 
+/// The keys a picked hint's action is chosen with, as one row of cells in its pane.
+struct HintMenu {
+    row: usize,
+    col: usize,
+    cols: usize,
+    /// Whether the actions are named, or only their keys fit.
+    named: bool,
+    /// Each action, and the cell of the menu its key is in.
+    entries: Vec<(usize, HintAction)>,
+}
+
+impl HintMenu {
+    /// Under `target`, or above it at the bottom of a pane of `rows` by `cols` cells, and never
+    /// past the pane's right edge.
+    fn beside(target: &FlashTarget, rows: usize, cols: usize) -> Self {
+        let lay_out = |named: bool| {
+            let mut at = 1;
+            let entries = HintAction::ALL.map(|action| {
+                let key = at;
+                at += if named { action.label().len() + 4 } else { 2 };
+                (key, action)
+            });
+            (entries, if named { at - 1 } else { at })
+        };
+        let (entries, width) = lay_out(true);
+        let named = width <= cols;
+        let (entries, width) = if named {
+            (entries, width)
+        } else {
+            lay_out(false)
+        };
+        let (first, last) = (usize::from(target.row), usize::from(target.end_row));
+        let row = if last + 1 < rows {
+            last + 1
+        } else {
+            first.saturating_sub(1).min(rows.saturating_sub(1))
+        };
+        Self {
+            row,
+            col: usize::from(target.label_col).min(cols.saturating_sub(width)),
+            cols: width,
+            named,
+            entries: entries.to_vec(),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_menu_of_a_picked_hint_stays_in_its_pane_and_off_its_text() {
+        let target = |row, end_row, col| FlashTarget {
+            pane: PaneId(1),
+            row,
+            start_col: col,
+            end_row,
+            end_col: col + 3,
+            label_col: col,
+            label: "a".to_string(),
+            text: "text".to_string(),
+            hint_kind: None,
+        };
+        let under = HintMenu::beside(&target(3, 4, 10), 24, 80);
+        assert_eq!((under.row, under.col, under.named), (5, 10, true));
+        let above = HintMenu::beside(&target(23, 23, 70), 24, 80);
+        assert_eq!((above.row, above.col + above.cols), (22, 80));
+        // A narrow pane has room for the keys alone.
+        let narrow = HintMenu::beside(&target(0, 0, 10), 24, 20);
+        assert!(!narrow.named && narrow.col + narrow.cols <= 20);
+        for menu in [under, narrow] {
+            assert_eq!(menu.entries.len(), HintAction::ALL.len());
+            assert!(menu.entries.iter().all(|(at, _)| *at < menu.cols));
+        }
+    }
 
     #[test]
     fn text_under_the_cursor_can_be_read_in_every_theme() {

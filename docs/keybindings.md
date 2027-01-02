@@ -26,8 +26,8 @@ Keys other than the letters `a` to `z` and digits go by these names, in `leader`
 | `Ctrl+Shift+C` / `Ctrl+Shift+V` | Copy / Paste (files copied in a file manager are pasted as their paths; into an open search, the first line) |
 | `Ctrl+Shift+F` | Search Scrollback |
 | `Ctrl+Shift+X` | Vi Copy Mode |
-| `Ctrl+Shift+Space` | Flash Jump Labels (every visible pane; `[flash] scope = "pane"` for the focused one) |
-| `Ctrl+Shift+H` | Hints (URLs, paths, hashes, …), same scope |
+| `Ctrl+Shift+Space` | Flash Jump Labels (every visible pane; `[flash] scope = "pane"` for the focused one); then `o` opens what is under the cursor |
+| `Ctrl+Shift+H` | Hints (URLs, paths, hashes, …), same scope: type a label, then `y` yank, `p` paste, `o` open, `a` send to an agent or `v` select |
 | `Ctrl+Shift+Up` / `Ctrl+Shift+Down` | Jump to Previous / Next Prompt (OSC 133) or Agent Turn (OSC 7502) |
 | `Shift+PgUp` / `Shift+PgDown` | Scroll Up / Down 10 lines (`"scroll_up:<lines>"` / `"scroll_down:<lines>"` for another amount) |
 | `Shift+Home` / `Shift+End` | Jump to the Top / Bottom of Scrollback |

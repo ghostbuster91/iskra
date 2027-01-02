@@ -608,7 +608,7 @@ integration in the source pane, and an agent that reports an `app=` status (see 
 
 - **Copy Mode `a`:** sends the command output block under the cursor.
 - **Palette → `Agent: Send Last Command Output / Agent Reply`:** sends the focused pane's last block. Bind it with `"<keys>" = "send_last_output"` under `[keys.direct]` or `[keys.leader_bindings]`.
-- **Hint action `SEND`:** cycle hints with `Tab` to `SEND` to paste a hinted path, URL or SHA into the
+- **Hint action `SEND`:** pick a hint and press `a` to paste a hinted path, URL or SHA into the
   agent.
 - **CLI:** `iskra send <agent> --from-last-output <pane>`. `--require-agent` refuses a pane where no
   agent runs any more, where a shell would run the text as commands (exit code 3).
@@ -815,6 +815,24 @@ Flash jump (`Ctrl+Shift+Space`, `Ctrl+b s`) and hints (`Ctrl+Shift+H`, `Ctrl+b u
 visible in the window, not only the focused one. The focused pane's targets are labeled first, so
 they keep the keys they would have on their own; the other panes follow in layout order, each from
 its cursor outwards.
+
+A flash jump is done once its label is typed. A hint then asks what to do with the target: the other
+labels go away, and a menu next to the text shows the keys. They are the ones Copy Mode uses.
+
+| Key | Hint action |
+| --- | --- |
+| `y` | `YANK`: copy the text |
+| `p` | `PASTE`: type it into the pane you started from |
+| `o` | `OPEN`: open the path or address ([below](#opening-files-and-links-iskra-open-open)) |
+| `a` | `SEND`: paste it into an agent pane (§3.7) |
+| `v` | `SELECT`: select it in Copy Mode |
+
+So `Ctrl+Shift+H` `s` `o` opens the target labeled `s`. `Backspace` goes back to the labels and `Esc`
+leaves; any other key does nothing. Copy Mode's own `S` does not ask: it selects the target.
+
+In Copy Mode `o` opens the path or link under the cursor, so a flash jump and then `o` opens what you
+jumped to. It also takes a bare file name such as `README.md`, which hints do not label. A directory
+is entered in the pane the cursor is in. With a selection `o` moves to its other end, as in vi.
 
 Picking a target in another pane:
 
@@ -1488,7 +1506,7 @@ stand-in for agy (`contrib/agy/test/agy`).
 
 Hint `OPEN`, `Shift`+click on a path and `iskra open` follow `[open]` (§3c, *Opening files and links*). What follows is what the defaults (`use = "editor"` for a file, `use = "cd"` for a directory) do.
 
-**Open paths in your running Neovim:** The regex-hint `OPEN` action (`Ctrl+Shift+H`, `Tab` to `OPEN`) or a `Shift`+click on a file path such as `src/server.rs:120:5` or a `/nix/store/…` path first tries a pane of the tab that serves the `open` RPC method (Neovim with `iskra-follow.lua`), then a Neovim already running in the same tab (only that tab; a popup counts as the active tab, and a path clicked in a popup goes to the Neovim in it first), and focuses that pane. Relative paths resolve against the directory of the pane showing the path; `:line[:col]` places the cursor; floating windows are left for a normal window first. iskra finds Neovim through `/proc` and its default server socket (`$XDG_RUNTIME_DIR/nvim.<pid>.0`, Neovim 0.9+) and sends one msgpack-rpc call, so no plugin or `--listen` flag is needed.
+**Open paths in your running Neovim:** The regex-hint `OPEN` action (`Ctrl+Shift+H`, the label, `o`) or a `Shift`+click on a file path such as `src/server.rs:120:5` or a `/nix/store/…` path first tries a pane of the tab that serves the `open` RPC method (Neovim with `iskra-follow.lua`), then a Neovim already running in the same tab (only that tab; a popup counts as the active tab, and a path clicked in a popup goes to the Neovim in it first), and focuses that pane. Relative paths resolve against the directory of the pane showing the path; `:line[:col]` places the cursor; floating windows are left for a normal window first. iskra finds Neovim through `/proc` and its default server socket (`$XDG_RUNTIME_DIR/nvim.<pid>.0`, Neovim 0.9+) and sends one msgpack-rpc call, so no plugin or `--listen` flag is needed.
 
 **A new editor (`[editor]`):** With no Neovim in the tab, the file opens in a new Neovim in a floating popup, on that line. The key, the editor and the place are yours to choose:
 

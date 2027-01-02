@@ -266,7 +266,10 @@ K key:ctrl+l "type:echo $url" key:enter
 until_true on_screen "$url"
 K key:ctrl+shift+h sleep:300
 shot 01-hints
-K type:a
+K type:a sleep:300
+shot 01b-hint-actions
+check "a picked hint asks what to do with it" differs 01-hints 01b-hint-actions
+K type:y
 check "hint yank sets the Wayland clipboard" until_true clipboard_is "$url"
 K 'type:echo own=' key:ctrl+shift+v
 check "paste of our own selection" until_true on_screen "echo own=$url"
@@ -292,7 +295,7 @@ log "xdg-open"
 url=https://example.org/e2e/open
 K key:ctrl+l "type:echo $url" key:enter
 until_true on_screen "$url"
-K key:ctrl+shift+h sleep:300 key:tab key:tab sleep:200 type:a
+K key:ctrl+shift+h sleep:300 type:ao
 check "hint Open runs xdg-open" until_true xdg_opened "$url"
 
 log "pointer"

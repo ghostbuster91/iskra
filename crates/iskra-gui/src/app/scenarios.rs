@@ -15,7 +15,7 @@ use iskra_server::testing::{TestHome, TestServer};
 
 use super::headless::Harness;
 use crate::agent_cli::AgentCliKind;
-use crate::flash::{FlashMode, HintAction};
+use crate::flash::HintAction;
 use crate::history_search::HistorySearch;
 use crate::inbox::InboxItem;
 use crate::input::{InputMods, PointerButton, PointerKind};
@@ -47,30 +47,9 @@ fn hinting_an_osc8_link_opens_its_target() {
     );
     h.wait_line("docs-link");
 
-    h.key("ctrl+shift+h");
-    let label = h.wait_until("a hint label on the link", |core, _| {
-        let hints = core.copy_mode.as_ref()?.flash.as_ref()?;
-        hints
-            .targets
-            .iter()
-            .find(|t| t.text == "docs-link")
-            .map(|t| t.label.clone())
-    });
-
-    // Yank → Paste → Open.
-    h.key("tab");
-    h.key("tab");
-    h.wait_until("the hint action to be Open", |core, _| {
-        let hints = core.copy_mode.as_ref()?.flash.as_ref()?;
-        matches!(
-            hints.mode,
-            FlashMode::Hints {
-                action: HintAction::Open
-            }
-        )
-        .then_some(())
-    });
-    h.type_text(&label);
+    let pane = h.core().focused_pane.expect("attached");
+    pick_hint(&mut h, pane, "docs-link");
+    h.type_text("o");
 
     h.wait_until("the link to be opened", |_, effects| {
         effects
@@ -89,17 +68,9 @@ fn a_hint_yank_reaches_the_clipboard_and_pastes_back_into_the_pane() {
     h.type_text(&format!("echo {url}\n"));
     h.wait_line(url);
 
-    // Hints default to Yank.
-    h.key("ctrl+shift+h");
-    let label = h.wait_until("a hint label on the URL", |core, _| {
-        let hints = core.copy_mode.as_ref()?.flash.as_ref()?;
-        hints
-            .targets
-            .iter()
-            .find(|t| t.text == url)
-            .map(|t| t.label.clone())
-    });
-    h.type_text(&label);
+    let pane = h.core().focused_pane.expect("attached");
+    pick_hint(&mut h, pane, url);
+    h.type_text("y");
     h.wait_until("the URL on the clipboard", |_, effects| {
         effects
             .contains(&PlatformEffect::SetClipboard(url.to_string()))
@@ -134,7 +105,7 @@ fn a_hint_on_a_url_that_wraps_takes_all_of_it() {
     h.wait_prompt();
 
     // One target for the whole URL, and none for the part of it on the next row, which would
-    // read as a path. Hints default to Yank.
+    // read as a path.
     h.key("ctrl+shift+h");
     let (label, last_row) = h.wait_until("a hint on the whole URL", |core, _| {
         let hints = core.copy_mode.as_ref()?.flash.as_ref()?;
@@ -151,13 +122,13 @@ fn a_hint_on_a_url_that_wraps_takes_all_of_it() {
         .collect();
     assert_eq!(parts, [url.as_str()]);
     h.type_text(&label);
+    h.type_text("y");
     h.wait_until("the whole URL on the clipboard", |_, effects| {
         (clipboard_sets(effects) == [url.as_str()]).then_some(())
     });
 
     // Selecting it selects to its end on the last row, and the server yanks one line.
-    let label = start_hints(&mut h, HintAction::Select, pane, &url);
-    h.type_text(&label);
+    use_hint(&mut h, HintAction::Select, pane, &url);
     h.type_text("y");
     h.wait_until("the selection yanked as the whole URL", |_, effects| {
         (clipboard_sets(effects) == [url.as_str(), url.as_str()]).then_some(())
@@ -193,33 +164,61 @@ fn split_in_two(h: &mut Harness) -> (PaneId, PaneId) {
     (left, right)
 }
 
-/// Start hints from the focused pane, cycle to `action`, and return the label on the target
-/// in `pane` that reads `text`.
-fn start_hints(h: &mut Harness, action: HintAction, pane: PaneId, text: &str) -> String {
+/// Start hints from the focused pane and return the label on the target in `pane` that reads
+/// `text`.
+fn start_hints(h: &mut Harness, pane: PaneId, text: &str) -> String {
     h.key("ctrl+shift+h");
-    h.wait_until("hint labels", |core, _| {
-        core.copy_mode.as_ref()?.flash.as_ref().map(|_| ())
-    });
-    let tabs = match action {
-        HintAction::Yank => 0,
-        HintAction::Paste => 1,
-        HintAction::Open => 2,
-        HintAction::Send => 3,
-        HintAction::Select => 4,
-    };
-    for _ in 0..tabs {
-        h.key("tab");
-    }
-    let what = format!("a {} hint on {text:?}", action.label());
-    h.wait_until(&what, |core, _| {
+    h.wait_until(&format!("a hint on {text:?}"), |core, _| {
         let hints = core.copy_mode.as_ref()?.flash.as_ref()?;
-        (hints.mode == FlashMode::Hints { action }).then_some(())?;
         hints
             .targets
             .iter()
             .find(|t| t.pane == pane && t.text == text)
             .map(|t| t.label.clone())
     })
+}
+
+/// Start hints and type the label of `text` in `pane`, which then waits for an action.
+fn pick_hint(h: &mut Harness, pane: PaneId, text: &str) {
+    let label = start_hints(h, pane, text);
+    h.type_text(&label);
+    let hints = h.core().copy_mode.as_ref().and_then(|cm| cm.flash.as_ref());
+    let picked = hints.and_then(|hints| hints.picked.as_ref());
+    assert_eq!(picked.map(|t| t.text.as_str()), Some(text));
+}
+
+/// Pick `text` in `pane` with its hint and carry out `action` on it.
+fn use_hint(h: &mut Harness, action: HintAction, pane: PaneId, text: &str) {
+    pick_hint(h, pane, text);
+    h.type_text(&action.key().to_string());
+}
+
+#[test]
+fn a_held_label_key_picks_a_hint_but_no_action() {
+    let mut h = Harness::start("a_held_label_key_picks_a_hint_but_no_action");
+    let pane = h.core().focused_pane.expect("attached");
+    // The keys of the actions are labels too: with this many targets, each of them is on one.
+    h.type_text("clear; for i in $(seq 10 35); do echo /e2e/$i.rs; done\n");
+    h.wait_line("/e2e/35.rs");
+    h.wait_prompt();
+    h.key("ctrl+shift+h");
+    let yank = HintAction::Yank.key().to_string();
+    let text = h.wait_until("a hint labeled with the yank key", |core, _| {
+        let hints = core.copy_mode.as_ref()?.flash.as_ref()?;
+        let target = hints.targets.iter().find(|t| t.label == yank)?;
+        Some(target.text.clone())
+    });
+
+    h.hold_key(&yank);
+    let hints = h.core().copy_mode.as_ref().and_then(|cm| cm.flash.as_ref());
+    let picked = hints.and_then(|hints| hints.picked.as_ref());
+    assert_eq!(picked.map(|t| (t.pane, &t.text)), Some((pane, &text)));
+    assert!(clipboard_sets(h.effects()).is_empty(), "nothing yanked yet");
+
+    h.key(&yank);
+    h.wait_until("the picked text on the clipboard", |_, effects| {
+        (clipboard_sets(effects) == [text.as_str()]).then_some(())
+    });
 }
 
 fn wait_toast(h: &mut Harness, title: &str) {
@@ -263,8 +262,7 @@ fn opening_a_directory_hinted_in_another_pane_changes_into_it_here() {
     h.wait_prompt();
     focus_pane(&mut h, "right", right);
 
-    let label = start_hints(&mut h, HintAction::Open, left, "./nested");
-    h.type_text(&label);
+    use_hint(&mut h, HintAction::Open, left, "./nested");
     wait_toast(&mut h, "Changed directory");
 
     // The toast can come before the shell has run the `cd`.
@@ -294,8 +292,7 @@ fn opening_a_hinted_directory_types_nothing_into_a_running_program() {
     ));
     h.wait_line("./nested");
 
-    let label = start_hints(&mut h, HintAction::Open, pane, "./nested");
-    h.type_text(&label);
+    use_hint(&mut h, HintAction::Open, pane, "./nested");
 
     // No prompt to type `cd` at: a shell starts in the directory, where `in` says.
     let shell = h.wait_until("a new pane below", |core, _| {
@@ -325,8 +322,7 @@ fn a_hint_in_another_pane_is_sent_to_the_agent_with_focus() {
     become_agent(&mut h, "idle");
 
     // The pane showing the URL is the source, so the agent the hints were started in gets it.
-    let label = start_hints(&mut h, HintAction::Send, left, url);
-    h.type_text(&label);
+    use_hint(&mut h, HintAction::Send, left, url);
 
     h.wait_pane(agent, "the URL in the agent's pane", |screen| {
         screen.contains(url)
@@ -343,8 +339,7 @@ fn selecting_a_hint_in_another_pane_takes_focus_and_copy_mode_there() {
     h.wait_line(url);
     let (left, _) = split_in_two(&mut h);
 
-    let label = start_hints(&mut h, HintAction::Select, left, url);
-    h.type_text(&label);
+    use_hint(&mut h, HintAction::Select, left, url);
     h.wait_until("focus on the pane selected in", |core, _| {
         (core.focused_pane == Some(left)).then_some(())
     });
@@ -374,8 +369,7 @@ fn a_link_hinted_in_another_pane_pastes_its_target_into_the_focused_one() {
     h.type_text("echo pasted=");
 
     // The server resolves the link in the pane showing it; the paste lands in this one.
-    let label = start_hints(&mut h, HintAction::Paste, left, "docs-link");
-    h.type_text(&label);
+    use_hint(&mut h, HintAction::Paste, left, "docs-link");
     wait_toast(&mut h, "Pasted hint");
 
     h.type_text("\n");
@@ -393,8 +387,7 @@ fn a_hint_in_another_pane_pastes_into_the_focused_one() {
     h.type_text("echo pasted=");
 
     // Hints cover the window by default, so the URL in the unfocused pane gets a label.
-    let label = start_hints(&mut h, HintAction::Paste, left, url);
-    h.type_text(&label);
+    use_hint(&mut h, HintAction::Paste, left, url);
     h.wait_until("hints to close", |core, _| {
         core.copy_mode.is_none().then_some(())
     });
@@ -430,6 +423,56 @@ fn a_flash_jump_into_another_pane_takes_focus_and_copy_mode_there() {
         .expect("copy mode after the jump");
     assert_eq!((cm.pane, cm.cursor.1), (left, col));
     assert!(cm.flash.is_none(), "the jump ends the flash prompt");
+}
+
+#[test]
+fn copy_mode_o_opens_what_a_flash_jump_landed_on() {
+    let mut h = Harness::start("copy_mode_o_opens_what_a_flash_jump_landed_on");
+    h.edit_config("[open]\ndefault_file = { use = \"yank\" }\n");
+    let dir = dir_with_nested("open-under-cursor", "marker");
+    std::fs::write(dir.join("zqfile.md"), "").expect("a file");
+    h.type_text(&format!("cd {} && clear && ls -1\n", dir.display()));
+    h.wait_line("zqfile.md");
+    h.wait_prompt();
+
+    let jump = |h: &mut Harness, query: &str| {
+        h.key("ctrl+shift+space");
+        h.type_text(query);
+        let label = h.wait_until("a jump label", |core, _| {
+            let targets = &core.copy_mode.as_ref()?.flash.as_ref()?.targets;
+            targets.last().map(|t| t.label.clone())
+        });
+        h.type_text(&label);
+        let cm = h.core().copy_mode.as_ref().expect("copy mode");
+        assert!(cm.flash.is_none(), "the jump is done");
+    };
+
+    // The jump lands inside a bare file name, which no hint is on.
+    jump(&mut h, "file.md");
+    h.type_text("o");
+    let path = dir.join("zqfile.md").display().to_string();
+    h.wait_until("the file opened by its rule", |_, effects| {
+        clipboard_sets(effects)
+            .iter()
+            .any(|text| text.starts_with(&path))
+            .then_some(())
+    });
+    assert!(h.core().copy_mode.is_none(), "opening ends copy mode");
+
+    // With a selection `o` still goes to its other end, as in vi.
+    jump(&mut h, "zqf");
+    h.type_text("vllo");
+    let cm = h.core().copy_mode.as_ref().expect("copy mode");
+    let anchor = cm.visual.expect("a selection").anchor;
+    assert_eq!(anchor, (cm.cursor.0, cm.cursor.1 + 2));
+
+    // Nothing there: it says so and stays.
+    h.key("escape");
+    h.type_text("$l");
+    h.type_text("o");
+    wait_toast(&mut h, "Nothing to open");
+    assert!(h.core().copy_mode.is_some());
+    std::fs::remove_dir_all(&dir).expect("remove the temp dir");
 }
 
 #[test]
@@ -1364,8 +1407,7 @@ fn a_link_to_a_pane_goes_to_it_in_another_tab_or_session() {
     let link = format!("iskra://pane/{}", second.0);
     h.type_text(&format!("echo {link}\n"));
     h.wait_line(&link);
-    let label = start_hints(&mut h, HintAction::Open, first, &link);
-    h.type_text(&label);
+    use_hint(&mut h, HintAction::Open, first, &link);
     h.wait_until("the second tab's pane", |core, _| {
         (core.focused_pane == Some(second)).then_some(())
     });
@@ -1412,15 +1454,14 @@ fn a_link_the_desktop_cannot_have_or_does_not_open_ends_on_the_clipboard() {
         "printf '\\033]8;;{app_link_2}\\033\\\\%s\\033]8;;\\033\\\\\\n' another-app-link\n"
     ));
     h.wait_line("another-app-link");
-    let label = start_hints(&mut h, HintAction::Open, pane, "another-app-link");
-    h.type_text(&label);
+    use_hint(&mut h, HintAction::Open, pane, "another-app-link");
     h.wait_until("the hinted app link on the clipboard", |_, effects| {
         clipboard_sets(effects).contains(&app_link_2).then_some(())
     });
 
-    let label = start_hints(&mut h, HintAction::Open, pane, "a-bad-link");
+    pick_hint(&mut h, pane, "a-bad-link");
     h.core_mut().toast = None;
-    h.type_text(&label);
+    h.type_text("o");
     wait_toast_saying(&mut h, "Not opened", "no blanks");
     assert!(
         !clipboard_sets(h.effects()).contains(&bad_link),
@@ -1430,8 +1471,7 @@ fn a_link_the_desktop_cannot_have_or_does_not_open_ends_on_the_clipboard() {
     let ssh_link = "ssh://host/repo";
     h.type_text(&format!("echo {ssh_link}\n"));
     h.wait_line(ssh_link);
-    let label = start_hints(&mut h, HintAction::Open, pane, ssh_link);
-    h.type_text(&label);
+    use_hint(&mut h, HintAction::Open, pane, ssh_link);
     h.wait_until("the hinted ssh link on the clipboard", |_, effects| {
         clipboard_sets(effects).contains(&ssh_link).then_some(())
     });
@@ -11310,8 +11350,7 @@ fn hint_open_falls_back_to_pane_open_rpc_when_no_neovim_is_present() {
     h.type_text(&format!("echo {hint_text}\n"));
     h.wait_line(&hint_text);
 
-    let label = start_hints(&mut h, HintAction::Open, shell_pane, &hint_text);
-    h.type_text(&label);
+    use_hint(&mut h, HintAction::Open, shell_pane, &hint_text);
 
     wait_toast(&mut h, "Opened in editor");
     h.wait_until("focus moved to rpc editor pane", |core, _| {
@@ -11453,13 +11492,15 @@ fn clicks_hints_lua_openers_and_iskra_open_follow_the_open_rules() {
     });
 
     // Hint OPEN: a Lua opener takes `.log` files...
-    let label = start_hints(&mut h, HintAction::Open, shell, "./app.log");
+    let label = start_hints(&mut h, shell, "./app.log");
     h.type_in_program(&label);
+    h.type_in_program("o");
     wait_toast_saying(&mut h, "Lua opened", &format!("app.log from {}", shell.0));
 
     // ...unless it declines, and the default, the editor, has it at its line.
-    let label = start_hints(&mut h, HintAction::Open, shell, "./skip.log:7");
+    let label = start_hints(&mut h, shell, "./skip.log:7");
     h.type_in_program(&label);
+    h.type_in_program("o");
     let editor = h.wait_until("the editor below", |core, _| {
         let layout = core.layout.as_ref()?;
         let p = layout

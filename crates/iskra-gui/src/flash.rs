@@ -8,7 +8,7 @@
 //!   that immediately follows a match so continuing to type never collides with jumping.
 //! - **GPU Hints:** Instant structured pattern detection (URLs, Nix SRI hashes, `/nix/store/`
 //!   paths, file paths with `:line[:col]`, UUIDs, IPv4, git SHAs, emails) with 1- or 2-char
-//!   home-row labels and live `Tab`-cycled actions (`YANK` / `PASTE` / `OPEN` / `SELECT`).
+//!   home-row labels. Picking one asks for the [`HintAction`], one more key.
 //!   A line the terminal soft-wrapped is scanned as one, so a token that goes over the pane's
 //!   edge is one target with all of its text.
 
@@ -45,24 +45,29 @@ pub enum HintAction {
 }
 
 impl HintAction {
-    pub fn cycle_next(self) -> Self {
+    /// In the order the menu offers them.
+    pub const ALL: [Self; 5] = [
+        Self::Yank,
+        Self::Paste,
+        Self::Open,
+        Self::Send,
+        Self::Select,
+    ];
+
+    /// The key that carries the action out on a picked target: what Copy Mode uses for the same
+    /// thing, where it has a key for it.
+    pub fn key(self) -> char {
         match self {
-            Self::Yank => Self::Paste,
-            Self::Paste => Self::Open,
-            Self::Open => Self::Send,
-            Self::Send => Self::Select,
-            Self::Select => Self::Yank,
+            Self::Yank => 'y',
+            Self::Paste => 'p',
+            Self::Open => 'o',
+            Self::Send => 'a',
+            Self::Select => 'v',
         }
     }
 
-    pub fn cycle_prev(self) -> Self {
-        match self {
-            Self::Yank => Self::Select,
-            Self::Paste => Self::Yank,
-            Self::Open => Self::Paste,
-            Self::Send => Self::Open,
-            Self::Select => Self::Send,
-        }
+    pub fn from_key(key: char) -> Option<Self> {
+        Self::ALL.into_iter().find(|action| action.key() == key)
     }
 
     pub fn label(self) -> &'static str {
@@ -94,7 +99,8 @@ pub enum FlashMode {
     /// Incremental `flash.nvim`-style character search with live jump labels.
     Search,
     /// Structured token hints (`tmux-thumbs` / `flash` token select).
-    Hints { action: HintAction },
+    /// `action` is carried out on the picked target; with `None`, the pick asks for one.
+    Hints { action: Option<HintAction> },
 }
 
 /// One pane a session labels: its viewport, and the spot its targets are ranked from.
@@ -191,10 +197,11 @@ fn span_cols_on_row(start: (u16, u16), end: (u16, u16), row: u16, cols: u16) -> 
 pub enum FlashOutcome {
     /// State updated; redraw overlay.
     Continue,
-    /// User picked a target via its label or `Enter`.
+    /// User picked a target via its label or `Enter`, and for a hint what to do with it
+    /// (`None`: a flash jump).
     Picked {
         target: FlashTarget,
-        mode: FlashMode,
+        action: Option<HintAction>,
     },
     /// User cancelled with `Esc`.
     Cancelled,
@@ -206,6 +213,8 @@ pub struct FlashSession {
     pub query: String,
     /// For 2-char Hint labels, stores the first typed prefix char.
     pub label_prefix: Option<char>,
+    /// The hint target whose action is being asked for. The next key is a [`HintAction::key`].
+    pub picked: Option<FlashTarget>,
     /// Whether the session labels only the pane it started in or every visible pane. Whoever
     /// drives the session passes the views to match.
     pub scope: FlashScope,
@@ -220,7 +229,11 @@ impl FlashSession {
         Self::new(FlashMode::Search, views, scope)
     }
 
-    pub fn new_hints(views: &[FlashView<'_>], scope: FlashScope, action: HintAction) -> Self {
+    pub fn new_hints(
+        views: &[FlashView<'_>],
+        scope: FlashScope,
+        action: Option<HintAction>,
+    ) -> Self {
         Self::new(FlashMode::Hints { action }, views, scope)
     }
 
@@ -229,6 +242,7 @@ impl FlashSession {
             mode,
             query: String::new(),
             label_prefix: None,
+            picked: None,
             scope,
             panes: Vec::new(),
             targets: Vec::new(),
@@ -242,6 +256,43 @@ impl FlashSession {
     pub fn refresh(&mut self, views: &[FlashView<'_>]) {
         let shown = std::mem::take(&mut self.targets);
         self.find_targets(views, &shown);
+        // A program that redraws itself may move the picked text: follow it. When it is gone there
+        // is nothing to act on, and the labels come back.
+        self.picked = self.picked.take().and_then(|picked| {
+            self.targets
+                .iter()
+                .filter(|t| {
+                    (t.pane, t.hint_kind, &t.text) == (picked.pane, picked.hint_kind, &picked.text)
+                })
+                .min_by_key(|t| distance_score((picked.row, picked.start_col), t.row, t.start_col))
+                .cloned()
+        });
+    }
+
+    /// Whether `target` is still in play: the picked one alone, or those the typed prefix leaves.
+    pub fn is_lit(&self, target: &FlashTarget) -> bool {
+        match &self.picked {
+            Some(picked) => picked.is_at_the_place_of(target),
+            None => self
+                .label_prefix
+                .is_none_or(|prefix| target.label.starts_with(prefix)),
+        }
+    }
+
+    /// `target` was chosen: done, unless it is a hint whose action is still to be asked for.
+    fn pick(&mut self, target: FlashTarget) -> FlashOutcome {
+        match self.mode {
+            FlashMode::Hints { action: None } => {
+                self.label_prefix = None;
+                self.picked = Some(target);
+                FlashOutcome::Continue
+            }
+            FlashMode::Hints { action } => FlashOutcome::Picked { target, action },
+            FlashMode::Search => FlashOutcome::Picked {
+                target,
+                action: None,
+            },
+        }
     }
 
     /// Find the targets for a new query or scope, with new labels.
@@ -270,24 +321,6 @@ impl FlashSession {
         }
     }
 
-    pub fn cycle_hint_action(&mut self) -> bool {
-        if let FlashMode::Hints { ref mut action } = self.mode {
-            *action = action.cycle_next();
-            true
-        } else {
-            false
-        }
-    }
-
-    pub fn cycle_hint_action_prev(&mut self) -> bool {
-        if let FlashMode::Hints { ref mut action } = self.mode {
-            *action = action.cycle_prev();
-            true
-        } else {
-            false
-        }
-    }
-
     pub fn handle_backspace(&mut self, views: &[FlashView<'_>]) -> FlashOutcome {
         match self.mode {
             FlashMode::Search => {
@@ -297,7 +330,7 @@ impl FlashSession {
                 FlashOutcome::Continue
             }
             FlashMode::Hints { .. } => {
-                if self.label_prefix.take().is_some() {
+                if self.picked.take().is_some() || self.label_prefix.take().is_some() {
                     FlashOutcome::Continue
                 } else {
                     FlashOutcome::Cancelled
@@ -306,15 +339,13 @@ impl FlashSession {
         }
     }
 
-    pub fn handle_enter(&self) -> FlashOutcome {
-        let lit = |t: &&FlashTarget| self.label_prefix.is_none_or(|p| t.label.starts_with(p));
-        if let Some(first) = self.targets.iter().find(lit) {
-            FlashOutcome::Picked {
-                target: first.clone(),
-                mode: self.mode,
-            }
-        } else {
-            FlashOutcome::Cancelled
+    pub fn handle_enter(&mut self) -> FlashOutcome {
+        if self.picked.is_some() {
+            return FlashOutcome::Continue;
+        }
+        match self.targets.iter().find(|t| self.is_lit(t)).cloned() {
+            Some(first) => self.pick(first),
+            None => FlashOutcome::Cancelled,
         }
     }
 
@@ -330,11 +361,9 @@ impl FlashSession {
                         .targets
                         .iter()
                         .find(|t| t.label.len() == 1 && t.label.starts_with(ch))
+                        .cloned()
                 {
-                    return FlashOutcome::Picked {
-                        target: target.clone(),
-                        mode: self.mode,
-                    };
+                    return self.pick(target);
                 }
                 self.query.push(ch);
                 self.recompute(views);
@@ -342,15 +371,21 @@ impl FlashSession {
             }
             FlashMode::Hints { .. } => {
                 let lower = ch.to_ascii_lowercase();
+                if let Some(target) = &self.picked {
+                    return match HintAction::from_key(lower) {
+                        Some(action) => FlashOutcome::Picked {
+                            target: target.clone(),
+                            action: Some(action),
+                        },
+                        None => FlashOutcome::Continue,
+                    };
+                }
                 if let Some(pfx) = self.label_prefix {
                     let mut full = String::with_capacity(2);
                     full.push(pfx);
                     full.push(lower);
-                    if let Some(target) = self.targets.iter().find(|t| t.label == full) {
-                        return FlashOutcome::Picked {
-                            target: target.clone(),
-                            mode: self.mode,
-                        };
+                    if let Some(target) = self.targets.iter().find(|t| t.label == full).cloned() {
+                        return self.pick(target);
                     }
                     self.label_prefix = None;
                     return FlashOutcome::Continue;
@@ -360,11 +395,9 @@ impl FlashSession {
                     .targets
                     .iter()
                     .find(|t| t.label.len() == 1 && t.label.starts_with(lower))
+                    .cloned()
                 {
-                    return FlashOutcome::Picked {
-                        target: target.clone(),
-                        mode: self.mode,
-                    };
+                    return self.pick(target);
                 }
                 // Check if `lower` is the prefix of any 2-char label.
                 if self
@@ -767,6 +800,36 @@ pub fn plain_path_at(frame: &Frame, row: u16, col: u16) -> Option<(u16, u16, Str
     })
 }
 
+/// What there is to open at the view's origin: the target hints would label there, or else the
+/// plain word, which may name a file as `README.md` does. Hints leave such words out, since most
+/// are not files; here the user points at one.
+pub fn open_target_at(view: &FlashView<'_>) -> Option<FlashTarget> {
+    let (row, col) = view.origin;
+    let covers = |t: &FlashTarget| {
+        t.cols_on_row(row, view.frame.cols)
+            .is_some_and(|(first, last)| (first..=last).contains(&col))
+    };
+    if let Some(target) = scan_hint_targets(view).into_iter().find(covers) {
+        return Some(target);
+    }
+    let (start_col, end_col, text) = token_at(view.frame, row, col, |text| {
+        words(text)
+            .map(|(start, end)| (start, start + location_len(&text[start..end])))
+            .collect()
+    })?;
+    Some(FlashTarget {
+        pane: view.pane,
+        row,
+        start_col,
+        end_row: row,
+        end_col,
+        label_col: start_col,
+        label: String::new(),
+        text,
+        hint_kind: Some(HintKind::Path),
+    })
+}
+
 /// The token covering `(row, col)` among those `scan` finds, as byte ranges, in the line there:
 /// its columns on `row`, and its text, whole.
 fn token_at(
@@ -1021,23 +1084,7 @@ fn scan_row_hints(line: &str) -> Vec<(usize, usize, HintKind)> {
     }
 
     // 4. Token-based detectors (UUID, Path, Email, IPv4, Git SHA)
-    let mut i = 0usize;
-    while i < bytes.len() {
-        while i < bytes.len() && is_token_delim(bytes[i]) {
-            i += 1;
-        }
-        let raw_start = i;
-        while i < bytes.len() && !is_token_delim(bytes[i]) {
-            i += 1;
-        }
-        let raw_end = i;
-        if raw_start >= raw_end {
-            continue;
-        }
-        let (start, end) = strip_wrappers(bytes, raw_start, raw_end);
-        if start >= end {
-            continue;
-        }
+    for (start, end) in words(line) {
         let tok = &line[start..end];
         let location = &tok[..location_len(tok)];
 
@@ -1069,6 +1116,19 @@ fn scan_row_hints(line: &str) -> Vec<(usize, usize, HintKind)> {
     }
     accepted.sort_by_key(|&(s, _, _)| s);
     accepted
+}
+
+/// The words of `line` as byte ranges, without the punctuation around them.
+fn words(line: &str) -> impl Iterator<Item = (usize, usize)> + '_ {
+    let bytes = line.as_bytes();
+    let mut at = 0usize;
+    std::iter::from_fn(move || {
+        let start = at + bytes[at..].iter().position(|&b| !is_token_delim(b))?;
+        let len = bytes[start..].iter().position(|&b| is_token_delim(b));
+        at = len.map_or(bytes.len(), |len| start + len);
+        Some(strip_wrappers(bytes, start, at))
+    })
+    .filter(|(start, end)| start < end)
 }
 
 fn is_url_char(c: char) -> bool {
@@ -1281,18 +1341,6 @@ mod tests {
     use iskra_config::open::{Builtin, OpenAction};
     use iskra_vt::{CellText, Rgb};
 
-    #[test]
-    fn hint_actions_cycle_through_send() {
-        let mut a = HintAction::Yank;
-        let mut seen = vec![a.label()];
-        for _ in 0..4 {
-            a = a.cycle_next();
-            seen.push(a.label());
-        }
-        assert_eq!(seen, ["YANK", "PASTE", "OPEN", "SEND", "SELECT"]);
-        assert_eq!(a.cycle_next(), HintAction::Yank);
-    }
-
     /// `frame` as the only pane of a session, ranked from its top-left corner.
     fn one_pane(frame: &Frame) -> [FlashView<'_>; 1] {
         [FlashView {
@@ -1416,8 +1464,7 @@ mod tests {
         };
         let before = frame_from_lines(&["/a/one.rs", "/b/two.rs", "", ""], 20);
         let after = frame_from_lines(&["/a/one.rs", "/b/two.rs", "/c/three.rs", "/d/4.rs"], 20);
-        let mut hints =
-            FlashSession::new_hints(&one_pane(&before), FlashScope::Pane, HintAction::Yank);
+        let mut hints = FlashSession::new_hints(&one_pane(&before), FlashScope::Pane, None);
         let shown = hints.targets.clone();
         hints.refresh(&one_pane(&after));
         assert_eq!(hints.targets.len(), 4);
@@ -1553,7 +1600,7 @@ mod tests {
         let refs: Vec<&str> = lines.iter().map(String::as_str).collect();
         let frame = frame_from_lines(&refs, 40);
         let views = one_pane(&frame);
-        let mut sess = FlashSession::new_hints(&views, FlashScope::Pane, HintAction::Yank);
+        let mut sess = FlashSession::new_hints(&views, FlashScope::Pane, None);
         let typed = sess
             .targets
             .iter()
@@ -1565,10 +1612,92 @@ mod tests {
             sess.handle_char(typed, &views),
             FlashOutcome::Continue
         ));
-        let FlashOutcome::Picked { target, .. } = sess.handle_enter() else {
-            panic!("nothing picked");
+        assert_eq!(sess.handle_enter(), FlashOutcome::Continue);
+        let picked = sess.picked.as_ref().expect("nothing picked");
+        assert!(picked.label.starts_with(typed), "{}", picked.label);
+    }
+
+    #[test]
+    fn what_is_under_the_cursor_to_open_is_a_hint_target_or_a_plain_word() {
+        let frame = frame_from_lines(
+            &["(README.md:12:3), see src/a.rs:7: https://example.org/x"],
+            60,
+        );
+        let at = |col| {
+            let view = FlashView {
+                pane: PaneId(1),
+                frame: &frame,
+                origin: (0, col),
+            };
+            open_target_at(&view).map(|t| (t.text, t.hint_kind))
         };
-        assert!(target.label.starts_with(typed), "{}", target.label);
+        let path = |text: &str| Some((text.to_string(), Some(HintKind::Path)));
+        assert_eq!(at(0), None, "a bracket");
+        assert_eq!(at(1), path("README.md:12:3"));
+        assert_eq!(at(14), path("README.md:12:3"));
+        assert_eq!(at(17), None, "a blank");
+        assert_eq!(at(24), path("src/a.rs:7"));
+        assert_eq!(
+            at(45),
+            Some(("https://example.org/x".to_string(), Some(HintKind::Url)))
+        );
+    }
+
+    #[test]
+    fn a_picked_hint_waits_for_the_key_of_an_action() {
+        let frame = frame_from_lines(&["/a/one.rs", "/b/two.rs"], 20);
+        let views = one_pane(&frame);
+        let mut hints = FlashSession::new_hints(&views, FlashScope::Pane, None);
+        let second = hints.targets[1].clone();
+        let label = second.label.chars().next().unwrap();
+        let lit = |hints: &FlashSession| -> Vec<String> {
+            let lit = hints.targets.iter().filter(|t| hints.is_lit(t));
+            lit.map(|t| t.text.clone()).collect()
+        };
+
+        assert_eq!(hints.handle_char(label, &views), FlashOutcome::Continue);
+        assert_eq!(lit(&hints), ["/b/two.rs"]);
+        // Neither a key that is no action nor Enter does anything.
+        assert_eq!(hints.handle_char('x', &views), FlashOutcome::Continue);
+        assert_eq!(hints.handle_enter(), FlashOutcome::Continue);
+        assert_eq!(hints.picked.as_ref(), Some(&second));
+
+        // Backspace goes back to the labels, and from there out.
+        assert_eq!(hints.handle_backspace(&views), FlashOutcome::Continue);
+        assert_eq!(lit(&hints).len(), 2);
+        assert_eq!(
+            hints.clone().handle_backspace(&views),
+            FlashOutcome::Cancelled
+        );
+
+        for action in HintAction::ALL {
+            let mut hints = hints.clone();
+            hints.handle_char(label, &views);
+            assert_eq!(
+                hints.handle_char(action.key(), &views),
+                FlashOutcome::Picked {
+                    target: second.clone(),
+                    action: Some(action),
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn a_picked_hint_follows_its_text_and_is_dropped_with_it() {
+        let before = frame_from_lines(&["/a/one.rs", "/b/two.rs", ""], 20);
+        let moved = frame_from_lines(&["/a/one.rs", "", "/b/two.rs"], 20);
+        let gone = frame_from_lines(&["/a/one.rs", "", ""], 20);
+        let mut hints = FlashSession::new_hints(&one_pane(&before), FlashScope::Pane, None);
+        let label = hints.targets[1].label.chars().next().unwrap();
+        hints.handle_char(label, &one_pane(&before));
+
+        hints.refresh(&one_pane(&moved));
+        let picked = hints.picked.as_ref().expect("still picked");
+        assert_eq!((picked.row, picked.text.as_str()), (2, "/b/two.rs"));
+
+        hints.refresh(&one_pane(&gone));
+        assert_eq!(hints.picked, None);
     }
 
     #[test]
@@ -1842,15 +1971,5 @@ mod tests {
         let path = "crates/a/src/lib.rs:4".to_string();
         assert_eq!(plain_path_at(&frame, 0, 8), Some((4, 13, path.clone())));
         assert_eq!(plain_path_at(&frame, 1, 3), Some((0, 10, path)));
-    }
-
-    #[test]
-    fn hint_actions_cycle_prev_reverses_next() {
-        let mut a = HintAction::Yank;
-        for _ in 0..5 {
-            let next = a.cycle_next();
-            assert_eq!(next.cycle_prev(), a);
-            a = next;
-        }
     }
 }
