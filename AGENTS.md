@@ -24,7 +24,7 @@ cargo run -p iskra-cli -- <verb>             # `iskra` CLI binary
 
 Tests are inline `#[cfg(test)]` modules inside source files; there are no separate `tests/` dirs.
 
-CI (`.github/workflows/ci.yml`) runs `nix flake check` on x86_64- and aarch64-linux and on aarch64-darwin, and pushes what `main` and `v*` tags build to the `iskra` Cachix cache. It does not run `e2e-wayland`, `e2e-mutter` or the bench gate.
+CI (`.github/workflows/ci.yml`) runs `nix flake check` on x86_64- and aarch64-linux and on aarch64-darwin, and pushes what `main` and `v*` tags build to the `iskra` Cachix cache. It also builds the Arch package (below) on x86_64. It does not run `e2e-wayland`, `e2e-mutter` or the bench gate.
 
 ## Testing
 
@@ -37,6 +37,7 @@ CI (`.github/workflows/ci.yml`) runs `nix flake check` on x86_64- and aarch64-li
 - Changes to the Wayland shell (`src/wayland/`: keyboard, clipboard, pointer, window, config watcher) or to `src/shell.rs`, which both shells share, get `nix run .#e2e-wayland`: the real `iskra-gui` under headless sway, driven by `iskra-wlinput`, with screenshots and logs in `target/e2e-wayland/`. Don't drive iskra with `wtype`/`wlrctl`; their synthetic keymaps break shortcuts.
 - Changes to the keyboard there (`src/wayland/keys.rs`, `repeat.rs`, the `KeyboardHandler` in `app.rs`) also get `nix run .#e2e-mutter`: GNOME's compositor repeats held keys itself, which sway does not. Logs in `target/e2e-mutter/`.
 - The AppKit shell (`src/macos/`) has no such smoke. A push to the `macos` branch runs `nix flake check` on a hosted macOS runner (`.github/workflows/macos-check.yml`), which builds it and runs the tests; nothing looks at the window. Keep what can be a plain function out of the Objective-C classes and test it there (`macos/keys.rs` is built for tests on Linux too), and say in the change what was only type-checked. Code that is `cfg(target_os = "macos")` is not compiled by a Linux `cargo build`: macOS CI is what builds and tests it.
+- Changes to what the package installs (`postInstall` in `flake.nix`), to the native libraries it links, or to `packaging/arch/` get `packaging/arch/test.sh` (needs podman or docker): `makepkg` builds the checkout in an `archlinux:base-devel` container against the libraries Arch ships, runs the tests, checks the dependencies with `namcap`, installs the package and runs a session with it. The package and logs land in `target/arch/`.
 
 Benchmarks / perf regression gate (headless, no GPU):
 
@@ -85,5 +86,5 @@ Performance is a primary feature: 0 ms flush on interactive input, 1-in-flight `
 
 - Significant architectural choices get a new ADR in `docs/adr/` (`NNNN-short-kebab-title.md`: Status & Date, Context, Decision, Consequences) — see `docs/adr/README.md`.
 - Work is organized in "slices". Update the docs a feature touches (`architecture.md`, `workflows.md`, `performance.md`) alongside it; the history of what each slice added lives in git, not in the docs.
-- A release bumps `version` in the root `Cargo.toml` (and `Cargo.lock`) in the commit that gets the `vX.Y.Z` tag: `--version`, `$TERM_PROGRAM_VERSION`, XTVERSION and the Nix package all take it from there.
+- A release bumps `version` in the root `Cargo.toml` (and `Cargo.lock`) and `pkgver` in `packaging/arch/PKGBUILD` in the commit that gets the `vX.Y.Z` tag: `--version`, `$TERM_PROGRAM_VERSION`, XTVERSION and the Nix package all take it from there.
 - `contrib/` holds user-facing integrations (Claude Code status hook, the Pi extension in `contrib/pi`, tested with `node --test contrib/pi/test/extension.test.ts`, the Antigravity CLI plugin in `contrib/agy`, Neovim `smart-splits`/`claudecode` glue, the `iskra-tui` plugin in `contrib/tui`, packaged by `nix/tui.nix`) that depend on CLI behavior — keep them in sync with CLI changes.

@@ -1,0 +1,95 @@
+# Maintainer: ghostbuster91 <ghostbuster91 at users dot noreply dot github dot com>
+
+pkgname=iskra
+pkgver=0.3.0
+pkgrel=1
+pkgdesc='GPU terminal for Wayland with a built-in persistent multiplexer'
+arch=(x86_64 aarch64)
+url='https://github.com/ghostbuster91/iskra'
+license=(Apache-2.0)
+depends=(
+  fontconfig
+  glibc
+  libgcc
+  libghostty-vt
+  libglvnd
+  libxkbcommon
+  sqlite
+  vulkan-icd-loader
+  wayland
+  zstd
+)
+makedepends=(cargo)
+checkdepends=(
+  direnv
+  git
+  jq
+  neovim
+  nodejs
+  procps-ng
+  ttf-dejavu
+  util-linux
+  zsh
+)
+optdepends=(
+  'zsh: shell integration (prompt marks, working directory, completion)'
+  'neovim: the editor integration in /usr/share/iskra/nvim'
+  'jq: the hook of the Antigravity CLI plugin'
+)
+# The Lua that `mlua` carries is built by `cc` with makepkg's CFLAGS. With `-flto` its objects
+# hold only GCC's intermediate code, which the linker rustc uses cannot read.
+options=(!lto)
+source=("$pkgname-$pkgver.tar.gz::$url/archive/refs/tags/v$pkgver.tar.gz")
+sha256sums=('SKIP')
+
+prepare() {
+  cd "$pkgname-$pkgver"
+  export RUSTUP_TOOLCHAIN=stable
+  cargo fetch --locked --target "$(rustc --print host-tuple)"
+}
+
+build() {
+  cd "$pkgname-$pkgver"
+  export RUSTUP_TOOLCHAIN=stable
+  export CARGO_TARGET_DIR=target
+  # zstd from the system instead of the copy `zstd-sys` carries.
+  export ZSTD_SYS_USE_PKG_CONFIG=1
+  cargo build --frozen --release -p iskra-gui -p iskra-server -p iskra-cli
+}
+
+check() {
+  cd "$pkgname-$pkgver"
+  export RUSTUP_TOOLCHAIN=stable
+  export CARGO_TARGET_DIR=target
+  export ZSTD_SYS_USE_PKG_CONFIG=1
+  cargo test --frozen --release --workspace
+}
+
+package() {
+  cd "$pkgname-$pkgver"
+  local share="$pkgdir/usr/share/iskra"
+
+  install -Dm755 -t "$pkgdir/usr/bin" target/release/{iskra,iskra-gui,iskra-server}
+  install -Dm644 -t "$pkgdir/usr/share/applications" contrib/linux/iskra.desktop
+
+  install -Dm644 -t "$pkgdir/usr/share/zsh/plugins/iskra" contrib/shell/iskra.plugin.zsh
+  install -Dm644 -t "$pkgdir/usr/share/zsh/site-functions" contrib/shell/site-functions/_iskra
+
+  install -Dm644 -t "$share/nvim" contrib/nvim/*.lua
+  install -Dm644 -t "$share/yazi/iskra.yazi" contrib/yazi/iskra.yazi/main.lua
+  install -Dm644 -t "$share/lua" contrib/lua/iskra.meta.lua
+  install -Dm644 -t "$share/shaders" contrib/shaders/*
+
+  cp -r contrib/claude-plugin "$share/claude-plugin"
+
+  install -d "$share/pi-extension"
+  cp -rL contrib/pi/{package.json,index.ts,iskra.ts,pane.ts,skills} "$share/pi-extension/"
+
+  # agy loads a plugin through its `hooks.json` and runs the hook from where that file is linked,
+  # so the hook is named by its full path.
+  install -d "$share/agy-plugin"
+  cp -r contrib/agy/{plugin.json,hooks.json,hooks} "$share/agy-plugin/"
+  sed -i 's|\./hooks/|/usr/share/iskra/agy-plugin/hooks/|' "$share/agy-plugin/hooks.json"
+
+  install -Dm644 -t "$pkgdir/usr/share/doc/$pkgname" README.md docs/*.md
+}

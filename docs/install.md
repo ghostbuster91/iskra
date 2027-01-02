@@ -86,6 +86,19 @@ cargo build --release --workspace
 
 The binaries land in `target/release/`. Run them from the dev shell, which provides the `LD_LIBRARY_PATH` the GUI needs. Nix is the primary supported build environment; building without Nix requires Rust (edition 2024), `pkg-config`, `libghostty-vt` 1.1 or a later 1.x (the build refuses any other), and development libraries for SQLite, zstd, Wayland, `xkbcommon`, Vulkan, Fontconfig, FreeType, and HarfBuzz.
 
+## Arch Linux
+
+`packaging/arch/PKGBUILD` builds a package of the release it is tagged with against the `libghostty-vt` of Arch's `extra` repository. It works for releases after 0.3.0, the first that build with `libghostty-vt` 1.1. In a checkout of the release's tag:
+
+```sh
+cd packaging/arch
+makepkg -si
+```
+
+The package installs `iskra`, `iskra-gui` and `iskra-server`, a desktop entry, and the [integrations](#integrations) below under `/usr/share/iskra/` (the zsh plugin and completion under `/usr/share/zsh/`). It uses the system's GPU drivers.
+
+`packaging/arch/test.sh` builds that package from a checkout in an `archlinux:base-devel` container (podman or docker), runs the tests, and installs it there.
+
 ## Integrations
 
 The integrations are shipped in `contrib/` and installed into the `iskra` Nix package (`$out/share/zsh/plugins/iskra/`, `$out/share/iskra/claude-plugin/`, `$out/share/iskra/pi-extension/`, `$out/share/iskra/agy-plugin/`, `$out/share/iskra/nvim/`, `$out/share/iskra/shaders/`). Full details and manual hook configs live in [docs/workflows.md](workflows.md).
