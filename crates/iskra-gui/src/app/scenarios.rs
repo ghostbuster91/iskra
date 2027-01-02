@@ -7095,6 +7095,9 @@ fn a_history_search_without_a_match_goes_on_to_the_next_scope() {
     h.type_text("elsewhere");
     wait_history(&mut h, &["echo elsewhere"]);
     searched(&mut h, "session");
+    let widened = history_search(h.core()).expect("the search");
+    assert!(widened.widened());
+    assert_eq!(widened.counts(), "1 · none in project");
 
     // Nothing anywhere: still the project, which is searched first for the next letters, too.
     h.type_text("zzz");

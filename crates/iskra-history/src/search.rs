@@ -97,14 +97,17 @@ impl History {
             .position(|c| c.query.same_runs(query));
         let candidates = match kept {
             Some(at) => self.candidates.remove(at),
-            None => Candidates {
-                query: query.clone(),
-                version,
-                list: self.candidates(query)?,
-            },
+            None => {
+                // Free the oldest before reading another so memory never peaks past KEPT_SCOPES.
+                self.candidates.truncate(KEPT_SCOPES - 1);
+                Candidates {
+                    query: query.clone(),
+                    version,
+                    list: self.candidates(query)?,
+                }
+            }
         };
-        // The one searched last is the first, and the last one makes room.
-        self.candidates.truncate(KEPT_SCOPES - 1);
+        // The one searched last is the first.
         self.candidates.insert(0, candidates);
         let candidates = &self.candidates[0];
         let pattern = Pattern::new(&query.words);

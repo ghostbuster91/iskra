@@ -214,8 +214,8 @@
 ---@field keys? iskra.HistoryKeys
 
 ---@class iskra.HistoryKeys Keys of the search, one or several for each.
----@field scope? string|string[] The next scope. Default { "ctrl+r", "tab" }.
----@field prev_scope? string|string[] The previous scope. Default { "ctrl+shift+r", "shift+tab" }.
+---@field scope? string|string[] The next scope. Default { "tab", "ctrl+r" }.
+---@field prev_scope? string|string[] The previous scope. Default { "shift+tab", "ctrl+shift+r" }.
 ---@field failed? string|string[] Only what failed. Default "alt+f".
 ---@field every_run? string|string[] Every run, or one row for each command. Default "alt+e".
 ---@field split? string|string[] Open a split in the directory it ran in. Default "alt+s".

@@ -226,7 +226,7 @@ return {
     -- default_dir = "~/workspace",
   },
 
-  -- Read by the daemon; `scope` and `keys` by the window.
+  -- Read by the daemon; `scope`, `widen_scope` and `keys` by the window.
   history = {
     -- Record the commands typed in zsh. One typed with a space in front never is.
     enabled = true,
@@ -236,8 +236,8 @@ return {
     scope = "project",
     widen_scope = true,
     keys = {
-      scope = { "ctrl+r", "tab" },
-      prev_scope = { "ctrl+shift+r", "shift+tab" },
+      scope = { "tab", "ctrl+r" },
+      prev_scope = { "shift+tab", "ctrl+shift+r" },
       failed = "alt+f",
       every_run = "alt+e",
       split = "alt+s",

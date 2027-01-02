@@ -2417,7 +2417,7 @@ impl GpuRenderer {
 
         let mut y = card_y + 12.0;
         text.shape_label("History", (left, y), true, colors.overlay_title_fg, glyphs);
-        let counts = search.counts();
+        let counts = cut_to_cells(&search.counts(), max_cols.saturating_sub(9));
         let counts_x = right - text.measure_label(&counts, false);
         text.shape_label(
             &counts,
@@ -2438,9 +2438,14 @@ impl GpuRenderer {
             names <= max_cols + 3
         };
         let cols = (6..=30).rev().find(fits).unwrap_or(6);
+        let active_scope_color = if search.widened() {
+            colors.leader_bg
+        } else {
+            colors.active_border
+        };
         for (label, searched) in scopes {
             let color = if searched {
-                colors.active_border
+                active_scope_color
             } else {
                 colors.overlay_muted_fg
             };

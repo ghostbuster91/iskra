@@ -84,8 +84,8 @@ widen_scope = true                        # nothing matches there: go on to the 
 
 [history.keys]                            # in that search; one key or an array of them
 # read by the window
-scope = ["ctrl+r", "tab"]                 # next scope
-prev_scope = ["ctrl+shift+r", "shift+tab"]  # previous scope
+scope = ["tab", "ctrl+r"]                 # next scope
+prev_scope = ["shift+tab", "ctrl+shift+r"]  # previous scope
 failed = "alt+f"                          # only what failed
 every_run = "alt+e"                       # every run, or one row for the same text
 split = "alt+s"                           # a split where it ran, with the command on its prompt

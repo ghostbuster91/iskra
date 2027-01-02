@@ -752,8 +752,8 @@ impl Default for HistorySearchConfig {
             scope: HistoryScope::Project,
             widen_scope: true,
             keys: HistoryKeys {
-                scope: vec![chord(true, false, "r"), chord(false, false, "tab")],
-                prev_scope: vec![chord(true, true, "r"), chord(false, true, "tab")],
+                scope: vec![chord(false, false, "tab"), chord(true, false, "r")],
+                prev_scope: vec![chord(false, true, "tab"), chord(true, true, "r")],
                 failed: alt("f"),
                 every_run: alt("e"),
                 split: alt("s"),
@@ -3559,10 +3559,10 @@ R = "set_session_cwd"
             "on by default"
         );
         assert_eq!(chord_labels(&keys.failed), ["Ctrl+x"]);
-        assert_eq!(chord_labels(&keys.scope), ["Ctrl+r", "Tab"]);
+        assert_eq!(chord_labels(&keys.scope), ["Tab", "Ctrl+r"]);
         assert_eq!(
             chord_labels(&keys.prev_scope),
-            ["Ctrl+Shift+r", "Shift+Tab"]
+            ["Shift+Tab", "Ctrl+Shift+r"]
         );
         assert_eq!(back.history.ignore, ["*--password*"]);
         assert!(Config::default().history.enabled, "on by default");

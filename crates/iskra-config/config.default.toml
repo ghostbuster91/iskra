@@ -348,8 +348,8 @@ widen_scope = true
 # Read by the window.
 # In that search, for the selected command and the list. `scope` goes to the next scope and
 # `prev_scope` back. `delete` takes two presses. Each takes one key or several.
-scope = ["ctrl+r", "tab"]
-prev_scope = ["ctrl+shift+r", "shift+tab"]
+scope = ["tab", "ctrl+r"]
+prev_scope = ["shift+tab", "ctrl+shift+r"]
 failed = "alt+f"
 every_run = "alt+e"
 split = "alt+s"

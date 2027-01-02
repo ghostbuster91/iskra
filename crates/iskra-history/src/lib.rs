@@ -151,7 +151,7 @@ pub struct History {
     /// The file, by device and inode.
     path: PathBuf,
     file: (u64, u64),
-    /// Of the last search.
+    /// Of the last searches.
     candidates: Vec<search::Candidates>,
     /// Something was deleted since the database was written anew.
     deleted: bool,
@@ -568,16 +568,20 @@ mod tests {
             (Scope::Project("/src/app".to_string()), 1),
             (Scope::Dir("/src".to_string()), 2),
             (Scope::Session("work".to_string()), 2),
-            (Scope::Session("other".to_string()), 0),
             (Scope::Everything, 2),
         ];
-        let found = |history: &mut History| -> Vec<usize> {
-            let searches = scopes.iter().map(|(scope, _)| Query {
+        let fifth = Scope::Session("other".to_string());
+        let count_in = |history: &mut History, scope: &Scope| -> usize {
+            let query = Query {
                 scope: scope.clone(),
                 ..every_run()
-            });
-            searches
-                .map(|query| history.search(&query, 0).expect("search").found.len())
+            };
+            history.search(&query, 0).expect("search").found.len()
+        };
+        let found = |history: &mut History| -> Vec<usize> {
+            scopes
+                .iter()
+                .map(|(scope, _)| count_in(history, scope))
                 .collect()
         };
         for times in 1..=2 {
@@ -586,9 +590,13 @@ mod tests {
             let want: Vec<usize> = scopes.iter().map(|(_, runs)| runs * times).collect();
             assert_eq!(found(&mut history), want);
             assert_eq!(found(&mut history), want, "from what was kept");
+            // A fifth scope evicts the oldest one; searching again still sees the right runs.
+            assert_eq!(count_in(&mut history, &fifth), 0);
+            assert_eq!(found(&mut history), want, "read again");
         }
         history.delete("ls").expect("delete");
-        assert_eq!(found(&mut history), [0; 5]);
+        assert_eq!(found(&mut history), [0; 4]);
+        assert_eq!(count_in(&mut history, &fifth), 0);
     }
 
     #[test]

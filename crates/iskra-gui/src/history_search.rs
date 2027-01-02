@@ -264,9 +264,12 @@ impl HistorySearch {
         part.answered = Some(asked);
         part.found = found.unwrap_or_else(|e| {
             self.notice = Some(e);
-            self.take_first = false;
-            // Whether there is a match is not known.
-            self.widens = false;
+            // One about earlier words says nothing about those that are asked for next.
+            if asked == self.question {
+                self.take_first = false;
+                // Whether there is a match is not known.
+                self.widens = false;
+            }
             Vec::new()
         });
         // What another host sends is not checked by anybody else. The shell would take only the
@@ -279,21 +282,32 @@ impl HistorySearch {
     /// List what is found by now, or go on to the next scope if that is nothing. The old rows stay
     /// until a scope has a match, so the list does not blink on the way.
     fn settle(&mut self) {
-        let no_match = self.is_current() && self.parts.iter().all(|p| p.found.is_empty());
-        if self.widens && no_match {
-            let at = self.scopes.iter().position(|s| *s == self.asking);
-            let next = at.and_then(|at| self.scopes.get(at + 1));
-            // What is typed goes to other hosts only when the user has chosen that scope.
-            if let Some(&next) = next.filter(|next| **next != HistoryScope::AllHosts) {
+        let all_empty = !self.parts.is_empty() && self.parts.iter().all(|p| p.found.is_empty());
+        if self.widens && all_empty {
+            let next = self.next_widened_scope();
+            if !self.is_current() {
+                if next.is_some() {
+                    return;
+                }
+            } else if let Some(next) = next {
                 self.asking = next;
                 self.question.view += 1;
                 return;
+            } else {
+                // No scope has one, so it stays where it was.
+                self.asking = self.chosen;
             }
-            // No scope has one, so it stays where it was.
-            self.asking = self.chosen;
         }
         self.scope = self.asking;
         self.merge();
+    }
+
+    /// The next scope to try when [`Self::asking`] has no match: none past [`HistoryScope::Host`].
+    fn next_widened_scope(&self) -> Option<HistoryScope> {
+        let at = self.scopes.iter().position(|s| *s == self.asking)?;
+        let &next = self.scopes.get(at + 1)?;
+        // What is typed goes to other hosts only when the user has chosen that scope.
+        (next != HistoryScope::AllHosts).then_some(next)
     }
 
     /// The command to put on the prompt, once, when `Enter` was waiting for the answers that are
@@ -604,8 +618,14 @@ impl HistorySearch {
         self.deleting = Some(text);
         // The selection must not move to another entry between the two presses.
         self.moved = true;
-        let again = self.keys.delete.first().map(KeyChord::display_label);
-        let again = again.unwrap_or_default();
+        let again = self
+            .keys
+            .delete
+            .iter()
+            .find(|chord| matches_chord(chord, key, mods))
+            .or_else(|| self.keys.delete.first())
+            .map(KeyChord::display_label)
+            .unwrap_or_default();
         self.notice = Some(format!("{again} again deletes every run of this command"));
         Ok(None)
     }
@@ -630,13 +650,30 @@ impl HistorySearch {
             .collect()
     }
 
-    /// What is left out or listed apart, and how many rows there are.
+    /// Whether the rows are from a later scope because the chosen one had no match.
+    pub fn widened(&self) -> bool {
+        self.scope != self.chosen
+    }
+
+    /// How many rows there are, and what is left out or listed apart. The number is first, since
+    /// the end is cut in a narrow window.
     pub fn counts(&self) -> String {
         let shown = self.rows.len();
         let more = if shown == LIMIT as usize { "+" } else { "" };
-        let failed = if self.failed { "failed only · " } else { "" };
-        let every_run = if self.every_run { "every run · " } else { "" };
-        format!("{failed}{every_run}{shown}{more}")
+        let widened = self.widened().then(|| {
+            let chosen = match self.chosen {
+                HistoryScope::Project => "project",
+                HistoryScope::Directory => "directory",
+                HistoryScope::Session => "session",
+                HistoryScope::Host => "this host",
+                HistoryScope::AllHosts => "all hosts",
+            };
+            format!(" · none in {chosen}")
+        });
+        let widened = widened.as_deref().unwrap_or("");
+        let failed = if self.failed { " · failed only" } else { "" };
+        let every_run = if self.every_run { " · every run" } else { "" };
+        format!("{shown}{more}{widened}{failed}{every_run}")
     }
 
     /// What a row says after its command: how many runs it stands for, and its host.
@@ -1069,6 +1106,34 @@ mod tests {
         assert_eq!(s.query().scope, session);
         answer(&mut s, HOME, Ok(vec![entry("less", 1, 9)]));
         assert_eq!((s.scope, texts(&s)), (HistoryScope::Session, vec!["less"]));
+        assert!(s.widened());
+        assert_eq!(s.counts(), "1 · none in directory");
+        assert_eq!(s.awaited().as_deref(), Some("less"));
+
+        // Typing faster than the daemon answers does not blink the widened list empty.
+        press(&mut s, Key::KeyS, Some("s"));
+        assert_eq!(s.to_ask(&up), [HOME]);
+        let earlier = s.question;
+        press(&mut s, Key::KeyS, Some("s"));
+        s.answered(HOME, earlier, none());
+        assert_eq!((s.scope, texts(&s)), (HistoryScope::Session, vec!["less"]));
+        assert_eq!(s.to_ask(&up), [HOME]);
+        answer(&mut s, HOME, none());
+        assert_eq!(s.to_ask(&up), [HOME]);
+        answer(&mut s, HOME, Ok(vec![entry("less", 1, 9)]));
+        assert_eq!((s.scope, texts(&s)), (HistoryScope::Session, vec!["less"]));
+
+        // An error about earlier words does not keep the later ones, or their Enter, from it.
+        press(&mut s, Key::KeyS, Some("s"));
+        assert_eq!(s.to_ask(&up), [HOME]);
+        press(&mut s, Key::KeyS, Some("s"));
+        assert_eq!(press(&mut s, Key::Enter, None), HistoryKey::Changed);
+        answer(&mut s, HOME, Err("locked".to_string()));
+        assert_eq!(s.to_ask(&up), [HOME]);
+        answer(&mut s, HOME, none());
+        assert_eq!(s.to_ask(&up), [HOME]);
+        answer(&mut s, HOME, Ok(vec![entry("less", 1, 9)]));
+        assert_eq!((s.scope, texts(&s)), (HistoryScope::Session, vec!["less"]));
         assert_eq!(s.awaited().as_deref(), Some("less"));
 
         // Other words are searched for from the chosen scope on. With no match anywhere it stays
@@ -1085,6 +1150,8 @@ mod tests {
             answer(&mut s, HOME, none());
         }
         assert!(s.is_current() && s.rows.is_empty());
+        assert!(!s.widened());
+        assert_eq!(s.counts(), "0");
         assert_eq!(s.scope, HistoryScope::Directory);
         assert_eq!(s.to_ask(&up), []);
 
@@ -1156,6 +1223,21 @@ mod tests {
         );
         s.deleted("ls", 1, true);
         assert_eq!(texts(&s), ["make"], "gone before the next answer");
+
+        // With several delete keys, the notice names the one pressed.
+        let ctrl = InputMods {
+            ctrl: true,
+            ..InputMods::default()
+        };
+        s.keys
+            .delete
+            .push(iskra_config::parse_key_chord("ctrl+d").expect("chord"));
+        assert_eq!(s.handle_key(Key::KeyD, None, &ctrl), HistoryKey::Changed);
+        assert_eq!(
+            s.notice.as_deref(),
+            Some("Ctrl+d again deletes every run of this command")
+        );
+        assert!(s.hints()[1].starts_with("Tab next scope · Shift+Tab previous"));
     }
 
     #[test]

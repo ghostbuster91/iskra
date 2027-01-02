@@ -191,8 +191,8 @@ a key becomes the first one, and is shown even when it has no match.
 
 | Key | In the search |
 | --- | --- |
-| `Ctrl+R`, `Tab` | Next scope: project, directory, session, this host, all connected hosts |
-| `Ctrl+Shift+R`, `Shift+Tab` | Previous scope |
+| `Tab`, `Ctrl+R` | Next scope: project, directory, session, this host, all connected hosts |
+| `Shift+Tab`, `Ctrl+Shift+R` | Previous scope |
 | `Alt+F` | Only commands that failed |
 | `Alt+E` | Every run instead of one row for the same text |
 | `Alt+S` | Open a split in the directory it ran in, with the command on its prompt |
