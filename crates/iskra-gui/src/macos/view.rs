@@ -8,13 +8,14 @@
 
 use std::cell::{Cell, RefCell};
 
-use iskra_gui::input::{AxisInput, KeyInput, PointerButton, PointerInput, PointerKind};
+use iskra_gui::input::{AxisInput, InputMods, KeyInput, PointerButton, PointerInput, PointerKind};
 use iskra_gui::platform::CursorIcon;
 use iskra_proto::WireKeyAction;
-use iskra_vt::Key;
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, Sel};
-use objc2::{AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send};
+use objc2::{
+    AnyThread, ClassType, DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send,
+};
 use objc2_app_kit::{
     NSApplication, NSApplicationDelegate, NSApplicationTerminateReply, NSCursor, NSEvent,
     NSEventPhase, NSEventType, NSTextInputClient, NSTrackingArea, NSTrackingAreaOptions, NSView,
@@ -32,7 +33,9 @@ use super::keys::{self, TextSource};
 const WHEEL_CLICK_PX: f64 = 15.0;
 
 pub struct ViewIvars {
-    /// Text the input system produced during the `interpretKeyEvents:` in progress.
+    /// An `interpretKeyEvents:` is in progress: text that comes now is the key's.
+    interpreting: Cell<bool>,
+    /// Text the input system produced during that `interpretKeyEvents:`.
     inserted: RefCell<String>,
     /// A dead key or an input method is waiting for more keys.
     composing: Cell<bool>,
@@ -99,7 +102,9 @@ define_class!(
                 TextSource::IgnoringModifiers => ignoring.clone(),
                 TextSource::InputSystem => {
                     self.ivars().inserted.borrow_mut().clear();
+                    self.ivars().interpreting.set(true);
                     self.interpretKeyEvents(&NSArray::from_slice(&[event]));
+                    self.ivars().interpreting.set(false);
                     let inserted = std::mem::take(&mut *self.ivars().inserted.borrow_mut());
                     if !inserted.is_empty() {
                         composed = was_composing;
@@ -115,7 +120,7 @@ define_class!(
             };
             let input = if composed {
                 // The end of a composition is text, not the key that happened to end it.
-                KeyInput::new(Key::Unidentified, None, keys::usable_text(utf8))
+                keys::text_input(utf8)
             } else {
                 keys::key_input(event.keyCode(), flags, ignoring.as_deref(), utf8)
             };
@@ -243,7 +248,14 @@ define_class!(
         #[unsafe(method(insertText:replacementRange:))]
         unsafe fn insert_text(&self, string: &AnyObject, _replacement: NSRange) {
             self.ivars().composing.set(false);
-            self.ivars().inserted.borrow_mut().push_str(&text_of(string));
+            let text = text_of(string);
+            if self.ivars().interpreting.get() {
+                self.ivars().inserted.borrow_mut().push_str(&text);
+            } else {
+                // No key press brought it: the emoji picker, dictation, or a click on an input
+                // method's candidate.
+                send_text(text);
+            }
         }
 
         /// A key that is a command to a text view (`moveLeft:`, `insertNewline:`): `keyDown:`
@@ -318,6 +330,7 @@ define_class!(
 impl IskraView {
     pub fn new(mtm: MainThreadMarker, frame: NSRect) -> Retained<Self> {
         let this = Self::alloc(mtm).set_ivars(ViewIvars {
+            interpreting: Cell::new(false),
             inserted: RefCell::new(String::new()),
             composing: Cell::new(false),
             cursor: Cell::new(CursorIcon::Default),
@@ -387,6 +400,25 @@ fn send_key(event: &NSEvent, input: KeyInput, action: WireKeyAction) {
         }
         app.core.on_modifiers(keys::input_mods(flags));
         app.core.handle_key_tagged(input, action, "");
+    });
+}
+
+/// Type `text` that no key press brought.
+fn send_text(text: String) {
+    let input = keys::text_input(Some(text));
+    if input.utf8.is_none() {
+        return;
+    }
+    with_app(|app| {
+        if app.core.debug_keys {
+            eprintln!(
+                "[iskra:keys] +{}ms text without a key",
+                app.core.start_time.elapsed().as_millis(),
+            );
+        }
+        // Whatever is held is not held for this. The next event says what is.
+        app.core.on_modifiers(InputMods::default());
+        app.core.handle_key_tagged(input, WireKeyAction::Press, "");
     });
 }
 
@@ -533,22 +565,55 @@ define_class!(
     unsafe impl NSObjectProtocol for AppDelegate {}
 
     unsafe impl NSApplicationDelegate for AppDelegate {
-        /// `Cmd+Q` and Dock → Quit end up here (even while the window is minimized): detach
-        /// and let the run loop exit cleanly through `shutdown` instead of letting AppKit
-        /// terminate the process immediately.
+        /// `Cmd+Q` and Dock → Quit end up here (even while the window is minimized), and so do
+        /// logging out, restarting and shutting down, which any other answer would call off.
         #[unsafe(method(applicationShouldTerminate:))]
         fn application_should_terminate(
             &self,
             _sender: &NSApplication,
         ) -> NSApplicationTerminateReply {
-            if with_app(|app| app.core.close_window()).is_some() {
-                NSApplicationTerminateReply::TerminateCancel
-            } else {
-                NSApplicationTerminateReply::TerminateNow
-            }
+            app::quit();
+            NSApplicationTerminateReply::TerminateNow
         }
     }
 );
+
+define_class!(
+    // SAFETY: `NSApplication` may be subclassed, and `IskraApplication` does not implement
+    // `Drop`.
+    #[unsafe(super(NSApplication))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "IskraApplication"]
+    pub struct IskraApplication;
+
+    impl IskraApplication {
+        /// `NSApplication` keeps to itself that a key went up while Command is held. Hand that to
+        /// the window as well: a program that follows keys would think it is still down.
+        #[unsafe(method(sendEvent:))]
+        fn send_event(&self, event: &NSEvent) {
+            if event.r#type() == NSEventType::KeyUp
+                && keys::input_mods(event.modifierFlags().0).logo
+                && let Some(window) = self.keyWindow()
+            {
+                window.sendEvent(event);
+                return;
+            }
+            // SAFETY: the superclass's own method, with the argument it was called with.
+            unsafe { msg_send![super(self), sendEvent: event] }
+        }
+    }
+);
+
+impl IskraApplication {
+    /// The process's application. The first call decides its class, so this has to come before
+    /// any `NSApplication::sharedApplication`.
+    pub fn shared(_mtm: MainThreadMarker) -> Retained<NSApplication> {
+        // SAFETY: this is the main thread, and `sharedApplication` makes an instance of the
+        // class it is first sent to.
+        let app: Retained<NSApplication> = unsafe { msg_send![Self::class(), sharedApplication] };
+        app
+    }
+}
 
 impl AppDelegate {
     pub fn new(mtm: MainThreadMarker) -> Retained<Self> {

@@ -97,6 +97,11 @@ pub fn usable_text(text: Option<String>) -> Option<String> {
     text.filter(|t| !t.is_empty() && !t.chars().any(is_function_key_char))
 }
 
+/// Text from the input system that is not the text of the key that brought it, if one did.
+pub fn text_input(text: Option<String>) -> KeyInput {
+    KeyInput::new(Key::Unidentified, None, usable_text(text))
+}
+
 /// `ignoring_modifiers` is `charactersIgnoringModifiers`: the key's character in the active
 /// layout with Shift applied and nothing else.
 pub fn key_input(

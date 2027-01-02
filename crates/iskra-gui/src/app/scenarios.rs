@@ -6682,6 +6682,51 @@ fn closing_a_pane_or_a_tab_asks_only_while_a_program_runs_in_it() {
     });
 }
 
+/// A shell iskra has never heard of, with a name longer than Linux keeps of one.
+#[test]
+fn a_shell_of_ones_own_at_its_prompt_closes_without_a_question() {
+    const NAME: &str = "shell-of-my-company";
+    let home = TestHome::with(&[("bin/x", ""), ("real/x", "")]);
+    let real = iskra_server::testing::program_named(&home.path().join("real"), NAME);
+    let shell = home.path().join("bin").join(NAME);
+    // Without the startup files of whoever runs the test.
+    write_script(
+        &shell,
+        &format!("#!/bin/sh\nexec '{}' --norc \"$@\"\n", real.display()),
+    );
+    let mut h = Harness::start_with_server(
+        "a_shell_of_ones_own_at_its_prompt_closes_without_a_question",
+        TestServer::start_with_shell(&shell),
+    );
+    h.run_line("echo \"runs ${0##*/}\"");
+    h.wait_line(&format!("runs {NAME}"));
+    let panes = |core: &super::AppCore| core.layout.as_ref().map_or(0, |l| l.panes.len());
+    h.key("ctrl+b");
+    h.key("%");
+    h.wait_until("a second pane", |core, _| (panes(core) == 2).then_some(()));
+    h.wait_prompt();
+    h.key("ctrl+b");
+    h.key("x");
+    h.wait_until("the idle pane to close", |core, _| {
+        assert!(core.modal.is_none(), "asked about an idle shell");
+        (panes(core) == 1).then_some(())
+    });
+}
+
+/// What an input method, an emoji picker or dictation types is text that is no key's.
+#[test]
+fn text_that_no_key_brought_is_typed_into_the_pane() {
+    let mut h = Harness::start("text_that_no_key_brought_is_typed_into_the_pane");
+    h.type_text("cat\n");
+    for text in ["🎉", "several words at once"] {
+        h.insert_text(text);
+        h.type_in_program("\n");
+        h.wait_screen("the text twice, echoed and from `cat`", |screen| {
+            screen.matches(text).count() == 2
+        });
+    }
+}
+
 #[test]
 fn a_long_command_that_finishes_out_of_view_is_reported() {
     let mut h = Harness::start("a_long_command_that_finishes_out_of_view_is_reported");

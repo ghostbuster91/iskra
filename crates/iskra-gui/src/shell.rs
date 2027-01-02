@@ -415,21 +415,6 @@ pub fn server_ready(core: &mut AppCore, server: ServerId, readable: bool, writab
     (!writable || core.flush_server(server)) && (!readable || core.read_server(server))
 }
 
-/// Run `cmd` with no input or output, and collect it when it ends.
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-pub fn spawn_and_reap(mut cmd: std::process::Command) {
-    cmd.stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null());
-    if let Ok(mut child) = cmd.spawn() {
-        let _ = std::thread::Builder::new()
-            .name("iskra-reap".to_string())
-            .spawn(move || {
-                let _ = child.wait();
-            });
-    }
-}
-
 fn parse_args() -> (String, PathBuf, PathBuf, bool) {
     let mut args = std::env::args().skip(1);
     let mut session = "main".to_string();

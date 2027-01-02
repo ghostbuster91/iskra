@@ -58,9 +58,51 @@ impl ConfigWatcher {
     ///
     /// A failure on one path does not skip the rest; the first error is returned after the
     /// others are in place.
+    ///
+    /// A file watched already is still compared with the last look at it: it may have changed
+    /// again since, and the event of that ends with the descriptor it was for.
     pub fn watch(&mut self, files: &[PathBuf]) -> io::Result<()> {
-        self.files = files.iter().map(|f| (f.clone(), signature(f))).collect();
-        self.rewatch()
+        let last_look = std::mem::take(&mut self.files);
+        self.files = files
+            .iter()
+            .map(|file| {
+                let seen = last_look.iter().find(|(path, _)| path == file);
+                (file.clone(), seen.map_or_else(|| signature(file), |s| s.1))
+            })
+            .collect();
+        let watched = self.rewatch();
+        watched.and(self.ask_for_a_look())
+    }
+
+    /// Queue an event of our own, so that [`Self::drain_matches`] is called and looks.
+    fn ask_for_a_look(&self) -> io::Result<()> {
+        let event = |flags, fflags| libc::kevent {
+            ident: 0,
+            filter: libc::EVFILT_USER,
+            flags,
+            fflags,
+            data: 0,
+            udata: std::ptr::null_mut(),
+        };
+        let changes = [
+            event(libc::EV_ADD | libc::EV_CLEAR, 0),
+            event(0, libc::NOTE_TRIGGER),
+        ];
+        // SAFETY: valid change records in, no events out.
+        let rc = unsafe {
+            libc::kevent(
+                self.kq.as_raw_fd(),
+                changes.as_ptr(),
+                changes.len() as libc::c_int,
+                std::ptr::null_mut(),
+                0,
+                std::ptr::null(),
+            )
+        };
+        if rc < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
     }
 
     fn rewatch(&mut self) -> io::Result<()> {
@@ -137,8 +179,13 @@ impl ConfigWatcher {
         self.drain_events() && self.look()
     }
 
-    /// Compare every watched file with the last look, and watch what is there now.
+    /// Watch what is there now, and compare every watched file with the last look.
     fn look(&mut self) -> bool {
+        // A replaced file is a new inode and a created directory a new place to look. First of
+        // all, as the events of the old descriptors end here: whatever happens before the
+        // comparison is seen by it, and what happens later is an event. An error leaves fewer
+        // watches, never a stale one.
+        let _ = self.rewatch();
         let mut changed = false;
         for (path, seen) in &mut self.files {
             let now = signature(path);
@@ -147,9 +194,6 @@ impl ConfigWatcher {
                 changed = true;
             }
         }
-        // A replaced file is a new inode and a created directory a new place to look: watch
-        // what is there now. An error leaves fewer watches, never a stale one.
-        let _ = self.rewatch();
         changed
     }
 
@@ -242,6 +286,12 @@ mod tests {
             changed(&mut watcher),
             "the file that replaced it is watched"
         );
+
+        // A reload names its files again. One saved once more in the meantime is not missed.
+        std::fs::write(&config, "five, while the last one was being read").unwrap();
+        watcher.watch(&[config.clone(), module.clone()]).unwrap();
+        assert!(changed(&mut watcher), "a write before the files are named");
+        while watcher.drain_events() {}
 
         // A file in the same directory that is none of ours is an event, and not a change.
         std::fs::write(dir.join("unrelated"), "x").unwrap();

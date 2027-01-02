@@ -38,16 +38,19 @@ use raw_window_handle::{
     AppKitDisplayHandle, AppKitWindowHandle, RawDisplayHandle, RawWindowHandle,
 };
 
+use super::notifier::Notifier;
 use super::runloop::{self, FdSource, Timer};
-use super::view::{AppDelegate, IskraView, WindowDelegate};
+use super::view::{AppDelegate, IskraApplication, IskraView, WindowDelegate};
 use super::watch::ConfigWatcher;
 use crate::shell::{
     Housekeeping, ShellEffect, Startup, WorkerEvent, Workers, server_ready, server_watch_fd,
-    spawn_and_reap,
 };
 
 /// The frame rate assumed for a display that does not say.
 const FALLBACK_FPS: u32 = 60;
+
+/// How often to try to get a renderer after a GPU reset.
+const RENDERER_RETRY: Duration = Duration::from_secs(1);
 
 thread_local! {
     /// The one window's state, on the main thread. `None` before the window is up and once it
@@ -60,6 +63,7 @@ pub(super) struct App {
     housekeeping: Housekeeping,
     /// The effects that need no window system, and the worker threads behind them.
     workers: Workers,
+    notifier: Notifier,
     /// What the workers finished, with a byte in `wake` for each.
     worker_rx: mpsc::Receiver<WorkerEvent>,
     /// Run-loop sources declared before `wake` and `config_watcher` so `CFFileDescriptor`s are
@@ -78,6 +82,8 @@ pub(super) struct App {
     /// When the display wants the next frame of a custom shader's animation: the stand-in
     /// for a Wayland frame callback.
     frame_due: Option<Instant>,
+    /// When a renderer may be made in place of one that was lost. `None` before the first.
+    next_renderer: Option<Instant>,
     /// Refresh rate of the display the window is on.
     fps: u32,
     /// The window has been put on screen (see [`present`]).
@@ -109,24 +115,10 @@ impl App {
             Some(size.height.round().max(1.0) as u32),
             info,
         );
-        if self.core.renderer.is_none() {
-            let (pw, ph) = self.core.physical_size();
-            let view = NonNull::from(&*self.view).cast();
-            // SAFETY: this is the main thread, and the renderer is dropped before the view
-            // (`shutdown`).
-            let gpu = unsafe {
-                GpuRenderer::new(
-                    RawDisplayHandle::AppKit(AppKitDisplayHandle::new()),
-                    RawWindowHandle::AppKit(AppKitWindowHandle::new(view)),
-                    pw,
-                    ph,
-                )
-            }
-            .unwrap_or_else(|err| panic!("{err}"));
-            if self.core.debug_render {
-                eprintln!("[iskra:render] gpu {}", gpu.backend_summary());
-            }
-            self.core.renderer = Some(gpu);
+        if self.next_renderer.is_none()
+            && let Err(err) = self.make_renderer()
+        {
+            panic!("{err}");
         }
         if let Some(fps) = fps.filter(|&fps| fps > 0) {
             self.fps = fps;
@@ -134,6 +126,54 @@ impl App {
         }
         self.core.after_configure();
         self.schedule_shader_frame();
+    }
+
+    fn make_renderer(&mut self) -> Result<(), String> {
+        self.next_renderer = Some(Instant::now() + RENDERER_RETRY);
+        let (pw, ph) = self.core.physical_size();
+        let view = NonNull::from(&*self.view).cast();
+        // SAFETY: this is the main thread, and the renderer is dropped before the view
+        // (`wind_down`).
+        let gpu = unsafe {
+            GpuRenderer::new(
+                RawDisplayHandle::AppKit(AppKitDisplayHandle::new()),
+                RawWindowHandle::AppKit(AppKitWindowHandle::new(view)),
+                pw,
+                ph,
+            )
+        }?;
+        if self.core.debug_render {
+            eprintln!("[iskra:render] gpu {}", gpu.backend_summary());
+        }
+        self.core.renderer = Some(gpu);
+        Ok(())
+    }
+
+    /// After a GPU reset: let go of the renderer, then make a new one as soon as there is a
+    /// device again. The window shows its last frame meanwhile.
+    fn recover_renderer(&mut self) {
+        if self
+            .core
+            .renderer
+            .as_ref()
+            .is_some_and(GpuRenderer::is_lost)
+        {
+            eprintln!("iskra-gui: the GPU was reset, starting to draw again");
+            self.core.on_renderer_lost();
+        }
+        if self.renderer_due().is_some_and(|wait| wait.is_zero()) {
+            match self.make_renderer() {
+                Ok(()) => self.core.request_redraw(),
+                Err(err) => eprintln!("iskra-gui: {err}"),
+            }
+        }
+    }
+
+    /// How long until a renderer is to be made in place of one that was lost.
+    fn renderer_due(&self) -> Option<Duration> {
+        let next = self.next_renderer?;
+        let missing = self.core.renderer.is_none();
+        missing.then(|| next.saturating_duration_since(Instant::now()))
     }
 
     /// Arm the next shader animation tick after a draw, unless the window is minimized.
@@ -163,10 +203,11 @@ impl App {
             }
             ShellEffect::RequestPaste(target) => self.paste(target),
             ShellEffect::Notify(notification) => {
-                spawn_and_reap(notification_command(&notification));
-                // No id to follow it by: it is not ours to close, and a click on it is not
-                // reported.
-                if let Some(tag) = notification.tag {
+                let tag = notification.tag;
+                self.notifier.show(notification);
+                // Shown or dropped, there is no id to follow it by: it is not ours to close, and
+                // a click on it is not reported.
+                if let Some(tag) = tag {
                     self.core
                         .handle_notifier_event(NotifierEvent::Failed { tag });
                 }
@@ -244,6 +285,7 @@ impl App {
                 .is_some_and(|client| client.has_pending_writes());
             watch.source.enable(pending);
         }
+        self.recover_renderer();
         let drew = self.core.will_draw();
         self.core.draw_if_needed();
         if drew {
@@ -252,11 +294,12 @@ impl App {
         let until_frame = self
             .frame_due
             .map(|due| due.saturating_duration_since(Instant::now()));
-        let delay = match (self.core.next_idle_timeout(), until_frame) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (a, b) => a.or(b),
-        };
-        self.timer.set(delay);
+        let waits = [
+            self.core.next_idle_timeout(),
+            until_frame,
+            self.renderer_due(),
+        ];
+        self.timer.set(waits.into_iter().flatten().min());
     }
 }
 
@@ -333,6 +376,18 @@ pub(super) fn sync_window() {
         can_window_menu: false,
     };
     with_app(|app| app.configure(size, scale, fps, info));
+}
+
+/// Post `notification`, and wait until that is done.
+fn post_notification(notification: &Notification) {
+    let posted = notification_command(notification)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status();
+    if let Err(e) = posted {
+        eprintln!("iskra-gui: desktop notification failed: {e}");
+    }
 }
 
 /// `display notification` through `osascript`: the one way to post a notification that works
@@ -415,7 +470,7 @@ unsafe extern "C-unwind" fn config_changed(
     unsafe { runloop::rearm(fd) };
 }
 
-/// The idle timer went off. Whatever the GUI was waiting for is looked at by the end of the
+/// The idle timer went off. Whatever was being waited for is looked at by the end of the
 /// turn that follows; only a shader frame needs to be told.
 unsafe extern "C-unwind" fn timer_fired(_timer: *mut CFRunLoopTimer, _info: *mut std::ffi::c_void) {
     with_app(|app| {
@@ -449,12 +504,31 @@ unsafe extern "C-unwind" fn turn_over(
     }
 }
 
-/// Leave: let the server hear the last of it, say why if the window is going by itself, and
-/// take the GPU surface down before the view it draws on.
+/// Leave, when the window goes.
 fn shutdown() -> ! {
-    let Some(mut app) = APP.with(|cell| cell.take()) else {
+    let Some(app) = APP.with(|cell| cell.take()) else {
         std::process::exit(1);
     };
+    std::process::exit(i32::from(wind_down(app)));
+}
+
+/// The application is about to be terminated: detach and take everything down now, since AppKit
+/// ends the process once it has the answer. Holding that up or refusing it would call off a
+/// logout or a restart of the machine.
+pub(super) fn quit() {
+    // Nothing to do before there is an app, or once it is on its way down.
+    let Some(mut app) = APP.with(|cell| cell.try_borrow_mut().ok()?.take()) else {
+        return;
+    };
+    app.core.close_window();
+    // It is being called right now.
+    std::mem::forget(app._app_delegate.clone());
+    wind_down(app);
+}
+
+/// Let the server hear the last of it, say why if the window is going by itself, and take the
+/// GPU surface down before the view it draws on. Returns whether the window ended in an error.
+fn wind_down(mut app: App) -> bool {
     // Best-effort flush (e.g. `Detach`) before tearing down.
     app.core.flush_servers();
     let failed = app.core.exit_error;
@@ -462,13 +536,16 @@ fn shutdown() -> ! {
         // The window goes without a word otherwise: let the notification that says why out.
         for effect in std::mem::take(&mut app.core.effects) {
             if let PlatformEffect::Notify(notification) = effect {
-                let _ = notification_command(&notification).status();
+                app.notifier.show(notification);
             }
         }
     }
     app.core.renderer.take();
-    drop(app);
-    std::process::exit(i32::from(failed));
+    let App { notifier, .. } = app;
+    if failed {
+        notifier.finish(Duration::from_secs(2));
+    }
+    failed
 }
 
 /// The menu bar's one menu. Without it Cmd+Q and Cmd+H do nothing.
@@ -487,8 +564,8 @@ fn install_menu(ns_app: &NSApplication, mtm: MainThreadMarker) {
     };
     let app_menu = NSMenu::initWithTitle(NSMenu::alloc(mtm), &NSString::from_str("iskra"));
     app_menu.addItem(&item("Hide iskra", sel!(hide:), "h"));
-    // `AppDelegate::applicationShouldTerminate:` detaches and lets `shutdown` exit cleanly,
-    // whether triggered from Cmd+Q (including while minimized) or the Dock.
+    // `AppDelegate::applicationShouldTerminate:` detaches first, whether this comes from Cmd+Q
+    // (including while minimized) or the Dock.
     app_menu.addItem(&item("Quit iskra", sel!(terminate:), "q"));
     let app_item = NSMenuItem::new(mtm);
     app_item.setSubmenu(Some(&app_menu));
@@ -500,7 +577,7 @@ fn install_menu(ns_app: &NSApplication, mtm: MainThreadMarker) {
 /// Open the window for `startup` and run it until it closes.
 pub fn run(startup: Startup) -> std::process::ExitCode {
     let mtm = MainThreadMarker::new().expect("iskra-gui starts on the main thread");
-    let ns_app = NSApplication::sharedApplication(mtm);
+    let ns_app = IskraApplication::shared(mtm);
     // A plain binary is not an app until it says so: no Dock icon, no menu bar, no focus.
     ns_app.setActivationPolicy(NSApplicationActivationPolicy::Regular);
     let app_delegate = AppDelegate::new(mtm);
@@ -587,6 +664,7 @@ pub fn run(startup: Startup) -> std::process::ExitCode {
             core,
             housekeeping,
             workers,
+            notifier: Notifier::spawn(post_notification),
             worker_rx,
             server_watches: HashMap::new(),
             _wake_source: wake_source,
@@ -599,6 +677,7 @@ pub fn run(startup: Startup) -> std::process::ExitCode {
             _delegate: delegate,
             _app_delegate: app_delegate,
             frame_due: None,
+            next_renderer: None,
             fps: FALLBACK_FPS,
             presented: false,
         });

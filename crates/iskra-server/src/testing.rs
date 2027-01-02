@@ -99,6 +99,11 @@ impl TestServer {
         Self::spawn(Some(config), shell.to_str().expect("UTF-8 temp dir"))
     }
 
+    /// Start a server whose panes run `shell`.
+    pub fn start_with_shell(shell: &Path) -> Self {
+        Self::spawn(None, shell.to_str().expect("UTF-8 temp dir"))
+    }
+
     /// Start a server whose config file ([`Self::config_path`]) holds `toml`.
     pub fn start_with_config(toml: &str) -> Self {
         Self::spawn(Some(("config.toml", toml)), "/bin/sh")

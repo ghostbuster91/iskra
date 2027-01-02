@@ -2,10 +2,11 @@
 //! loop around the `AppCore`, key and pointer translation, the pasteboard, and the kqueue
 //! config watcher (ADR-0040).
 //!
-//! `keys` is plain data in, plain data out, and is built for tests on every platform. The rest
-//! talks to AppKit and exists only on macOS.
+//! `keys` is plain data in, plain data out, and `notifier` a queue; both are built for tests on
+//! every platform. The rest talks to AppKit and exists only on macOS.
 
 pub mod keys;
+mod notifier;
 
 #[cfg(target_os = "macos")]
 mod app;

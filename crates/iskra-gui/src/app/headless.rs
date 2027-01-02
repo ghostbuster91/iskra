@@ -803,6 +803,15 @@ impl Harness {
         self.pump();
     }
 
+    /// Type `text` as an input method does: all of it at once, and as no key of the keyboard.
+    pub fn insert_text(&mut self, text: &str) {
+        let _ = writeln!(self.transcript, "insert {text:?}");
+        let input = KeyInput::new(Key::Unidentified, None, Some(text.to_string()));
+        let core = &mut self.state.core;
+        core.handle_key_tagged(input, WireKeyAction::Press, "(headless)");
+        self.pump();
+    }
+
     /// The window gains or loses keyboard focus.
     pub fn set_focus(&mut self, focused: bool) {
         let _ = writeln!(self.transcript, "focus {focused}");
