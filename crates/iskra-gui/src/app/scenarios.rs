@@ -3089,6 +3089,7 @@ fn a_custom_shader_follows_the_cursor_and_animates_until_it_settles() {
 
     // On a wide character it is told of both cells.
     h.key("ctrl+c");
+    h.wait_prompt();
     h.type_text("printf '\\343\\201\\202\\033[2D'; exec cat\n");
     h.wait_until("the cursor uniform two cells wide", |core, _| {
         let g = core.custom_shader.as_ref()?.globals();
